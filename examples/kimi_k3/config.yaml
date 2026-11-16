@@ -20,6 +20,7 @@ model:
 # --- Optimizer Configuration ---
 optimizer:
   optimizer_type: "AdamWSwap"
+  backend: "local" # option: local(default), bigmemory(must be AdamWSwap)
   weight_decay: 0.1
   adam_beta1: 0.9
   adam_beta2: 0.95
@@ -30,8 +31,8 @@ optimizer:
   min_lr: 3.0e-5
   clip_grad: 1.0
   clip_grad_norm_type: 2.0
-  param_prefetch: true
-  clip_grad_keep_on_device: true
+  param_prefetch: true # when use AdamW, set null
+  clip_grad_keep_on_device: true # when use AdamW, set false
 
 # --- Run Configuration ---
 run:
@@ -160,8 +161,8 @@ distributed:
           - modeling_kimi_linear.KimiDeltaAttention.forward
         type: kda
     kcp_function_patches:
-      # KCP 的 MLA 走 Ulysses all-to-all(1M 推荐:96 个 head 支持到很大 cp,
-      # 每 rank 的 KV 随 cp 缩小;a2a 不物化全序列 KV)。
+      # KCP's MLA uses Ulysses all-to-all (recommended at 1M: 96 heads allow
+      # very large cp; per-rank KV shrinks with cp; a2a does not materialize full-sequence KV).
       - target_functions:
           - modeling_kimi_linear.dispatch_attention
         type: full_attention
@@ -214,6 +215,32 @@ memory:
     capacity_mb: 1024
     keep_rate: 0.0
     enable_prefetch: true
+
+  swap_activation: false
+  swap_backend: "local" # option: local(default), bigmemory
+  swap_activation_plan:
+    apply_modules:
+      - language_model.model.layers.{*}
+
+# --- DRAM Pool Configuration (remote memory pool) ---
+dram_pool:
+  enabled: false
+  backend: "bigmemory"  # supported backends: bigmemory(memfabric)
+  store_url: "tcp://127.0.0.1:8587" # ip:port must be consistent with the server
+  world_size: 6 # Total world members (training(4) + contributor(2)); must match contributor --world
+  data_op_type: "DEVICE_RDMA"  # DEVICE_RDMA(A2), DEVICE_URMA(A5)
+  nic: "tcp://127.0.0.1:10005" # ip auto fetch, port must be consistent with the server
+  max_dram_size: 214748364800  # DRAM pool size for one contributor (200GB, configurable) && single_rank_max_window
+  total_alloc_size: 429496729600 # DRAM pool size for sum of training ranks (400GB, configurable)
+  region: # Support type: activation, optimizer
+    activation:
+      size: 107374182400  # 100GB aggregate for the activation business
+    optimizer:
+      size: 322122547200  # 300GB aggregate for the optimizer business
+  enable_56bits_gva: false  # false(A2, A3), true(A5)
+  register_buffers: true
+  batch_copy: true
+  async_copy: true
 
 # --- Quantization Configuration ---
 quantization:

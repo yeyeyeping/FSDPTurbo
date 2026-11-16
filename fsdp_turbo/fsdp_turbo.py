@@ -283,11 +283,18 @@ class FSDPTurbo(torch.nn.Module):
     def apply_swap_activation_modules(self):
         if not self.config.memory.swap_activation:
             return
+        from fsdp_turbo.memory.memfabric_adapter import get_activation_backend
         from fsdp_turbo.memory.swap_activation.swap_activation import (
             swap_activation_modules,
         )
 
-        self.model = swap_activation_modules(self.model, self.config.memory.swap_activation_plan.apply_modules)
+        backend = None
+        if self.config.memory.swap_backend == "bigmemory":
+            backend = get_activation_backend()
+
+        self.model = swap_activation_modules(
+            self.model, self.config.memory.swap_activation_plan.apply_modules, backend=backend
+        )
 
     def _capture_tp_info_on_mx_linear(self):
         quantization_plan = self.config.quantization.quantization_plan

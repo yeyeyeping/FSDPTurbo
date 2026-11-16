@@ -5,3 +5,5 @@
 .codeartsdoer/
 .codemate/
 *.egg-info/
+logs/
+profile*/

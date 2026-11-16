@@ -26,6 +26,7 @@ FSDPTurbo架构关系如[图1](#架构图)所示，整体采用分层架构：�
     - **ChunkLoss**：损失计算分块处理，适用于大词表模型。
     - **SwapActivation**：异步将激活值卸载到CPU内存。
     - **SwapOptimizer**：将优化器状态卸载到CPU，减少显存占用。
+    - **RemotePool（Memfabric）**：将激活值/优化器状态卸载到远端DRAM内存池，扩展本地DRAM容量。
 - **量化加速（`Quant`）**
     - **Converter**：模型转换框架，轻松在模型中部署量化。
     - **QuantWeight**：分块量化，可配置块大小，实现细粒度控制。
@@ -59,6 +60,6 @@ FSDPTurbo架构关系如[图1](#架构图)所示，整体采用分层架构：�
 
 - **多维并行策略**：支持FSDP/TP/EP/EFSDP/CP多维并行自由组合（DP × FSDP × TP × EP × CP），基于通配符模式（如`*.q_proj`、`model.layers.{*}`）选择模块，与具体模型结构解耦。
 - **原生Transformers兼容**：通过`module_patches`机制可对模型forward进行无侵入替换。
-- **内存优化**：提供激活重计算（Recompute）、分块损失（ChunkLoss）、激活值交换（SwapActivation）、优化器状态交换（SwapOptimizer）等手段，支持低显存大模型训练。
+- **内存优化**：提供激活重计算（Recompute）、分块损失（ChunkLoss）、激活值交换（SwapActivation）、优化器状态交换（SwapOptimizer）等手段，并支持将激活值/优化器状态卸载到远端内存池（Memfabric），支持低显存与超大规模模型训练。
 - **量化训练**：支持MXFP8（E4M3/E5M2/HIF8）量化格式与分块量化（QuantWeight），并提供量化感知训练（QAT），兼容专家并行路径下的分组GEMM。
 - **开箱即用示例**：提供Qwen3.5/Qwen3-MoE/DeepSeek V4/Kimi K3等主流模型的训练示例脚本与配置，开箱即用。

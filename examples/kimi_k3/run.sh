@@ -10,7 +10,7 @@ set -eo pipefail
 CANN_DIR=/usr/local/Ascend
 source $CANN_DIR/ascend-toolkit/set_env.sh
 source $CANN_DIR/nnal/atb/set_env.sh
-
+# source /usr/local/memfabric_hybrid/set_env.sh
 export HCCL_NPU_SOCKET_PORT_RANGE="auto"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

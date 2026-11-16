@@ -40,6 +40,7 @@ class SwapOptimizerOperate:
         resident_states_ratio=0.0,
         prefetch_budget_ratio=0.7,
         prefetch_batches=8,
+        backend=None,
     ):
         if SwapOptimizerOperate.swap_to_device_stream is None:
             SwapOptimizerOperate.swap_to_device_stream = torch.accelerator.Stream()
@@ -52,6 +53,11 @@ class SwapOptimizerOperate:
 
         if state_keys is not None:
             self.state_keys = state_keys
+
+        self._backend = backend
+        if self._backend is not None:
+            self._backend.set_streams(self.swap_to_device_stream, self.swap_to_host_stream)
+
         # Instance-level: a class-level set would leak keys across instances (e.g. MultiOptimizer)
         self.swap_state_keys = set()
         self.param_prefetch = param_prefetch
@@ -74,7 +80,6 @@ class SwapOptimizerOperate:
         self._prefetch_order = [p for p in self._swap_order if p not in self._resident_params]
 
         self.opt_states_initialization()
-
         self.mem_fraction_static = mem_fraction_static
         self.swap_numel = 0
         self._states_prefetch_fired = False
@@ -89,7 +94,6 @@ class SwapOptimizerOperate:
 
     def _split_resident_params(self, ratio):
         """Collect the smallest params (ascending numel) whose states stay on device permanently.
-
         Admitted while cumulative numel stays within ``ratio × total swap numel``.
         """
         if ratio <= 0:
@@ -105,38 +109,66 @@ class SwapOptimizerOperate:
             cumulative += numel
         return resident
 
+    def _drain_offloads(self) -> None:
+        """Drain in-flight D2G: release endpoints and free buffered sources."""
+        if self._backend is not None:
+            self._backend.drain_offloads()
+
+    def _init_param_opt_states(self, param):
+        device_state_dtensor = self.state[param]
+        device_state_tensor = {}
+        cpu_state = {}
+        param_remote_pairs = []
+
+        amsgrad = self.param_to_group_map[param]['amsgrad']
+
+        for key in self.state_keys:
+            if key == 'max_exp_avg_sq' and not amsgrad:
+                device_state_dtensor[key] = None
+                device_state_tensor[key] = None
+                cpu_state[key] = None
+                continue
+
+            self.swap_state_keys.add(key)
+            device_state_dtensor[key] = torch.zeros_like(
+                param, memory_format=torch.preserve_format, device=torch.accelerator.current_device_index()
+            )
+            device_state_tensor[key] = _local(device_state_dtensor[key])
+
+            if param in self._resident_params:
+                # Resident: states stay on device — no host copy, storage not released
+                cpu_state[key] = None
+            elif self._backend is not None:
+                dev = device_state_tensor[key]
+                if dev.numel() == 0:
+                    device_state_tensor[key] = None
+                    cpu_state[key] = None
+                else:
+                    cpu_state[key] = dev
+                    param_remote_pairs.append((param, key, dev))
+            else:
+                cpu_state[key] = torch.empty_like(device_state_tensor[key], pin_memory=True, device='cpu')
+                cpu_state[key].copy_(device_state_tensor[key], non_blocking=True)
+
+                device_state_tensor[key].storage().resize_(0)
+
+        if param_remote_pairs:
+            self._backend.offload_states(param_remote_pairs)
+
+        self.param_to_device_states_map[param] = device_state_tensor
+        self.param_to_cpu_states_map[param] = cpu_state
+
     def opt_states_initialization(self):
         for group in self.param_groups:
             for param in group["params"]:
-                device_state_dtensor = self.state[param]
-                device_state_tensor = {}
-                cpu_state = {}
+                if param.numel() == 0:
+                    continue
+                self._init_param_opt_states(param)
 
-                amsgrad = self.param_to_group_map[param]['amsgrad']
-
-                for key in self.state_keys:
-                    if key == 'max_exp_avg_sq' and not amsgrad:
-                        device_state_dtensor[key] = None
-                        device_state_tensor[key] = None
-                        cpu_state[key] = None
-                    else:
-                        self.swap_state_keys.add(key)
-                        device_state_dtensor[key] = torch.zeros_like(
-                            param, memory_format=torch.preserve_format, device=torch.accelerator.current_device_index()
-                        )
-                        device_state_tensor[key] = _local(device_state_dtensor[key])
-
-                        if param in self._resident_params:
-                            # Resident: states stay on device — no host copy, storage not released
-                            cpu_state[key] = None
-                        else:
-                            cpu_state[key] = torch.empty_like(device_state_tensor[key], pin_memory=True, device='cpu')
-                            cpu_state[key].copy_(device_state_tensor[key], non_blocking=True)
-
-                            device_state_tensor[key].storage().resize_(0)
-
-                self.param_to_device_states_map[param] = device_state_tensor
-                self.param_to_cpu_states_map[param] = cpu_state
+        if self._backend is not None:
+            # Drain init-time D2G and free their sources (sync mode frees in offload_states).
+            self._drain_offloads()
+        print_rank(logger.info, "Swap Optimizer init Successfully")
 
     def memory_data_initialization(self):
         params = list(self.param_to_device_states_map.keys())
@@ -181,6 +213,8 @@ class SwapOptimizerOperate:
         """Load a chunk's states from host back to device; returns the number of copy pairs actually enqueued."""
         state_copies = []
         param_copies = []
+        remote_pairs = []
+
         for param in params:
             cpu_state = self.param_to_cpu_states_map[param]
             device_state = self.param_to_device_states_map[param]
@@ -190,8 +224,12 @@ class SwapOptimizerOperate:
                 # src is None or a 0-numel local shard (high ranks under uneven FSDP2 sharding)
                 if dev is None or src is None or src.numel() == 0 or dev.storage().size() != 0:
                     continue
-                dev.storage().resize_(src.numel())
-                state_copies.append((dev, src))
+                if self._backend is not None:
+                    # The backend restores the device storage before the batch load.
+                    remote_pairs.append((param, key, dev))
+                else:
+                    dev.storage().resize_(src.numel())
+                    state_copies.append((dev, src))
 
             # cpu_offload: prefetch param into a device buffer
             if self.param_prefetch and _local(param).device.type == 'cpu':
@@ -200,9 +238,11 @@ class SwapOptimizerOperate:
                         _local(param), device=torch.accelerator.current_device_index()
                     )
                 param_copies.append((self.param_to_device_buffer[param], _local(param)))
+        if remote_pairs:
+            self._backend.load_states(remote_pairs)
         self._batch_copy(state_copies)
         self._batch_copy(param_copies)
-        return len(state_copies) + len(param_copies)
+        return len(remote_pairs) + len(state_copies) + len(param_copies)
 
     def _states_on_device(self, param):
         """Whether the param's states are loaded on device (non-zero storage; 0-numel shards are always 0)."""
@@ -260,6 +300,8 @@ class SwapOptimizerOperate:
         # Cross-step ordering: the swap stream waits for the previous step's D2H completion event
         if self._prev_step_d2h_event is not None:
             self.swap_to_device_stream.wait_event(self._prev_step_d2h_event)
+        self._drain_offloads()
+
         prefetch_budget_numel = int(self.get_swap_numel_from_unused_memory() * self._prefetch_budget_ratio)
         params_list = [p for p in self._prefetch_order if p.requires_grad]
         admitted_param_numel = 0
@@ -417,6 +459,16 @@ class SwapOptimizerOperate:
                 maximize=group['maximize'],
             )
 
+    def close(self):
+        """Release the remote backend (leave the remote pool) when no longer used."""
+        if self._backend is not None:
+            self._drain_offloads()
+            self._prev_step_d2h_event = None
+            try:
+                self._backend.close()
+            finally:
+                self._backend = None
+
 
 def _local(t):
     """Return the local shard of a DTensor; plain tensors pass through.
@@ -445,6 +497,7 @@ class AdamWSwap(AdamW, SwapOptimizerOperate):
         fused: Optional[bool] = None,
         mem_fraction_static: Optional[float] = 0.8,
         state_keys: Optional[List[str]] = None,
+        backend=None,
         param_prefetch: bool = False,
         chunk_numel: Optional[int] = 4 << 20,
         resident_states_ratio: float = 0.0,
@@ -500,6 +553,7 @@ class AdamWSwap(AdamW, SwapOptimizerOperate):
             resident_states_ratio=resident_states_ratio,
             prefetch_budget_ratio=prefetch_budget_ratio,
             prefetch_batches=prefetch_batches,
+            backend=backend,
         )
 
     @torch.no_grad()
@@ -520,6 +574,9 @@ class AdamWSwap(AdamW, SwapOptimizerOperate):
         # Cross-step ordering: the swap stream waits for the previous step's D2H completion event
         if self._prev_step_d2h_event is not None:
             self.swap_to_device_stream.wait_event(self._prev_step_d2h_event)
+        # Async remote: drain before the budget read and before any H2D
+        self._drain_offloads()
+
         self.swap_numel = self.get_swap_numel_from_unused_memory()
         self._max_swap_numel = self.swap_numel + self._prefetch_numel
         self._states_prefetch_fired = False
@@ -588,30 +645,52 @@ class AdamWSwap(AdamW, SwapOptimizerOperate):
 
             if d2h_params:
                 # Chunk-level async D2H: one stream switch and one event per chunk
+                if self._backend is not None:
+                    # Free the previous chunk's sources now: its copy hid behind this
+                    # chunk's adamw and no newer D2H is in flight, keeping ≤1 chunk resident.
+                    self._drain_offloads()
                 update_event = torch.accelerator.current_stream().record_event()
                 with torch.accelerator.stream(self.swap_to_host_stream):
                     self.swap_to_host_stream.wait_event(update_event)
-                    state_copies = []
-                    dev_tensors = []
-                    for param in d2h_params:
-                        cpu_state = self.param_to_cpu_states_map[param]
-                        device_state = self.param_to_device_states_map.get(param)
-                        if device_state is None:
-                            continue
-                        for key in self.state_keys:
-                            dev = device_state.get(key)
-                            if dev is None:
+                    if self._backend is not None:
+                        remote_pairs = []
+                        for param in d2h_params:
+                            device_state = self.param_to_device_states_map.get(param)
+                            if device_state is None:
                                 continue
-                            dev_local = _local(dev)
-                            if dev_local.storage().size() == 0:
+                            for key in self.state_keys:
+                                dev = device_state.get(key)
+                                if dev is None:
+                                    continue
+                                dev_local = _local(dev)
+                                if dev_local.storage().size() == 0:
+                                    continue
+                                remote_pairs.append((param, key, dev_local))
+                        if remote_pairs:
+                            self._backend.offload_states(remote_pairs)
+                    else:
+                        state_copies = []
+                        dev_tensors = []
+                        for param in d2h_params:
+                            cpu_state = self.param_to_cpu_states_map[param]
+                            device_state = self.param_to_device_states_map.get(param)
+                            if device_state is None:
                                 continue
-                            state_copies.append((_local(cpu_state[key]), dev_local))
-                            dev_tensors.append(dev_local)
-                    self._batch_copy(state_copies)
-                    for dev_local in dev_tensors:
-                        dev_local.record_stream(self.swap_to_host_stream)
-                        dev_local.storage().resize_(0)
-                # param D2H stays blocking (pageable host memory)
+                            for key in self.state_keys:
+                                dev = device_state.get(key)
+                                if dev is None:
+                                    continue
+                                # Use local tensors to avoid per-op DTensor dispatch overhead
+                                dev_local = _local(dev)
+                                if dev_local.storage().size() == 0:
+                                    continue
+                                state_copies.append((_local(cpu_state[key]), dev_local))
+                                dev_tensors.append(dev_local)
+                        self._batch_copy(state_copies)
+                        for dev_local in dev_tensors:
+                            dev_local.record_stream(self.swap_to_host_stream)
+                            dev_local.storage().resize_(0)
+                # param D2H stays blocking (pageable host memory: non_blocking still synchronizes)
                 for param, param_local, param_was_cpu in updated:
                     if param_was_cpu:
                         param._local_tensor.copy_(param_local)
@@ -620,6 +699,9 @@ class AdamWSwap(AdamW, SwapOptimizerOperate):
 
         # Completion event for this step's D2H: the next step's H2D / backward prefetch wait on it across streams
         self._prev_step_d2h_event = self.swap_to_host_stream.record_event()
+        if self._backend is not None:
+            self._backend.release_offload_sources()
+            self._backend.drain_loads()
         return loss
 
     def _chunk_by_numel(self, params, budget):

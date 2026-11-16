@@ -157,6 +157,21 @@ class BaseTrainer:
     def setup(self):
         """Build all components. Call before train()."""
         self._init_distributed()
+        # bigmemory: reserve the single per-rank remote window *before* model
+        # load / optimizer build so the GVA base is stable and GVA is globally
+        # visible across the world. This is a collective (ralloc.initialize is
+        # global); barrier before/after keeps all ranks' windows placed before
+        # any rank proceeds to build.
+        if (
+            self.config.dram_pool is not None
+            and self.config.dram_pool.enabled
+            and self.config.dram_pool.backend == "bigmemory"
+        ):
+            from fsdp_turbo.memory.memfabric_adapter import init_window_owner
+
+            dist.barrier()
+            init_window_owner(self.config.dram_pool)
+            dist.barrier()
         self.tokenizer = self.build_tokenizer()
         self.model = self.build_model()
         self.optimizer = self.build_optimizer()
@@ -499,10 +514,19 @@ class BaseTrainer:
             betas=(self.config.optimizer.adam_beta1, self.config.optimizer.adam_beta2),
             eps=self.config.optimizer.adam_epsilon,
         )
+
         # Swap optimizer specific kwargs: None means use AdamWSwap internal defaults.
         # Only forward them for swap optimizers -- plain torch.optim optimizers
         # (e.g. AdamW) do not accept these and would raise on unexpected kwargs.
         if self.config.optimizer.optimizer_type == "AdamWSwap":
+            # bigmemory optimizer offload: the factory slices "optimizer" from the shared window owner
+            if (
+                self.config.optimizer.backend == "bigmemory"
+                and self.config.dram_pool.enabled
+                and self.config.dram_pool.backend == "bigmemory"
+            ):
+                kwargs["_bigmemory"] = True
+
             if self.config.optimizer.mem_fraction_static is not None:
                 kwargs["mem_fraction_static"] = self.config.optimizer.mem_fraction_static
             if self.config.optimizer.state_keys is not None:

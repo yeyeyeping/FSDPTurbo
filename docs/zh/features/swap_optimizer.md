@@ -6,8 +6,8 @@
 
 AdamW等优化器的状态（一阶动量`exp_avg`、二阶动量`exp_avg_sq`）通常占用与参数相当甚至更多的显存。Swap Optimizer通过`AdamWSwap`优化器实现：
 
-1. 初始化时，将优化器状态从device复制到pinned CPU内存（半驻留参数除外，见[半驻留](#半驻留)）。
-2. `step()`执行时，按当前可用显存将state升序分块回装到device，块内按参数组和dtype分桶调用fused adamw更新，更新后在专用swap流上**异步**交换回host。
+1. 初始化时，将优化器状态从device复制到卸载后端：默认是 pinned CPU 内存，也可配置为远端 DRAM 内存池（半驻留参数除外，见[半驻留](#半驻留)）。
+2. `step()`执行时，按当前可用显存将state升序分块回装到device，块内按参数组和dtype分桶调用fused adamw更新，更新后在专用swap流上**异步**交换回卸载后端。
 3. 通过分批回装，将峰值显存从“全部state”降低为“单批state”；通过批量拷贝压平FSDP切分碎参数场景的host下发开销。
 
 ## 配置方法
@@ -17,6 +17,7 @@ AdamW等优化器的状态（一阶动量`exp_avg`、二阶动量`exp_avg_sq`）
 ```yaml
 optimizer:
   optimizer_type: "AdamWSwap"
+  backend: "bigmemory"                         # 可选：local(default) / bigmemory（远端 DRAM 池）
   lr: 3.0e-4
   weight_decay: 0.1
   adam_beta1: 0.9
@@ -35,8 +36,9 @@ optimizer:
 | 参数 | 说明 |
 |---|---|
 | `optimizer_type` | 设为`AdamWSwap`即启用优化器状态交换 |
-| `mem_fraction_static` | 批量回装时允许使用的空闲显存比例，默认`0.8` |
-| `state_keys` | 参与交换的优化器状态键列表，缺省使用AdamWSwap内部默认（`exp_avg`、`exp_avg_sq`，amsgrad时含`max_exp_avg_sq`） |
+| `backend` | 优化器状态卸载后端：`local`（默认，pinned CPU 内存）或 `bigmemory`（远端 DRAM 池，需同时配置顶层的 `dram_pool` 与 `region.optimizer`） |
+| `mem_fraction_static` | 批量回装时允许使用的空闲显存比例，默认`0.9` |
+| `state_keys` | 参与交换的优化器状态键列表，缺省使用AdamWSwap内部默认（AdamW为`exp_avg`、`exp_avg_sq`） |
 | `param_prefetch` | 参与交换的参数预加载配置，缺省使用AdamWSwap内部默认（不提前加载） |
 | `prefetch_states_at_backward` | 触发states提前回装的module名模式（backward pre-hook），缺省为`null`（仅在`step()`内回装） |
 | `swap_chunk_numel` | 块预算上限（numel），实际取`min(swap_chunk_numel, swap_numel // 2)`（ping-pong双缓冲）；碎参数聚成多参数块、状态拷贝合并下发，大参数独占一块；缺省`null`（4M numel） |
@@ -86,6 +88,21 @@ optimizer:
 
 参数本体（`cpu_offload`场景）的D2H保持default流blocking：FSDP2管理的`_local_tensor`是pageable host内存，`non_blocking`实际仍会同步；states（字节大头，约为param的2~3倍）的pinned buffer才能真正异步。
 
+## 远端卸载后端（bigmemory）
+
+`optimizer.backend: "bigmemory"`时，states 不再落 pinned host，而是直接 D2G 到远端 DRAM 池的持久块，回装时 G2D 回传，**零 Host 中转**：
+
+- 构造期按 `param × state key` 各申请一个远端块；初始零状态按 param 聚合成一次 D2G 批量写入，异步时源张量在排空后释放。
+- `step()`内的 H2D 按块/backward 预取子批聚合成一次 G2D 批量；D2H 按块聚合成一次 D2G 批量。升序分块、ping-pong 双缓冲、子批事件与本地路径完全共用，只是搬运目标从 pinned host 换成远端块。
+- 异步 D2H 的源 states 最多保留一个块（下一块提交 D2H 前先排空上一块）；`step()`末尾对最后一块 `record_stream + resize_(0)` 释放显存，端点（HBM MR）在其后的边界统一释放。
+- H2D 端点在 load stream 排空后释放；激活值与优化器使用各自独立的 store 与方向表，端点不会跨业务误释放。
+- 半驻留参数与 0-numel 分片不申请远端块；`cpu_offload` 与半驻留的互斥约束不变。
+- 远端块跨迭代持久复用。`dram_pool.region.optimizer.size` 应按“参与交换的 state 总字节数”规划（世界总量，单 rank 实际为它除以 `LOCAL_WORLD_SIZE` 后向下 2M 对齐）；窗口耗尽会显式报错，不会静默覆盖。
+- 连接参数、异步搬运模式与配置校验见[远端内存池（Memfabric）卸载](./memfabric_remote_pool.md)。
+
+> [!NOTE]
+> `backend`只对交换型优化器（`AdamWSwap`）生效，普通`AdamW`不会产生状态卸载。若同时开启`dram_pool`，则要求至少有一个真实的 bigmemory 消费者（`AdamWSwap` 或激活值 bigmemory），否则配置校验会直接拒绝。
+
 ## step内调度（升序分块+批量拷贝）
 
 调度的成员集合在构造期固定，块预算随每步空闲显存在`step()`内重建：
@@ -128,3 +145,4 @@ optimizer:
 
 - 优化器状态占用显存比例高（大模型+AdamW）
 - 参数已通过FSDP2分片，但优化器状态仍占大量显存
+- 单节点本地 DRAM 不足，需要把优化器状态卸载到独立远端 DRAM 池（`optimizer.backend: "bigmemory"`）

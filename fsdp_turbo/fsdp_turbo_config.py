@@ -11,6 +11,7 @@ from pathlib import Path
 import torch
 import yaml
 
+from fsdp_turbo.memory.memfabric_adapter.config import DramPoolConfig, DramRegionConfig
 from fsdp_turbo.utils.dtype import get_dtype
 from fsdp_turbo.utils.log import print_rank
 from fsdp_turbo.utils.str_match import module_name_match
@@ -97,6 +98,10 @@ class OptimizerConfig:
     mem_fraction_static: Optional[float] = None
     # Swap optimizer (AdamWSwap) only: state keys participating in swap; None uses the default
     state_keys: Optional[List[str]] = None
+    # Swap backend for optimizer-state offload: 'local' (pin_memory, default) or
+    # 'bigmemory' (remote ralloc pool). Only meaningful when optimizer_type is a
+    # swap optimizer (AdamWSwap). Connection details live in ``dram_pool``.
+    backend: str = "local"
     # Swap optimizer (AdamWSwap) only: prefetch one param to device buffer if it sets True
     param_prefetch: Optional[bool] = False
     # Re-point CPU-offloaded gradients at their clipped device copies so
@@ -545,6 +550,10 @@ class MemoryConfig:
     mm_merge_chunk_tokens: int = 0
     swap_activation: bool = False
     swap_activation_plan: Optional[SwapActivationPlanConfig] = None
+    # Swap backend for activation offload: 'local' (pin_memory, default) or
+    # 'bigmemory' (remote ralloc pool). Connection details live in the top-level
+    # ``dram_pool`` section.
+    swap_backend: str = "local"
 
 
 @dataclass
@@ -566,6 +575,9 @@ class FSDPTurboConfig:
     module_patches: List[Dict[str, Any]] = field(default_factory=list)
     memory: MemoryConfig = field(default_factory=MemoryConfig)
     quantization: QuantizationConfig = field(default_factory=QuantizationConfig)
+    # Shared remote-memory-pool (ralloc) connection detail used when any
+    # feature's ``backend`` switch is 'bigmemory'.
+    dram_pool: DramPoolConfig = field(default_factory=DramPoolConfig)
 
     def __post_init__(self):
         if not isinstance(self.distributed.split_com_groups, bool):
@@ -587,6 +599,7 @@ class FSDPTurboConfig:
         self.validate_quantization_config()
         self.validate_moonep_config()
         self.validate_fsdp_config()
+        self.validate_dram_pool_config()
         self.validate_vp_config()
         self.validate_memory_snapshot_config()
         self.validate_profile_config()
@@ -1471,6 +1484,44 @@ class FSDPTurboConfig:
             # LP all-gather only applies when quantization is actually enabled.
             self.quantization.quantization_plan.enable_fsdp_low_precision_all_gather = False
 
+    def validate_dram_pool_config(self):
+        """Normalize and validate the shared remote-memory-pool (ralloc) config."""
+        if self.dram_pool is None:
+            self.dram_pool = DramPoolConfig()
+        self.dram_pool.validate()
+        # bigmemory offload consumers: optimizer-state (A) and activation (B).
+        optimizer_offload = self.optimizer.backend == "bigmemory" and self._optimizer_swap_enabled()
+        activation_offload = self.memory.swap_backend == "bigmemory" and self.memory.swap_activation
+        pool_enabled = self.dram_pool.enabled
+
+        # An enabled pool is only meaningful with the bigmemory ralloc backend.
+        if pool_enabled and self.dram_pool.backend != "bigmemory":
+            raise ValueError(
+                f"dram_pool.enabled=true requires dram_pool.backend='bigmemory'; got {self.dram_pool.backend!r}."
+            )
+        # Relationship is (A or B) and C: an enabled pool needs at least one
+        # consumer, and a disabled pool must not be consumed by any feature.
+        if pool_enabled and not (optimizer_offload or activation_offload):
+            raise ValueError(
+                "dram_pool.enabled=true (backend='bigmemory') but no feature offloads "
+                "to it; enable optimizer-state offload (optimizer.backend='bigmemory' "
+                "with optimizer_type=AdamWSwap) or activation offload "
+                "(memory.swap_backend='bigmemory' with swap_activation=true)."
+            )
+        if not pool_enabled and (optimizer_offload or activation_offload):
+            raise ValueError(
+                "dram_pool.enabled=false but a feature requests bigmemory offload "
+                "(optimizer.backend='bigmemory' and/or memory.swap_backend='bigmemory'); "
+                "either disable the offload(s) or set dram_pool.enabled=true."
+            )
+
+    def config_backend_bigmemory(self) -> bool:
+        """True when any feature requests the bigmemory backend."""
+        return self.optimizer.backend == "bigmemory" or self.memory.swap_backend == "bigmemory"
+
+    def _optimizer_swap_enabled(self) -> bool:
+        return self.optimizer.optimizer_type == "AdamWSwap"
+
     def __str__(self):
         import dataclasses as dc
 
@@ -1618,6 +1669,33 @@ def _dict_to_dataclass(cls, data):
     return cls(**kwargs)
 
 
+def _parse_dram_pool_config(data):
+    """Build a :class:`DramPoolConfig` from a ``dram_pool`` YAML dict.
+
+    Returns the default config when the section is absent/empty.
+    """
+    if data is None:
+        return DramPoolConfig()
+    if not isinstance(data, dict):
+        return DramPoolConfig()
+    cfg = _dict_to_dataclass(DramPoolConfig, data)
+    # `region` is Dict[str, DramRegionConfig]; the generic _dict_to_dataclass
+    # keeps the sub-dicts as plain dict, so coerce each entry explicitly.
+    region = cfg.region
+    if region:
+        import dataclasses as dc
+
+        region_fields = {f.name for f in dc.fields(DramRegionConfig)}
+        converted = {}
+        for name, value in region.items():
+            if isinstance(value, dict):
+                converted[name] = DramRegionConfig(**{k: v for k, v in value.items() if k in region_fields})
+            else:
+                converted[name] = value
+        cfg.region = converted
+    return cfg
+
+
 def load_config_from_yaml(yaml_path):
     yaml_path = Path(yaml_path)
     if not yaml_path.exists():
@@ -1696,6 +1774,10 @@ def load_config_from_yaml(yaml_path):
     else:
         quantization_cfg = QuantizationConfig()
 
+    # Extract dram_pool (shared remote memory pool / ralloc) sub-config
+    dram_pool_raw = raw.pop("dram_pool", None)
+    dram_pool_cfg = _parse_dram_pool_config(dram_pool_raw)
+
     valid_fields = {f.name for f in fields(FSDPTurboConfig)}
     extra_keys = set(raw.keys()) - valid_fields
     if extra_keys:
@@ -1711,5 +1793,6 @@ def load_config_from_yaml(yaml_path):
         distributed=distributed_cfg,
         memory=memory_cfg,
         quantization=quantization_cfg,
+        dram_pool=dram_pool_cfg,
         **filtered_raw,
     )

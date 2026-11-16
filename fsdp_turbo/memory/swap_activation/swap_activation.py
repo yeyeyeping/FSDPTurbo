@@ -6,16 +6,17 @@ import torch
 from fsdp_turbo.utils.log import print_rank
 from fsdp_turbo.utils.str_match import module_name_match, replace_first_segment_numbers
 from fsdp_turbo.memory.swap_activation.tensor_swap_manager import TensorSwapContext
+
 logger = logging.getLogger(__name__)
 
 
-def swap_activation_modules(model, plan):
+def swap_activation_modules(model, plan, backend=None):
     modules = get_swap_activation_modules(model, plan)
 
     for name, module in modules:
         print_rank(logger.debug, f'[Swap Activation] Applying swap activation to module: <{name}>\n')
         module_tag = replace_first_segment_numbers(name)
-        tensor_swap_context = TensorSwapContext(module_tag)
+        tensor_swap_context = TensorSwapContext(module_tag, backend=backend)
         module.forward = swap_activation_wrapper(module.forward, tensor_swap_context)
 
     return model
@@ -39,8 +40,10 @@ def swap_activation_wrapper(function, context, custom_check_fn=None):
             hidden_states = args[0]
 
         if custom_check_fn is None:
+
             def default_check_fn(x):
                 return x.data_ptr() == hidden_states.data_ptr()
+
             current_check_fn = default_check_fn
         else:
             current_check_fn = custom_check_fn

@@ -54,6 +54,10 @@
       <td>优化器状态卸载到CPU（<code>optimizer_type: AdamWSwap</code>）</td>
     </tr>
     <tr>
+      <td><a href="./memfabric_remote_pool.md">远端内存池（Memfabric）卸载</a></td>
+      <td>将激活值/优化器状态卸载到远端DRAM内存池，扩展本地DRAM容量</td>
+    </tr>
+    <tr>
       <td><a href="./fully_shard_parallel.md">CPU卸载</a></td>
       <td>FSDP2参数/梯度CPU卸载</td>
     </tr>

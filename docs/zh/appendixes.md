@@ -16,3 +16,9 @@
 | 分块损失（Chunk Loss） | 将损失计算按分块流水处理，避免大词表场景下logits全量物化 |
 | MXFP8 | Microscaling FP8量化格式，支持E4M3/E5M2/HIF8（hifloat8）等变体 |
 | MC2 | 昇腾提供的通信计算融合加速算子库，EP路径下用于加速专家计算 |
+| Memfabric | 远端内存池中间件，将独立部署的纯DRAM池接入训练卸载路径，提供ralloc分配与D2G/G2D数据搬运能力 |
+| ralloc | Memfabric远端内存分配接口，可按需扩展远端DRAM并获取全局虚拟地址gva |
+| D2G / G2D | Device到Global（远端）内存、Global到Device的数据搬运方向 |
+| GVA | ralloc申请的远端内存的全局虚拟地址 |
+| 搬运端点（MR） | 本地HBM buffer在ralloc中注册后的内存区域标识；异步搬运要求端点存活到对应stream排空 |
+| DRAM | 设备侧Host内存，区别于HBM（设备显存） |
