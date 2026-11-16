@@ -29,12 +29,23 @@ class Indexer(torch.nn.Module):
         super().__init__()
         # the index keys are derived from the compressor's latent, so only a layer that compresses
         # its own KV can produce them; every other indexer reads them from that layer's cache
+        self.chunking_plan = args.long_sequence_chunking_plan
+        self.stream_indexer_enabled = args.enable_long_sequence_chunking and self.chunking_plan.enable_stream_indexer
         self.owns_k = layer_id in args.kv_source_layers
         self.compress_ratio = args.compress_ratios[layer_id]
         self.is_candidate_source = layer_id == args.candidate_source_layer
         self.uses_candidates = 0 <= args.candidate_source_layer < layer_id
         self.candidate_topk_blocks = args.candidate_topk_blocks
         self.candidate_block_size = args.candidate_block_size
+        if (
+            self.stream_indexer_enabled
+            and self.is_candidate_source
+            and self.candidate_block_size > 0
+            and self.chunking_plan.index_key_tile % self.candidate_block_size
+        ):
+            raise ValueError(
+                "index_key_tile must be divisible by candidate_block_size for streamed candidate selection"
+            )
         self.use_fused_lightning_indexer = args.use_fused_lightning_indexer
         self.indexer_loss_coeff = args.indexer_loss_coeff
         self.lightning_indexer_page_size = args.lightning_indexer_page_size
@@ -67,12 +78,9 @@ class Indexer(torch.nn.Module):
         if self.owns_k:
             self.wk = Linear(args.head_dim, self.index_head_dim, dtype=torch.bfloat16)
             self.k_norm = RMSNorm(self.index_head_dim, args.norm_eps)
-            self.k_cache: torch.Tensor
-            self.register_buffer(
-                "k_cache",
-                torch.zeros(args.max_batch_size, args.max_seq_len // self.compress_ratio, args.index_head_dim),
-                persistent=False,
-            )
+            self._k_cache_shape = (args.max_batch_size, args.max_seq_len // self.compress_ratio, args.index_head_dim)
+            self.k_cache: torch.Tensor | None
+            self.register_buffer("k_cache", None, persistent=False)
 
     def forward(
         self,
@@ -157,6 +165,8 @@ class Indexer(torch.nn.Module):
             if self.training and start_pos == 0:
                 shared_attn.publish("index_k", k)
             else:
+                if self.k_cache is None:
+                    self.k_cache = k.new_zeros(self._k_cache_shape)
                 self.k_cache[:bsz, start_pos // ratio : start_pos // ratio + k.size(1)] = k
                 shared_attn.publish("index_k", self.k_cache)
 
@@ -243,9 +253,9 @@ def canonical_index_order(indices: torch.Tensor) -> torch.Tensor:
     """
     if indices.numel() == 0:
         return indices
-    sentinel = torch.iinfo(indices.dtype).max
-    ordered = indices.masked_fill(indices < 0, sentinel).sort(dim=-1).values
-    return torch.where(ordered == sentinel, torch.full_like(ordered, -1), ordered)
+    padding_sort_key = torch.iinfo(indices.dtype).max
+    ordered = indices.masked_fill(indices < 0, padding_sort_key).sort(dim=-1).values
+    return torch.where(ordered == padding_sort_key, torch.full_like(ordered, -1), ordered)
 
 
 def select_candidate_blocks(

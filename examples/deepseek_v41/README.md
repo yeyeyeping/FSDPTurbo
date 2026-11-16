@@ -200,7 +200,7 @@ SparseFlashMla 路径时，设置 `FSDP_TURBO_CMP_MASK_MODE_WITHOUT_KV=3`；A5
 | Packed TND/BSND SparseFlashMla 训练 | 支持；需配套 CANN 算子包 |
 | 官方 FP8/FP4 checkpoint 加载 | 暂不支持 |
 | V4.1 attention tensor parallel | 暂不支持 |
-| V4.1 eager KV-AllGather context parallel（小算子 CP） | 支持非 packing BSND 纯文本、图文及右侧 padding，可配合 Block 重计算；TP/Ulysses/KCP=1，关闭全部融合开关、Triton RoPE、chunk_batch 和 chunk_loss |
+| V4.1 BSND KV-AllGather CP | 支持非打包文本、图文及右侧padding，可配合Block重计算和[Chunk Loss](#chunk-loss) |
 | CSA2 跨层压缩状态与稀疏索引结构 | 支持构造与结构验证 |
 | CANN Compressor/CompressorGrad 融合压缩算子 | 可选；设置 `model.use_fused_compressor: true` |
 | Lightning Indexer 融合算子 | 可选；支持 Atlas A3（Ascend 910_93）、Ascend 910B/910C 和 Ascend950DT |
@@ -226,8 +226,7 @@ Ascend 910B/910C 使用 `LightningIndexerV2/SparseLightningIndexer`，Ascend950D
 安装提供 candidate source/consumer 算子的 `cann_ops_transformer` 或
 `cann_ops_transformer_custom`；Ascend950DT 路径需要 Python 3.11、`cannbotdsl`、
 `cannbot_arena_net_ops` 和配套 `cann_ops_transformer`，AOT profile 固定
-`index_topk=512`，并支持 64/128 的 PA page size。默认保持关闭，关闭时继续运行原
-BF16 `einsum + topk` 实现。当前融合路径仅接入训练/整段 prefill，尚未接入逐 token
+`index_topk=512`，并支持64/128的PA page size。关闭融合索引器时使用PyTorch实现。当前融合路径仅接入训练/整段prefill，尚未接入逐token
 decode 的累计序列元数据。
 
 MHC 融合开关同时替换每个 Attention/FFN 前的 projection、Sinkhorn、premix，以及
@@ -244,30 +243,28 @@ MHC 融合开关同时替换每个 Attention/FFN 前的 projection、Sinkhorn、
 `cann_ops_transformer` 与 CANN/torch-npu 版本配套；默认保持关闭，关闭时继续运行
 原 FP32 投影、softmax pooling 实现。
 
-小算子 CP 使用模型原生接口，配置如下：
+BSND训练使用模型原生的KV-AllGather CP。以下示例同时开启分块loss。
 
 ```yaml
 distributed:
   kv_allgather_parallel_size: 2
 ```
 
-支持非 packing BSND 文本、图文及右侧 padding。示例 Trainer 按 CP 数与各层压缩比
-要求补齐完整序列，补齐后不得超过 `data.max_seq_length`；仅接受前缀连续有效的
-二值 mask。labels 保持完整未移位，padding 目标被屏蔽，全局移位保留分片边界的预测目标。
-不支持左侧 padding、mask 空洞或 TND；TP/Ulysses/KCP 必须为 1，关闭全部融合开关、
-Triton RoPE、chunk_batch 和 chunk_loss。非 CP 训练可使用下文的 chunk loss。
+TP、Ulysses和KCP均设为1，关闭`memory.chunk_batch`。示例Trainer按CP大小和各层压缩比向右补齐序列，补齐后长度须在`data.max_seq_length`以内。各rank传入完整、未移位的`labels`。
 
-CP 可配合框架现有的非重入重计算，按 Block 开启：
+允许开启`model.use_sparse_flash_attn`、`use_fused_lightning_indexer`、`use_fused_compressor`、`use_fused_mhc`、`use_fused_clipped_swiglu`和`use_fused_vision_flash_attn`。
+
+按Block开启重计算时，显式传入跨层KV和索引状态，并完整重放CP/EP通信。
 
 ```yaml
 memory:
   recompute: true
   recompute_plan:
-    - model.layers.{*}
+    apply_modules:
+      - model.layers.{*}
+    flatten_inputs: true
+    early_stop: false
 ```
-
-CP 的跨层压缩 KV、索引和候选状态随层输入/输出显式传递，重放使用该层前向时的
-状态，不读取后续层覆盖的共享缓存。普通路径仍沿用原实现。
 
 图文数据设置 `data.is_multimodal: true` 并使用现有 processor。完整视觉融合后再切分
 语言序列，允许图片跨分片，保留 MoE 图像路由，Engram 历史排除图片和 padding。
@@ -307,7 +304,7 @@ Colwise/Rowwise 规则；`cp_plan` 也保持为空。
 
 ## Chunk Loss
 
-在所用 YAML 的 `memory` 下开启分块损失，默认关闭：
+非CP训练和原生BSND KV-AllGather CP均可在`memory`下开启分块损失，默认关闭。
 
 ```yaml
 memory:
@@ -315,32 +312,13 @@ memory:
   chunk_loss_size: 512
 ```
 
-`chunk_loss_size` 是每块的序列 token 数，必须为正整数。该功能沿用旧版
-DeepSeek-V4-Flash 的通用 `chunk_loss()`，逐块计算输出投影、交叉熵及其梯度，
-按整批有效标签数归一化。它支持 `head_compute_dtype` 的 FP32、BF16 和 HF32
-路径，交叉熵保持 FP32；HF32 仍需要配套的 Ascend 环境。
+`chunk_loss_size`是本卡每块的token数，须为正整数。有`labels`时，输出头分块计算词表投影和FP32交叉熵，返回`loss`和`logits=None`。没有`labels`时仍返回完整logits。投影支持FP32、BF16和HF32，HF32需要配套的Ascend环境。
 
-分块计算保留 padding、`-100` 标签及 packed TND 的文档边界屏蔽，也可用于
-图文训练。整批标签均被屏蔽时返回零 loss 和零梯度。它不能与 CP 同时开启，
-配置会在启动时拒绝该组合。
+BSND CP先在完整序列上移位标签，再切给各rank，保留跨卡边界的预测目标。CP组汇总各卡的loss之和，按全局有效目标数取平均，忽略padding和`-100`。packed-TND CP仍须关闭`memory.chunk_loss`。
 
 Recompute 与 activation swap 的 plan 可继续匹配 decoder 层，但不能覆盖
 `model.head` 或根模块（包括匹配它们的通配符）。分块求导使用的 `torch.func`
 不支持这些 wrapper 的 saved-tensor hooks；配置会提前拒绝该组合。
-
-有 `labels` 时，分块模式返回 `loss`，`logits=None`，不生成全量 logits，也
-不需要收集全部中间 hidden states。没有 `labels` 时仍沿用普通 logits 路径。
-adapter 初始化时直接调用已有
-`apply_chunkloss_module(head)`，forward 通过
-`self.model.head(hidden_states, self.loss_function, labels)` 进入模型自己的 loss 方法。
-adapter 保留原有的因果移位、padding 和 TND 边界屏蔽；普通投影复用通用
-`calculate_lm_loss`，HF32 分支沿用现有算子。原 head 类型、初始化分布、
-`model.head.weight` 参数名与 FSDP forward 边界保持不变。
-`ParallelHead` 继承 `nn.Linear`，不使用 bias，权重仍在 FSDP 分片后初始化。
-
-模型工厂继续使用原有 `chunk_loss`、`chunk_loss_size` 参数，训练入口与 YAML
-保持不变，不额外传递工厂或 loss 回调；不新增独立 loss 文件。
-`fsdp_turbo/memory/chunk_loss/chunkloss_lm_head.py` 保持主仓原样。
 
 沿用主仓通用实现，跨块权重梯度按传入 head 权重的 dtype 累加。
 BF16 head 投影配合 BF16 梯度累加时，该缓冲区占用为
@@ -497,7 +475,24 @@ CPU/NPU 搬运，不依赖 `cann_ops_transformer`，当前仅面向 eager 正确
 算子包不支持直接注册 Host storage 时，eager 会在每次 forward 重新提交；
 `torch.compile` 会显式拒绝该路径，避免产生表未更新的静默错误。Host 表不参与 TP，
 可以与当前仅切分 shared expert 的 TP plan 共存；当前仍不支持对 Engram 模块本身应用 TP、
-PP 或跨 EP degree checkpoint 转换；小算子 KV-AllGather CP 已支持，其他 CP 组合仍不支持。
+PP或跨EP degree checkpoint转换；BSND KV-AllGather CP已支持，其他CP组合仍不支持。
 
 token 压缩、特殊 token 处理和 hash multiplier 已与发布参考实现保持同一 ABI。压缩词表
 不是 99,092 时会直接失败，不再通过告警后静默改写配置。
+
+### CP长序列分块
+
+`enable_long_sequence_chunking`默认为`false`。设为`true`后，FP32索引器、CP注意力、共享专家和融合MHC按`long_sequence_chunking_plan`的设置分块。融合索引器独立启用，其top-k不受下表中索引器分块参数的影响。
+`long_sequence_chunking_plan`接受以下覆盖值：
+
+| 参数 | 默认值 | 含义 |
+| --- | ---: | --- |
+| enable_stream_indexer | true | 允许超过阈值后流式选择top-k |
+| max_dense_index_elements | 134217728 | batch × 本卡长度 × 索引头数 × 全局长度超过此值时流式处理 |
+| index_query_tile / index_key_tile | 256 / 8192 | 每块的本卡query数和全局压缩key数 |
+| candidate_query_tile | 16 | 消费候选块时每块的query数 |
+| attention_query_tile | 256 | CP注意力每块的本卡query数，0表示整段计算 |
+| shared_expert_chunk_size | 2048 | CP共享专家每块的本卡token数，0关闭 |
+| mhc_pre_sequence_tile_size | 2048 | 融合MHC premix每块的序列长度，0关闭 |
+
+使用候选源层时，index_key_tile应为candidate_block_size的倍数。ChunkMoE、Block重计算和分块loss使用各自的配置。

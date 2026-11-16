@@ -30,6 +30,7 @@ Python调用方可直接传入`RecomputePlanConfig`，并通过`MemoryConfig.op_
 |---|---|---|
 | `apply_modules` | `[]` | 模块 pattern 列表；条目也可写成`module.pattern.method_name`，此时只重计算匹配模块上的指定方法 |
 | `flatten_inputs` | `False` | 是否把`(args, kwargs)`整体展平为位置参数后再交给 checkpoint |
+| `early_stop` | `True` | 默认保留PyTorch当前的提前停止策略；包含CP/EP通信的完整Block设为`False`，确保重放执行到函数末尾 |
 | `swap_inputs` | `False` | 将`apply_modules`指定的checkpoint边界输入通过共享缓存换到主机内存 |
 | `use_reentrant` | `false` | YAML可显式指定非重入检查点，当前只支持`false` |
 | `op_replay_scopes` | `[]` | 算子重放范围。可在`memory`下或YAML的`recompute_plan`下配置一处 |

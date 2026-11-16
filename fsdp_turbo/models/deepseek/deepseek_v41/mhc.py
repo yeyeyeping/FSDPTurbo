@@ -24,6 +24,9 @@ class MHCPre(nn.Module):
     def __init__(self, args: ModelArgs) -> None:
         super().__init__()
         self.use_fused_mhc = args.use_fused_mhc
+        self.sequence_tile_size = (
+            args.long_sequence_chunking_plan.mhc_pre_sequence_tile_size if args.enable_long_sequence_chunking else 0
+        )
         self.hc_mult = args.hc_mult
         self.hc_sinkhorn_iters = args.hc_sinkhorn_iters
         self.hc_eps = args.hc_eps
@@ -45,6 +48,7 @@ class MHCPre(nn.Module):
                 hc_scale,
                 hc_base,
                 pre_mix,
+                sequence_tile_size=self.sequence_tile_size,
                 hc_mult=self.hc_mult,
                 num_iters=self.hc_sinkhorn_iters,
                 hc_eps=self.hc_eps,

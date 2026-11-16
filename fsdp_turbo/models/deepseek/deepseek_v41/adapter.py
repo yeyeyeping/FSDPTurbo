@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import math
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -90,7 +91,7 @@ class DeepseekV41ForCausalLMAdapter(nn.Module):
     ) -> None:
         """Assemble an optional loss-aware head before parallel wrapping.
 
-        The head calls this adapter's loss_function with already shifted targets.
+        The head receives already shifted targets without CP and complete targets with CP.
         """
         super().__init__()
         self.model = backbone
@@ -103,6 +104,30 @@ class DeepseekV41ForCausalLMAdapter(nn.Module):
         if chunk_loss:
             apply_chunkloss_module(backbone.head)
 
+    def _cp_chunk_loss_function(self, hidden_states, head_weight, head_bias, labels, *, group):
+        """Compute globally normalized CP chunk loss inside the FSDP-managed head call."""
+        from fsdp_turbo.distributed.context_parallel.loss import cp_chunk_lm_loss
+
+        compute_dtype = self.model.head.compute_dtype
+        hidden_states = hidden_states.to(compute_dtype)
+        head_weight = head_weight.to(compute_dtype)
+        if head_bias is not None:
+            head_bias = head_bias.to(compute_dtype)
+
+        def compute_local_chunk_loss(hidden_states, head_weight, loss_kwargs_chunks, chunk_size):
+            return compute_chunk_loss(
+                hidden_states, head_weight, head_bias, calculate_lm_loss, loss_kwargs_chunks, chunk_size
+            )
+
+        return cp_chunk_lm_loss(
+            hidden_states,
+            labels,
+            head_weight,
+            group,
+            chunk_size=self.chunk_size,
+            chunk_loss_fn=compute_local_chunk_loss,
+        )
+
     def loss_function(
         self,
         hidden_states: torch.Tensor,
@@ -110,7 +135,7 @@ class DeepseekV41ForCausalLMAdapter(nn.Module):
         head_bias: torch.Tensor | None,
         shift_labels: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Compute chunked mean loss for aligned labels, or full logits without labels.
+        """Compute chunked loss for aligned labels, or full logits without labels.
 
         Called by the public head interface inside its FSDP forward boundary.
         Targets equal to -100 are ignored; entirely ignored targets yield zero.
@@ -183,6 +208,21 @@ class DeepseekV41ForCausalLMAdapter(nn.Module):
             layer.attn.cp_runtime = runtime
             driven.append(layer.attn)
         return driven
+
+    def configure_context_parallel(
+        self,
+        *,
+        cp_group: torch.distributed.ProcessGroup,
+        ulysses_group: torch.distributed.ProcessGroup | None,
+    ) -> None:
+        """Bind an external CP group to native KV-AllGather attention and loss.
+
+        The Ulysses group may be absent or contain one rank; DeepSeek splits
+        the sequence over the complete CP group and does not implement Ulysses attention.
+        """
+        if ulysses_group is not None and torch.distributed.get_world_size(ulysses_group) != 1:
+            raise NotImplementedError("DeepSeek-V4.1 CP supports KV-AllGather, not Ulysses.")
+        self.set_context_parallel_group(cp_group)
 
     def forward(
         self,
@@ -319,7 +359,10 @@ class DeepseekV41ForCausalLMAdapter(nn.Module):
             if attention_mask is not None:
                 shift_labels = shift_labels.masked_fill(~attention_mask[:, 1:].bool(), -100)
 
-        if self.enable_chunk_loss and shift_labels is not None:
+        if self.enable_chunk_loss and labels is not None and cp_group is not None:
+            loss = self.model.head(hidden_states, partial(self._cp_chunk_loss_function, group=cp_group), labels)
+            logits = None
+        elif self.enable_chunk_loss and shift_labels is not None:
             logits = None
             loss = self.model.head(hidden_states[:, :-1], self.loss_function, shift_labels)
         else:

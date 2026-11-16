@@ -21,7 +21,7 @@ class ContextParallelAttentionState(NamedTuple):
     compress_kv: torch.Tensor | None = None
     index_k: torch.Tensor | None = None
     topk_idxs: torch.Tensor | None = None
-    candidates: torch.Tensor | None = None
+    candidates: torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None = None
     indexer_inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
 
 

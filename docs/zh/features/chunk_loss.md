@@ -32,6 +32,10 @@ Qwen3.8和Kimi K3的Chunk Loss均支持与CP组合。Kimi K3上超长序列（10
 - 跨rank归一化沿用CP损失机制：loss和在forward内all-reduce（反向乘`world_size`补偿FSDP平均），分母为全局有效token数；
 - 输出`logits=None`（训练器只消费`loss`）。
 
+DeepSeek-V4.1的原生KV-AllGather CP支持`enable_chunk_loss: true`，并以`chunk_loss_size`控制每次输出头投影的token数。它通过输出头回调复用`cp_chunk_lm_loss`的标签移位、CP切分和全局归一化，同时保留DeepSeek输出头的计算精度设置。这样既保留跨rank边界的下一个token目标，也避免物化完整本地序列的logits。用法见[上下文并行](./context_parallel.md)。
+
+其他模型或CP实现仍需检查各自的接线，不能据此直接开启两者组合。
+
 ## 适用场景
 
 - 大词表模型（vocab_size > 100k）

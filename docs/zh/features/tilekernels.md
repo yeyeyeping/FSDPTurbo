@@ -79,7 +79,7 @@ Python中使用 `ModelConfig(tilekernels={"tilekernels_mhc_post": True})`，交�
 
 旧的 `enable` / `use_tilekernels_mhc_post` 双开关写法不再支持，迁移为上述单开关：新值取旧两项的逻辑与。旧键会明确报错，避免静默改变选择。
 
-当前DeepSeek-V4.1原生KV-AllGather CP要求融合算子关闭，TileKernels post同样受该校验约束。TND的post按token独立计算，接口语义兼容，但packed训练未验证；原有fused compressor/indexer的packed限制保持不变。
+DeepSeek-V4.1的原生BSND KV-AllGather CP允许开启`model.use_sparse_flash_attn`、`use_fused_lightning_indexer`、`use_fused_compressor`、`use_fused_mhc`、`use_fused_clipped_swiglu`和`use_fused_vision_flash_attn`。TND的post按token独立计算，接口语义兼容，但packed训练未验证；原有fused compressor/indexer的packed限制保持不变。
 
 #### 算子输入
 

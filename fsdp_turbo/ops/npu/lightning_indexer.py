@@ -218,6 +218,7 @@ def _sequence_metadata(
     key_length: int,
     compress_ratio: int,
     attention_mask: torch.Tensor | None,
+    query_start: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
     batch_size, sequence_length = query.shape[:2]
     device = query.device
@@ -237,9 +238,13 @@ def _sequence_metadata(
                 f"{(batch_size, sequence_length)}, got {tuple(attention_mask.shape)}"
             )
         seqused_q = attention_mask.to(device=device, dtype=torch.int32).sum(dim=-1, dtype=torch.int32)
-    seqused_k = torch.div(seqused_q, compress_ratio, rounding_mode="floor")
+    # mask_mode=3 right-aligns these Q rows to the end of the uncompressed KV prefix.
+    prefix_end = seqused_q
+    if query_start:
+        prefix_end = torch.where(seqused_q > 0, seqused_q + query_start, 0)
+    seqused_k = torch.div(prefix_end, compress_ratio, rounding_mode="floor")
     seqused_k.clamp_(max=key_length)
-    residual = seqused_q.remainder(compress_ratio) if compress_ratio != 1 else None
+    residual = prefix_end.remainder(compress_ratio) if compress_ratio != 1 else None
     return cu_seqlens_q, seqused_q.contiguous(), seqused_k.contiguous(), residual
 
 
@@ -253,12 +258,13 @@ def _fused_quant_lightning_indexer(
     index_offset: int,
     attention_mask: torch.Tensor | None,
     page_size: int,
+    query_start: int = 0,
     candidate_topk_blocks: int = -1,
     candidate_block_size: int = -1,
     candidate_block_indices: torch.Tensor | None = None,
     candidate_block_length: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-    """Run QLI or QSLI and return indices plus optional QLI candidates."""
+    """Run QLI or QSLI on query rows starting at the given global token position."""
     if query.device.type != "npu":
         raise ValueError("Fused DS41 lightning indexers require NPU tensors")
     if query.ndim != 4 or query.shape[2:] != (32, 128):
@@ -283,7 +289,9 @@ def _fused_quant_lightning_indexer(
     batch_size, sequence_length = query.shape[:2]
     packed_query, query_scale = _pack_mxfp4(query.reshape(-1, 32, 128))
     packed_key, key_scale, block_table = _make_paged_key(key, page_size)
-    cu_q, used_q, used_k, residual = _sequence_metadata(query, key.shape[1], compress_ratio, attention_mask)
+    cu_q, used_q, used_k, residual = _sequence_metadata(
+        query, key.shape[1], compress_ratio, attention_mask, query_start
+    )
     weights = head_weights.reshape(-1, 32).float().contiguous()
     sequence_kwargs = dict(
         cu_seqlens_q=cu_q,
@@ -533,12 +541,13 @@ def fused_lightning_indexer(
     index_offset: int,
     attention_mask: torch.Tensor | None,
     page_size: int,
+    query_start: int | None = None,
     candidate_topk_blocks: int = -1,
     candidate_block_size: int = -1,
     candidate_block_indices: torch.Tensor | None = None,
     candidate_block_length: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-    """Select the fused DS41 indexer implementation for the current Ascend SoC."""
+    """Select the DS41 kernel. For BSND CP, query_start locates local Q in the global KV prefix."""
     common_kwargs = dict(
         topk=topk,
         compress_ratio=compress_ratio,
@@ -556,8 +565,11 @@ def fused_lightning_indexer(
             key,
             head_weights,
             page_size=page_size,
+            query_start=query_start or 0,
             **common_kwargs,
         )
+    if query_start is not None:
+        raise NotImplementedError("The fused BSND CP indexer requires the Ascend950 QLI/QSLI backend.")
     return _fused_candidate_lightning_indexer(
         query,
         key,

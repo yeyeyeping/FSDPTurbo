@@ -6,6 +6,7 @@ from functools import lru_cache
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.utils.checkpoint import checkpoint
 
 from fsdp_turbo.ops.rms_norm import rms_norm
 from fsdp_turbo.ops.rope import inplace_rope
@@ -256,7 +257,14 @@ class MoE(nn.Module):
             use_fused_clipped_swiglu=args.use_fused_clipped_swiglu,
         )
 
-    def forward(self, x: torch.Tensor, image_mask: torch.Tensor | None = None) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        image_mask: torch.Tensor | None = None,
+        *,
+        shared_expert_chunk_size: int = 0,
+    ) -> torch.Tensor:
+        """Run routed and shared experts; CP may recompute the shared expert in token chunks."""
         shape = x.size()
         x = x.view(-1, self.dim)
         weights, indices = self.gate(x, None if image_mask is None else image_mask.flatten())
@@ -264,6 +272,19 @@ class MoE(nn.Module):
         # Match the reference accumulation: routed experts are accumulated in
         # FP32, the shared expert is added in FP32, and only the complete MoE
         # result is converted back to the residual-stream dtype.
+        if shared_expert_chunk_size and x.shape[0] > shared_expert_chunk_size:
+            # ChunkMoE covers routed experts only; recompute shared SwiGLU tiles in backward.
+            output_chunks = []
+            for start in range(0, x.shape[0], shared_expert_chunk_size):
+                end = start + shared_expert_chunk_size
+                shared_output = checkpoint(
+                    self.shared_experts,
+                    x[start:end],
+                    use_reentrant=False,
+                    preserve_rng_state=False,
+                )
+                output_chunks.append((routed_output[start:end].float() + shared_output.float()).to(x.dtype))
+            return torch.cat(output_chunks, dim=0).view(shape)
         output = routed_output.float() + self.shared_experts(x).float()
         return output.type_as(x).view(shape)
 
@@ -273,7 +294,9 @@ class SharedExpertOverlapMoE(MoE):
 
     experts_cls = DispatchOverlapExperts
 
-    def forward(self, x: torch.Tensor, image_mask: torch.Tensor | None = None) -> torch.Tensor:
+    def forward(
+        self, x: torch.Tensor, image_mask: torch.Tensor | None = None, *, shared_expert_chunk_size: int = 0
+    ) -> torch.Tensor:
         """Preserve FP32 branch accumulation and one final cast to the residual dtype."""
         shape = x.size()
         x = x.view(-1, self.dim)
@@ -282,7 +305,16 @@ class SharedExpertOverlapMoE(MoE):
 
         def compute_shared():
             nonlocal shared_output
-            shared_output = self.shared_experts(x)
+            if shared_expert_chunk_size and x.shape[0] > shared_expert_chunk_size:
+                shared_output = torch.cat(
+                    [
+                        checkpoint(self.shared_experts, chunk, use_reentrant=False, preserve_rng_state=False)
+                        for chunk in x.split(shared_expert_chunk_size)
+                    ],
+                    dim=0,
+                )
+            else:
+                shared_output = self.shared_experts(x)
 
         routed_output = self.experts(x, indices, weights, dispatch_overlap=compute_shared)
         if shared_output is None:
@@ -315,6 +347,8 @@ class Block(nn.Module):
         super().__init__()
         self.layer_id = layer_id
         self.norm_eps = args.norm_eps
+        plan = args.long_sequence_chunking_plan
+        self.shared_expert_chunk_size = plan.shared_expert_chunk_size if args.enable_long_sequence_chunking else 0
         if attention_cls is None:
             attention_cls = type(self).attention_cls
         if attention_cls is None:
@@ -456,7 +490,11 @@ class Block(nn.Module):
             x, attn_pre, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base
         )
         x = self.ffn_norm(x)
-        x = self.ffn(x, image_mask)
+        x = self.ffn(
+            x,
+            image_mask,
+            shared_expert_chunk_size=self.shared_expert_chunk_size if cp_group is not None else 0,
+        )
         x = self.hc_post(x, residual, ffn_post, ffn_comb)
         return (x, ffn_pre, cp_state) if cp_group is not None else (x, ffn_pre)
 

@@ -66,17 +66,38 @@ def test_invalid_contracts_and_boolean_config():
     assert ModelConfig().use_deepgemm_wo_a is False
 
 
-def test_deepgemm_rejected_by_native_context_parallelism():
-    """
-    Author: tichang
-    Date: 2026-10-22
-    Description: Reject a fused flag that the native CP path would otherwise ignore.
-    Remarks: Configuration-only test; no distributed processes or devices needed.
-    """
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"use_deepgemm_wo_a": True},
+        {"use_triton_inplace_rope": True},
+        {"use_fused_partial_rotary": True},
+        {"tilekernels": {"tilekernels_mhc_post": True}},
+    ],
+)
+def test_native_cp_rejects_unsupported_fused_options(options):
+    with pytest.raises(ValueError, match="DeepSeek-V4.1 BSND CP"):
+        FSDPTurboConfig(model=ModelConfig(**options), distributed=DistributedConfig(kv_allgather_parallel_size=2))
+
+
+def test_native_cp_allows_a5_fused_operators_together():
+    model = ModelConfig(
+        use_sparse_flash_attn=True,
+        use_fused_lightning_indexer=True,
+        use_fused_compressor=True,
+        use_fused_mhc=True,
+        use_fused_clipped_swiglu=True,
+        use_fused_vision_flash_attn=True,
+    )
+    FSDPTurboConfig(model=model, distributed=DistributedConfig(kv_allgather_parallel_size=2))
+
+
+@pytest.mark.parametrize("flash,indexer", [(True, False), (False, True), (True, True)])
+def test_native_cp_allows_sparse_flash_attention_and_fused_indexer_independently(flash, indexer):
     distributed = DistributedConfig(kv_allgather_parallel_size=2)
-    with pytest.raises(ValueError, match='requires all fused flags'):
-        FSDPTurboConfig(model=ModelConfig(use_deepgemm_wo_a=True), distributed=distributed)
-    FSDPTurboConfig(model=ModelConfig(use_deepgemm_wo_a=False), distributed=distributed)
+    FSDPTurboConfig(
+        model=ModelConfig(use_sparse_flash_attn=flash, use_fused_lightning_indexer=indexer), distributed=distributed
+    )
 
 
 @pytest.fixture(name='projection_backend')

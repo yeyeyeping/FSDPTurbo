@@ -140,7 +140,20 @@ DeepSeek-V4.1的KV AllGather CP将序列切成连续等长分片，Q保持本地
 2. rank 0没有左邻居，其halo用Engram pad token填充——与`NgramHashState`在n-gram回看越过序列起点时的替换值完全一致；
 3. 各rank在`[halo | 本地分片]`上计算哈希，再切回本地行。
 
-该做法与全量all-gather后哈希逐位等价（已在确定性8卡训练中对拍验证），且交换载荷与CP并行度、序列长度无关。KV AllGather CP当前仅支持训练模式下的纯文本等长分片，不支持padding、图像输入与decode缓存。
+## DeepSeek-V4.1 BSND长序列训练
+
+训练时，非packing的`BSND`批次通过`distributed.kv_allgather_parallel_size > 1`启用KV AllGather。Ulysses、KCP和TP均设为1，关闭`memory.chunk_batch`。外部训练框架可在FSDP分片前调用`model.configure_context_parallel(cp_group=..., ulysses_group=None)`。
+
+纯文本按序列连续等分，图文批次在图文融合后切分。支持右侧padding，全局长度须能被`CP大小 × 各生效压缩比的最小公倍数`整除，且不超过`max_seq_len`。计算loss时，各rank传入完整、未移位的`labels`。打包输入见下文packed-TND一节。
+
+| 配置 | 作用 |
+|---|---|
+| `enable_long_sequence_chunking`、`long_sequence_chunking_plan` | 总开关默认为`false`，设为`true`后分块配置生效。`attention_query_tile`控制本卡Q投影、注意力和输出投影的分块重算，`shared_expert_chunk_size`控制共享专家，`mhc_pre_sequence_tile_size`控制融合MHC premix。三项均可设为`0`单独关闭。使用FP32索引器时，`enable_stream_indexer`控制超过`max_dense_index_elements`后是否分块选top-k。 |
+| `memory.chunk_loss`、`memory.chunk_loss_size` | 按本卡token分块计算词表投影和交叉熵。先在完整序列上移位标签，再切给各rank，保留跨卡的下一个token目标，按全局有效目标数归一化。 |
+
+Turbo示例从`model.config_path`指向的模型JSON读取长序列分块参数，FSDPTraining则可在YAML的`model`段配置。做整层重计算时，在`recompute_plan`中指定`model.layers.{*}`或具体层，设置`flatten_inputs: true`、`early_stop: false`，以便重放跨层KV和CP/EP通信。[分块参数定义](../../../fsdp_turbo/models/deepseek/deepseek_v41/model_args.py)
+
+A5的BSND CP还可开启`use_fused_compressor`、`use_fused_mhc`、`use_fused_clipped_swiglu`和`use_fused_vision_flash_attn`。
 
 ## 注意事项
 

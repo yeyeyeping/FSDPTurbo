@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 import torch
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from fsdp_turbo.ops.cpu.sinkhorn import hc_split_sinkhorn_cpu
 
@@ -143,9 +144,10 @@ def _clone_with_grad(tensors):
     return [tensor.detach().clone().requires_grad_(True) for tensor in tensors]
 
 
-def _fused_pre(inputs):
+def _fused_pre(inputs, tile_size=2048):
     return mhc_npu.fused_mhc_pre_sinkhorn_premix(
         *inputs,
+        sequence_tile_size=tile_size,
         hc_mult=_HC_MULT,
         num_iters=_NUM_ITERS,
         hc_eps=_HC_EPS,
@@ -215,3 +217,31 @@ def test_h_pre_cross_layer_gradient_is_not_counted_twice(cpu_mhc_ops):
         ("x", "phi", "alpha", "bias", "premix"), fused_first, reference_first
     ):
         _assert_gradient_matches_reference(name, fused_tensor.grad, reference_tensor.grad)
+
+
+def test_tiled_mhc_pre_matches_full_forward_and_backward(cpu_mhc_ops):
+    inputs = _make_inputs(seed=4, batch=2, seq=5)
+    full_inputs = _clone_with_grad(inputs)
+    full_outputs = _fused_pre(full_inputs, tile_size=0)
+    upstream = tuple(torch.ones_like(output) * (index + 1) for index, output in enumerate(full_outputs))
+    full_gradients = torch.autograd.grad(full_outputs, full_inputs, grad_outputs=upstream)
+
+    tiled_inputs = _clone_with_grad(inputs)
+    tiled_outputs = _fused_pre(tiled_inputs, tile_size=2)
+    tiled_gradients = torch.autograd.grad(tiled_outputs, tiled_inputs, grad_outputs=upstream)
+
+    for actual, expected in zip(tiled_outputs, full_outputs, strict=True):
+        torch.testing.assert_close(actual, expected)
+    for actual, expected in zip(tiled_gradients, full_gradients, strict=True):
+        torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+
+
+def test_tiled_mhc_pre_supports_outer_recompute(cpu_mhc_ops):
+    inputs = _clone_with_grad(_make_inputs(seed=5, batch=1, seq=5))
+    h_pre = checkpoint(lambda *tensors: _fused_pre(tensors, tile_size=2)[-1], *inputs, use_reentrant=False)
+    h_pre.sum().backward()
+
+    reference_inputs = _clone_with_grad(_make_inputs(seed=5, batch=1, seq=5))
+    _reference_pre(*reference_inputs[:4]).sum().backward()
+    for actual, expected in zip(inputs[:4], reference_inputs[:4], strict=True):
+        torch.testing.assert_close(actual.grad, expected.grad, rtol=1e-5, atol=1e-5)

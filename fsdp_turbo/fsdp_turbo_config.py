@@ -1061,20 +1061,16 @@ class FSDPTurboConfig:
                 raise ValueError("DeepSeek-V4.1 CP currently supports BSND input only.")
             if any(
                 (
-                    self.model.use_sparse_flash_attn,
-                    self.model.use_fused_lightning_indexer,
-                    self.model.use_fused_compressor,
-                    self.model.use_fused_mhc,
                     any(self.model.tilekernels.values()),
-                    self.model.engram_gate_impl != "eager",
-                    self.model.use_fused_clipped_swiglu,
                     self.model.use_triton_inplace_rope,
                     self.model.use_deepgemm_wo_a,
-                    self.model.use_fused_vision_flash_attn,
                     self.model.use_fused_partial_rotary,
                 )
             ):
-                raise ValueError("DeepSeek-V4.1 CP requires all fused flags and Triton RoPE disabled.")
+                raise ValueError(
+                    "DeepSeek-V4.1 BSND CP requires tilekernels.tilekernels_mhc_post, use_triton_inplace_rope, "
+                    "use_deepgemm_wo_a and use_fused_partial_rotary to be disabled."
+                )
 
         self._validate_kda_cp_config()
         plan = self.distributed.cp_plan

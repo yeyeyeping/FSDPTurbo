@@ -7,7 +7,7 @@ from typing import Callable, List, Optional
 
 from torch import nn
 from torch.utils._pytree import tree_flatten, tree_unflatten
-from torch.utils.checkpoint import checkpoint
+from torch.utils.checkpoint import checkpoint, set_checkpoint_early_stop
 
 from fsdp_turbo.utils.log import print_rank
 from fsdp_turbo.utils.str_match import module_name_match
@@ -139,6 +139,12 @@ class RecomputePlanConfig:
         default=False,
         metadata={"help": "Offload eligible checkpoint inputs through the shared swap cache."},
     )
+    early_stop: bool = field(
+        default=True,
+        metadata={
+            "help": "Stop replay after saved tensors are rebuilt; disable for full replay of collective operations."
+        },
+    )
 
 
 def recompute_modules(
@@ -196,6 +202,7 @@ def recompute_modules(
             plan.flatten_inputs,
             module,
             input_context=input_context,
+            early_stop=plan.early_stop,
         )
     wrapped_module_ids = {id(module) for _, module in modules}
     wrapped_methods = set()
@@ -241,7 +248,13 @@ def _apply_recompute_method(
         setattr(
             module,
             method_name,
-            recompute_wrapper(method, context_fn_factory, plan.flatten_inputs, input_context=input_context),
+            recompute_wrapper(
+                method,
+                context_fn_factory,
+                plan.flatten_inputs,
+                input_context=input_context,
+                early_stop=plan.early_stop,
+            ),
         )
         wrapped_methods.add(method_key)
     if not matched:
@@ -374,6 +387,7 @@ def recompute_wrapper(
     module: Optional[nn.Module] = None,
     *,
     input_context: CheckpointInputContextFactory = nullcontext,
+    early_stop: bool = True,
 ) -> Callable[..., object]:
     """Wrap a callable with non-reentrant checkpointing.
 
@@ -383,6 +397,8 @@ def recompute_wrapper(
         flatten_inputs: Whether to flatten the full argument tree before checkpointing.
         module: Owning module passed to the factory, or ``None`` for method targets.
         input_context: Context factory entered before checkpoint saves its inputs.
+        early_stop: False forces complete replay, including trailing collectives;
+            True preserves the ambient PyTorch policy.
 
     Returns:
         A wrapper that invokes ``function`` through non-reentrant checkpointing.
@@ -416,7 +432,12 @@ def recompute_wrapper(
             args, kwargs = bound.args, bound.kwargs
 
         checkpoint_kwargs = {} if context_fn is None else {'context_fn': context_fn}
-        with input_context():
+        # PyTorch captures this policy during the original forward. Replay-only
+        # contexts cannot prevent ranks from stopping before different collectives.
+        # Leave the ambient PyTorch policy intact for the default plan, so an
+        # enclosing checkpoint can still request complete nested replay.
+        replay_policy = nullcontext() if early_stop else set_checkpoint_early_stop(False)
+        with input_context(), replay_policy:
             if flatten_inputs:
                 flattened_function, unique_leaves = _flatten_call(function, args, kwargs)
                 return checkpoint(flattened_function, *unique_leaves, use_reentrant=False, **checkpoint_kwargs)

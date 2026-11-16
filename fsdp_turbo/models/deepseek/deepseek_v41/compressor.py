@@ -35,26 +35,14 @@ class Compressor(nn.Module):
         if compress_ratio > 1:
             self.wgate = Linear(args.dim, head_dim, dtype=torch.float32)
             if self.use_fused_compressor:
-                state_block_size = min(args.max_seq_len, 1024)
-                state_blocks_per_sequence = math.ceil(args.max_seq_len / state_block_size)
-                self.fused_state_block_size = state_block_size
-                self.register_buffer(
-                    "fused_state_cache",
-                    torch.zeros(
-                        1 + args.max_batch_size * state_blocks_per_sequence,
-                        state_block_size,
-                        2 * head_dim,
-                        dtype=torch.float32,
-                    ),
-                    persistent=False,
+                self.fused_state_block_size = min(args.max_seq_len, 1024)
+                self._fused_decode_table_shape = (
+                    args.max_batch_size,
+                    math.ceil(args.max_seq_len / self.fused_state_block_size),
                 )
-                self.register_buffer(
-                    "fused_state_block_table",
-                    torch.arange(1, 1 + args.max_batch_size * state_blocks_per_sequence, dtype=torch.int32).reshape(
-                        args.max_batch_size, state_blocks_per_sequence
-                    ),
-                    persistent=False,
-                )
+                # Training receives CP-local tokens; defer storage until their actual shape is known.
+                self.register_buffer("fused_state_cache", None, persistent=False)
+                self.register_buffer("fused_state_block_table", None, persistent=False)
                 self.register_buffer(
                     "fused_ape", torch.zeros(compress_ratio, head_dim, dtype=torch.float32), persistent=False
                 )
@@ -85,6 +73,18 @@ class Compressor(nn.Module):
         if self.use_fused_compressor:
             positions = torch.full((bsz,), start_pos, dtype=torch.int32, device=x.device)
             used_state_blocks = math.ceil((start_pos + seqlen) / self.fused_state_block_size)
+            table_shape = (
+                (bsz, used_state_blocks) if self.training and start_pos == 0 else self._fused_decode_table_shape
+            )
+            if self.fused_state_block_table is None or self.fused_state_block_table.shape != table_shape:
+                state_blocks = math.prod(table_shape)
+                # Block zero is reserved by the operator; inference keeps its full decode capacity.
+                self.fused_state_cache = x.new_zeros(
+                    1 + state_blocks, self.fused_state_block_size, 2 * self.head_dim, dtype=torch.float32
+                )
+                self.fused_state_block_table = torch.arange(
+                    1, 1 + state_blocks, dtype=torch.int32, device=x.device
+                ).reshape(table_shape)
             state_block_table = self.fused_state_block_table[:bsz, :used_state_blocks].contiguous()
             compressed = fused_compressor(
                 x,

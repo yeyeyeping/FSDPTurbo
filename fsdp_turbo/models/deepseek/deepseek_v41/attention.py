@@ -56,6 +56,9 @@ class Attention(nn.Module):
     def __init__(self, layer_id: int, args: ModelArgs):
         super().__init__()
         self.layer_id = layer_id
+        self.query_tile_size = (
+            args.long_sequence_chunking_plan.attention_query_tile if args.enable_long_sequence_chunking else 0
+        )
         self.dim = args.dim
         self.n_heads = args.n_heads
         self.n_local_heads = args.n_heads
@@ -105,12 +108,10 @@ class Attention(nn.Module):
             "window_kv_cache", torch.zeros(args.max_batch_size, args.window_size, self.head_dim), persistent=False
         )
         if self.is_kv_source:
-            self.compress_kv_cache: torch.Tensor
-            self.register_buffer(
-                "compress_kv_cache",
-                torch.zeros(args.max_batch_size, args.max_seq_len // self.compress_ratio, self.head_dim),
-                persistent=False,
-            )
+            # Full-sequence training uses differentiable KV tensors, not decode storage.
+            self._compress_cache_shape = (args.max_batch_size, args.max_seq_len // self.compress_ratio, self.head_dim)
+            self.compress_kv_cache: torch.Tensor | None
+            self.register_buffer("compress_kv_cache", None, persistent=False)
         if self.compress_ratio:
             original_seq_len, rope_theta = (args.original_seq_len, args.compress_rope_theta)
         else:
@@ -192,6 +193,8 @@ class Attention(nn.Module):
         if self.is_kv_source:
             latent = self.compressor(x, start_pos, cu_seqlens=cu_seqlens)
             if not (self.training and start_pos == 0):
+                if self.compress_kv_cache is None:
+                    self.compress_kv_cache = x.new_zeros(self._compress_cache_shape)
                 shared_attn.publish("compress_kv", self.compress_kv_cache)
         # the indexer needs the latent before RoPE, so it runs before the cache is written
         idxs = self._compress_topk_idxs(

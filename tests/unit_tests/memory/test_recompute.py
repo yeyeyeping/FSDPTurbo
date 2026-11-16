@@ -4,6 +4,7 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 from torch import nn
+from torch.utils.checkpoint import set_checkpoint_early_stop
 
 from fsdp_turbo.memory.recompute.recompute import (
     RecomputePlanConfig,
@@ -15,6 +16,54 @@ from fsdp_turbo.memory.recompute.recompute import (
 
 CHECKPOINT = "fsdp_turbo.memory.recompute.recompute.checkpoint"
 RECOMPUTE_WRAPPER = "fsdp_turbo.memory.recompute.recompute.recompute_wrapper"
+
+
+@pytest.mark.parametrize("early_stop,expected_replays", [(True, 1), (False, 2)])
+@pytest.mark.parametrize("method_target", [False, True])
+def test_recompute_plan_controls_complete_replay(early_stop, expected_replays, method_target):
+    class Layer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.completed = 0
+
+        def forward(self, value):
+            return self.compute(value)
+
+        def compute(self, value):
+            result = value.sin()
+            # A collective placed here must run even after all saves are rebuilt.
+            self.completed += 1
+            return result
+
+    model = nn.Sequential(Layer())
+    recompute_modules(
+        model,
+        RecomputePlanConfig(
+            apply_modules=["0.compute" if method_target else "0"],
+            early_stop=early_stop,
+        ),
+    )
+    value = torch.randn(4, requires_grad=True)
+    model(value).sum().backward()
+    torch.testing.assert_close(value.grad, value.detach().cos())
+    assert model[0].completed == expected_replays
+
+
+def test_default_plan_preserves_ambient_complete_replay():
+    completions = []
+
+    @recompute_wrapper
+    def forward(value):
+        result = value.sin()
+        completions.append(True)
+        return result
+
+    value = torch.randn(4, requires_grad=True)
+    with set_checkpoint_early_stop(False):
+        result = forward(value)
+    result.sum().backward()
+    assert len(completions) == 2
+    torch.testing.assert_close(value.grad, value.detach().cos())
 
 
 class _ToyLayer(nn.Module):

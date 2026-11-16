@@ -7,6 +7,7 @@ from functools import lru_cache
 from importlib import import_module
 
 import torch
+from torch.utils.checkpoint import checkpoint
 
 from fsdp_turbo.ops.registry import register_op
 
@@ -238,9 +239,47 @@ def fused_mhc_pre_sinkhorn_premix(
     num_iters: int = 20,
     hc_eps: float = 1e-6,
     norm_eps: float = 1e-6,
+    sequence_tile_size: int = 2048,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Fuse projection, Sinkhorn and collapse, including cross-layer h_pre gradients."""
+    """Fuse MHC projection, Sinkhorn and collapse using the previous premix.
+
+    Long sequences use recomputed token tiles to bound FP32 activation memory.
+    """
     _validate_pre_inputs(x, phi, alpha, bias, premix, hc_mult, num_iters)
+    if sequence_tile_size and x.shape[1] > sequence_tile_size:
+        phi = phi.float().contiguous()
+        alpha = alpha.float().contiguous()
+        bias = bias.float().contiguous()
+        premix = premix.float().contiguous()
+
+        def forward_tile(tile_x, tile_premix, tile_phi, tile_alpha, tile_bias):
+            h_in, h_post, h_res, h_pre = _MhcPreSinkhornPremixFunction.apply(
+                tile_x.contiguous(),
+                tile_phi,
+                tile_alpha,
+                tile_bias,
+                tile_premix.contiguous(),
+                hc_mult,
+                num_iters,
+                hc_eps,
+                norm_eps,
+            )
+            return h_in, h_post, h_res.unflatten(-1, (hc_mult, hc_mult)), h_pre
+
+        output_chunks = ([], [], [], [])
+        for start in range(0, x.shape[1], sequence_tile_size):
+            end = start + sequence_tile_size
+            tile_inputs = (x[:, start:end], premix[:, start:end], phi, alpha, bias)
+            if torch.is_grad_enabled():
+                tile_outputs = checkpoint(forward_tile, *tile_inputs, use_reentrant=False, preserve_rng_state=False)
+            else:
+                tile_outputs = forward_tile(*tile_inputs)
+            for chunks, output in zip(output_chunks, tile_outputs, strict=True):
+                chunks.append(output)
+        # The operator already backpropagates h_pre. Checkpointing its tile
+        # avoids the full-sequence eager h_pre projection and saved FP32 stream.
+        return tuple(torch.cat(chunks, dim=1) for chunks in output_chunks)
+
     contiguous_inputs = (
         x.contiguous(),
         phi.float().contiguous(),

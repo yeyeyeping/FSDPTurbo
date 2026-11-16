@@ -52,6 +52,7 @@ def fused_lightning_indexer_cpu(
     index_offset: int,
     attention_mask: torch.Tensor | None,
     page_size: int,
+    query_start: int | None = None,
     candidate_topk_blocks: int = -1,
     candidate_block_size: int = -1,
     candidate_block_indices: torch.Tensor | None = None,
@@ -67,7 +68,7 @@ def fused_lightning_indexer_cpu(
     batch_size, sequence_length, _, _ = query.shape
     score = torch.einsum("bshd,btd->bsht", query.float(), key.float())
     score = (score.relu_() * head_weights.float().unsqueeze(-1)).sum(dim=2)
-    visible = (torch.arange(1, sequence_length + 1) // compress_ratio).unsqueeze(0).unsqueeze(-1)
+    visible = ((torch.arange(1, sequence_length + 1) + (query_start or 0)) // compress_ratio).unsqueeze(0).unsqueeze(-1)
     score = score.masked_fill(torch.arange(key.shape[1]) >= visible, -torch.inf)
     valid_rows = (
         torch.ones(batch_size, sequence_length, dtype=torch.bool)
@@ -88,7 +89,7 @@ def fused_lightning_indexer_cpu(
         )
     width = min(topk, key.shape[1])
     selected = score.topk(width, dim=-1, sorted=False).indices.sort(dim=-1).values
-    selected = torch.where(selected < visible, selected + index_offset, -1)
+    selected = torch.where(score.gather(-1, selected) > -torch.inf, selected + index_offset, -1)
     selected = selected.masked_fill(~valid_rows.unsqueeze(-1), -1)
     order = torch.argsort(selected < 0, dim=-1, stable=True)
     selected = selected.gather(-1, order)
