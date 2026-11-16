@@ -5,6 +5,8 @@ import os
 
 _TRUE = frozenset({"1", "true", "yes", "on"})
 
+SKIP_MOE_PAD_TOKENS = os.environ.get("SKIP_MOE_PAD_TOKENS", "0") == "1"
+
 
 def get_local_rank() -> int:
     """Return torchrun's local rank, or -1 outside a distributed launcher."""

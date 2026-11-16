@@ -1,35 +1,267 @@
-from importlib import import_module
-from typing import TYPE_CHECKING, Callable
+# Copyright (c) 2026, Huawei Technologies Co., Ltd. All rights reserved.
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
 
-if TYPE_CHECKING:
-    from fsdp_turbo.quantization.mx_formats.mx_linear import _mx_linear_transform  # noqa: F401
-    from fsdp_turbo.quantization.converter.mx_linear_converter import MXLinearConverter  # noqa: F401
-    from fsdp_turbo.quantization.converter.mx_moe_converter import MXMoeConverter  # noqa: F401
-    from fsdp_turbo.quantization.qat.w8a16.w8a16_converter import _make_w8a16_converter  # noqa: F401
-    from fsdp_turbo.quantization.qat.w8a16.w8a16_linear import _w8a16_linear_transform  # noqa: F401
-    from fsdp_turbo.quantization.qat.w4a16.w4a16_converter import _make_w4a16_converter  # noqa: F401
-    from fsdp_turbo.quantization.qat.w4a16.w4a16_linear import _w4a16_linear_transform  # noqa: F401
+"""Framework quantization entry points.
+
+This package is the ONLY module that talks to torchao/torchao_npu: every
+other FSDPTurbo module routes through the names re-exported here, so the
+rest of the tree stays importable when the optional quantization stack is
+absent.
+
+Importing this package activates torchao_npu (idempotent) and mounts the
+framework-owned feature packages (w8a16/w4a16/w4a8/mxfp8) into torchao
+before their config classes are imported. torchao_npu owns quantize_
+handlers and numerical kernels; converted experts provide experts_forward
+and the distributed package wraps them with EP transport.
+
+Non-quantized training works without torchao/torchao_npu installed: every
+torchao import below is guarded and the quantization entry points raise a
+clear RuntimeError if a quantized plan is applied without the stack.
+"""
+
+from typing import Callable, Optional
+
+import torch
+from torch import nn
+
+try:
+    import torchao_npu  # noqa: F401  activates NPU patches + feature mounts
+
+    from torchao.quantization import quantize_
+
+    from torchao.mxfp8 import (
+        MXFP8GMMConfig,
+        MXFP8LinearConfig,
+        moe_filter_fn as mxfp8_moe_filter_fn,
+        module_filter_fn as mxfp8_module_filter_fn,
+    )
+    from torchao.w8a16 import (
+        W8A16LinearConfig,
+        W8A16GMMConfig,
+        w8a16_moe_filter_fn,
+        w8a16_module_filter_fn,
+    )
+    from torchao.w4a8 import W4A8QATConfig, w4a8_moe_filter
+
+    from torchao.w4a16 import (
+        W4A16LinearConfig,
+        W4A16GMMConfig,
+        w4a16_module_filter_fn,
+        w4a16_moe_filter_fn,
+    )
+
+    from torchao.core.config import AOBaseConfig
+
+    _TORCHAO_AVAILABLE = True
+except ImportError:  # pragma: no cover - exercised only without torchao
+    _TORCHAO_AVAILABLE = False
+    quantize_ = None
+    MXFP8GMMConfig = None
+    MXFP8LinearConfig = None
+    mxfp8_moe_filter_fn = None
+    mxfp8_module_filter_fn = None
+    W8A16LinearConfig = None
+    W8A16GMMConfig = None
+    w8a16_moe_filter_fn = None
+    w8a16_module_filter_fn = None
+    W4A8QATConfig = None
+    w4a8_moe_filter = None
+    W4A16LinearConfig = None
+    W4A16GMMConfig = None
+    w4a16_module_filter_fn = None
+    w4a16_moe_filter_fn = None
+    AOBaseConfig = None
+
+from fsdp_turbo.fsdp_turbo_config import QuantizeConfig
+from fsdp_turbo.quantization.cache import cached_weight_quant
 
 
-_IMPORTS = {
-    "_mx_linear_transform": "fsdp_turbo.quantization.mx_formats.mx_linear",
-    "MXLinearConverter": "fsdp_turbo.quantization.converter.mx_linear_converter",
-    "MXMoeConverter": "fsdp_turbo.quantization.converter.mx_moe_converter",
-    "_make_w8a16_converter": "fsdp_turbo.quantization.qat.w8a16.w8a16_converter",
-    "_w8a16_linear_transform": "fsdp_turbo.quantization.qat.w8a16.w8a16_linear",
-    "_make_w4a16_converter": "fsdp_turbo.quantization.qat.w4a16.w4a16_converter",
-    "_w4a16_linear_transform": "fsdp_turbo.quantization.qat.w4a16.w4a16_linear",
-}
+def quant_experts_activation(
+    quant_config: AOBaseConfig,
+    intermediate_hidden_states: torch.Tensor,
+) -> torch.Tensor:
+    """W4A16 MoE expert activation (the ``quant_config is not None`` branch)."""
+    # Lazy import: dispatcher and quantization reference each other, so they
+    # must not import each other at module load time
+    from fsdp_turbo.ops.moe import swiglu
 
-__all__ = list(_IMPORTS)
+    return swiglu(intermediate_hidden_states, dim=-1)
 
 
-def __getattr__(name: str) -> Callable[..., object]:
-    """Import the requested public quantization export only when accessed."""
-    try:
-        module_name = _IMPORTS[name]
-    except KeyError as error:
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from error
-    value = getattr(import_module(module_name), name)
-    globals()[name] = value
-    return value
+def quant_experts_forward(
+    weight_owner: torch.nn.Module,
+    hidden_states: torch.Tensor,
+    split_list: torch.Tensor,
+    gate_up_weights: torch.Tensor,
+    down_weights: torch.Tensor,
+    activation_fn: Callable[[torch.Tensor], torch.Tensor],
+    prepare_down_fn: Optional[Callable] = None,
+) -> torch.Tensor:
+    """Run the converted experts' quantized projections (the ``quant_config is not None`` branch).
+
+    ``weight_owner.experts_forward`` only exists on experts converted by the
+    quantization stack; the dispatcher owns the activation selection and the
+    EP balance hook and hands both over as callbacks.
+    """
+    return weight_owner.experts_forward(
+        hidden_states,
+        split_list,
+        activation_fn=activation_fn,
+        gate_up_weight=gate_up_weights,
+        down_weight=down_weights,
+        prepare_down_fn=prepare_down_fn,
+    )
+
+
+def inject_quant_ep_callbacks(
+    quant_config: AOBaseConfig,
+    quantization_options: dict | None,
+    dispatch_preprocess: Callable,
+    alltoall_dispatch: Callable,
+    alltoall_combine: Callable,
+    fixed_router_fn: Callable,
+) -> None:
+    """Inject the framework EP dispatch callbacks into a quant config.
+
+    The caller gates on ``quant_config is not None``; configs that do not
+    have a ``dispatch_preprocess_fn`` attribute (or already have callbacks
+    set) are left untouched.
+    """
+    if not (
+        quant_config is not None
+        and hasattr(quant_config, "dispatch_preprocess_fn")
+        and quant_config.dispatch_preprocess_fn is None
+    ):
+        return
+    for name, value in (quantization_options or {}).items():
+        setattr(quant_config, name, value)
+    quant_config.dispatch_preprocess_fn = dispatch_preprocess
+    quant_config.alltoall_dispatch_fn = alltoall_dispatch
+    quant_config.alltoall_combine_fn = alltoall_combine
+    quant_config.fixed_router_fn = fixed_router_fn
+
+
+__all__ = [
+    "apply_quantization_plan",
+    "get_mxfp8linear_config",
+    "AOBaseConfig",
+    "W4A16GMMConfig",
+    "W4A8QATConfig",
+    "quant_experts_activation",
+    "quant_experts_forward",
+    "inject_quant_ep_callbacks",
+]
+
+
+def get_mxfp8linear_config(plan: QuantizeConfig) -> MXFP8LinearConfig:
+    """Translate the YAML ``QuantizeConfig`` into a torchao MXFP8 config."""
+    quant_mode = "lp_ag" if plan.enable_fsdp_low_precision_all_gather else "jit_quant"
+
+    config = MXFP8LinearConfig(
+        quant_format=plan.quant_format,
+        block_size=plan.block_size,
+        mxfp8_ignored_modules=plan.quant_ignored_modules or [],
+        mxfp8_apply_modules=plan.quant_apply_modules or [],
+        enable_fsdp_low_precision_all_gather=plan.enable_fsdp_low_precision_all_gather,
+        fsdp_low_precision_all_gather_mode=plan.fsdp_low_precision_all_gather_mode,
+        fsdp_world_size=plan.fsdp_world_size,
+        quant_mode=quant_mode,
+        weight_quant_fn=cached_weight_quant,
+    )
+    config._recompute_aware = plan._recompute_aware
+    # Inject the framework EP dispatch callbacks so ``MXFP8GMM.ep_forward_fused``
+    # can run the AllToAll transport without importing the training framework.
+    from fsdp_turbo.distributed.expert_parallel.dispatcher import (
+        dispatch_preprocess,
+        alltoall_dispatch,
+        alltoall_combine,
+    )
+    from fsdp_turbo.distributed.expert_parallel.utils import fixed_router_for_debug
+
+    config.dispatch_preprocess_fn = dispatch_preprocess
+    config.alltoall_dispatch_fn = alltoall_dispatch
+    config.alltoall_combine_fn = alltoall_combine
+    config.fixed_router_fn = fixed_router_for_debug
+    return config
+
+
+def apply_quantization_plan(model: nn.Module, plan: QuantizeConfig) -> None:
+    """Apply the YAML quantization plan: converter name -> torchao quantize_."""
+    # A present-but-null recipe means training stays bf16; honor the legacy
+    # contract where converters are ignored in that case.
+    if plan.quant_recipe is None:
+        return
+    if not _TORCHAO_AVAILABLE:
+        raise RuntimeError(
+            "Quantized training requires the optional torchao/torchao_npu packages. "
+            "Install torchao (PyPI) and torchao_npu (from the Ascend/torchao_npu "
+            "repository), or remove `quantization.quantization_plan` from the "
+            "config for bf16 training."
+        )
+    for name in plan.converters or []:
+        if name == "quantize.linear.mx":
+            config = get_mxfp8linear_config(plan)
+            quantize_(model, config, filter_fn=mxfp8_module_filter_fn(config))
+        elif name == "quantize.moe.mx":
+            config = MXFP8GMMConfig.from_linear(get_mxfp8linear_config(plan))
+            quantize_(model, config, filter_fn=mxfp8_moe_filter_fn(config))
+        elif name == "quantize.linear.w8a16":
+            config = W8A16LinearConfig(
+                w8a16_apply_modules=plan.quant_apply_modules or [],
+                w8a16_ignored_modules=plan.quant_ignored_modules or [],
+            )
+            quantize_(model, config, filter_fn=w8a16_module_filter_fn(config))
+        elif name == "quantize.moe.w8a16":
+            config = W8A16GMMConfig(
+                w8a16_apply_modules=plan.quant_apply_modules or [],
+                w8a16_ignored_modules=plan.quant_ignored_modules or [],
+            )
+            quantize_(model, config, filter_fn=w8a16_moe_filter_fn(config))
+        elif name in ("quantize.linear.w4a16", "quantize.moe.w4a16"):
+            is_moe = name == "quantize.moe.w4a16"
+            config_type = W4A16GMMConfig if is_moe else W4A16LinearConfig
+            layout_args = {"weight_layout": (plan.extra_args or {}).get("weight_layout", "auto")} if is_moe else {}
+            config = config_type(
+                block_size=plan.block_size,
+                w4a16_apply_modules=plan.quant_apply_modules or [],
+                w4a16_ignored_modules=plan.quant_ignored_modules or [],
+                weight_fakequant_fn=cached_weight_quant,
+                **layout_args,
+            )
+            if is_moe:
+                filter_fn = w4a16_moe_filter_fn(config)
+            else:
+                filter_fn = w4a16_module_filter_fn(config)
+            quantize_(model, config, filter_fn=filter_fn)
+        elif name == "quantize.moe.w4a8":
+            extra = plan.extra_args or {}
+            patterns = [p.replace("{*}", "*") for p in (plan.quant_apply_modules or [])]
+            w4a8_config = W4A8QATConfig(
+                block_size=plan.block_size,
+                quantize_weights=extra.get("quantize_weights", True),
+                step=extra.get("w4a8_step", "prepare"),
+            )
+            w4a8_config._recompute_aware = plan._recompute_aware
+            # Count filter matches so a no-op prepare fails loudly; the
+            # prepare handler patches every module the filter selects.
+            matched = 0
+            w4a8_filter = w4a8_moe_filter(*patterns)
+
+            def counting_filter(module, fqn, w4a8_filter=w4a8_filter):
+                nonlocal matched
+                hit = w4a8_filter(module, fqn)
+                matched += hit
+                return hit
+
+            quantize_(model, w4a8_config, filter_fn=counting_filter)
+            if w4a8_config.step == "prepare" and matched == 0:
+                raise RuntimeError(
+                    "quantize.moe.w4a8 patched 0 modules; check quant_apply_modules "
+                    "patterns and the fused gate_up_proj/down_proj layout."
+                )
+        else:
+            raise ValueError(f"Unknown quantization converter: {name}")

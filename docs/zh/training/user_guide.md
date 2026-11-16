@@ -79,3 +79,9 @@ Kimi K3的Hybrid P2P通过`distributed.cp_plan.kda_backend: hybrid_p2p`开启，
 开启 `memory.recompute` 后，可在 `memory.recompute_plan` 中使用模块列表或结构化配置。
 使用算子重放时，通过 `op_replay_scopes` 指定缓存范围和可选的 `quantizer`，并通过 `memory.swap_plan` 配置交换容量和预取。详见 [激活重计算](../features/recompute.md)。
 设置`memory.recompute_plan.swap_inputs: true`可交换`apply_modules`指定的checkpoint边界输入。输入交换和算子重放共用`memory.swap_plan`。详见 [激活重计算](../features/recompute.md)。
+量化通过 `quantization.quantization_plan.converters` 选择，例如
+`quantize.linear.w4a16`、`quantize.moe.w4a16`。W4A16 固定使用
+`block_size: 32`，专家权重布局由 `extra_args.weight_layout` 指定。
+`FSDPTurboConfig.validate_quantization_config` 在初始化时完成校验并计算重计算标记。
+模型先量化，再通过 `expert_parallelize_modules` 包装独立的专家计算方法；
+标准 EP 无需二次量化。配置示例和限制见 [量化训练](../features/quantization.md)。

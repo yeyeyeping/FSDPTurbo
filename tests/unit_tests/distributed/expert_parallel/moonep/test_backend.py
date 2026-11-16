@@ -112,12 +112,11 @@ def test_unusable_local_world_size_falls_back_to_the_collective(value, monkeypat
         output.fill_(7)
 
     monkeypatch.setattr(module.dist, "all_gather_into_tensor", fake_all_gather, raising=False)
-    monkeypatch.setattr(module, "get_accelerator_name", lambda: "npu", raising=False)
+    # Keep the tensor allocation on CPU: patching ``torch.device`` itself with
+    # a lambda breaks the torch_npu transfer_to_npu decorator on torch.tensor,
+    # which runs isinstance(arg, torch.device) and needs a real type.
+    monkeypatch.setattr(module, "get_accelerator_name", lambda: "cpu", raising=False)
     runtime_stub = SimpleNamespace(group=object(), device_module=SimpleNamespace(current_device=lambda: 0))
-    # Capture the real constructor first: the patch below replaces the global
-    # torch.device, so referring to it by name inside the replacement recurses.
-    real_device = torch.device
-    monkeypatch.setattr(module.torch, "device", lambda *args, **kwargs: real_device("cpu"), raising=False)
 
     assert module._ep_group_host_count(runtime_stub) == 1
     assert reached.get("called"), "the collective fallback was not used"

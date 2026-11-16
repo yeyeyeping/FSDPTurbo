@@ -13,7 +13,6 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 from datasets import load_dataset
 
 from fsdp_turbo.fsdp_turbo import FSDPTurbo
-from fsdp_turbo.quantization.cache import clear_weight_cache
 from fsdp_turbo.fsdp_turbo_config import (
     FSDPTurboConfig,
     FSDPPlanConfig,
@@ -30,6 +29,7 @@ from fsdp_turbo.training.clip_grads import compute_grad_norm
 from fsdp_turbo.utils.device import set_accelerator_compatible
 from fsdp_turbo.utils.log import set_log_level
 from fsdp_turbo.utils.random import set_seed
+from fsdp_turbo.quantization.cache import hook_optimizer_step
 
 
 # ============================================================
@@ -250,7 +250,6 @@ def train_step(model, batch, optimizer):
     grad_norm = compute_grad_norm(list(model.parameters()))
 
     optimizer.step()
-    clear_weight_cache()
     model.zero_grad()
 
     return loss, grad_norm
@@ -284,6 +283,7 @@ def trainer_with_config(config, config_name, description, num_steps=NUM_STEPS, e
     model.model.train(True)
 
     optimizer = AdamW(model.model.parameters(), lr=LR)
+    hook_optimizer_step(model, optimizer)
 
     if enable_profiler:
         experimental_config = torch_npu.profiler._ExperimentalConfig(

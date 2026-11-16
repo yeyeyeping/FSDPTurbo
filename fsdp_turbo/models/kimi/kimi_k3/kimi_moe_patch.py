@@ -19,6 +19,8 @@ from __future__ import annotations
 
 from typing import Any
 
+import os
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -846,6 +848,72 @@ class PatchKimiMoeExperts(nn.Module):
             )
 
         self._hf_loaded_external_keys.add((expert_id, projection))
+
+
+def fuse_kimi_expert_weights_from_checkpoint(model: nn.Module, weight_dir: str) -> int:
+    """Pack the original Kimi w1/w2/w3 checkpoint entries into the fused
+    gate_up_proj/down_proj parameters after ``from_pretrained``.
+
+    transformers 5.x materializes the model on meta and assigns checkpoint
+    tensors by flat key, so the per-module packing in
+    ``PatchKimiMoeExperts._load_from_state_dict`` never runs for the
+    ``experts.<id>.w1/w2/w3`` entries (they surface as unexpected keys) and
+    the fused gate_up/down parameters stay at their uninitialized (zero)
+    value.  This helper re-reads the w1/w2/w3 tensors from the checkpoint
+    shards and packs them directly:
+
+        gate_up_proj[e, :, :ffn]  = w1.weight.T
+        gate_up_proj[e, :, ffn:]  = w3.weight.T
+        down_proj[e]              = w2.weight.T
+
+    Returns the number of fused expert layers.
+    """
+    import glob
+    import json
+    import re as _re
+    import struct
+
+    from safetensors import safe_open
+
+    fused_modules = [
+        (name, module) for name, module in model.named_modules() if isinstance(module, PatchKimiMoeExperts)
+    ]
+    if not fused_modules:
+        return 0
+
+    key_files: dict[str, str] = {}
+    for shard in sorted(glob.glob(os.path.join(weight_dir, "*.safetensors"))):
+        with open(shard, "rb") as handle:
+            header_size = struct.unpack("<Q", handle.read(8))[0]
+            header = json.loads(handle.read(header_size))
+        for key in header:
+            if "block_sparse_moe.experts." in key and key.endswith(".weight"):
+                key_files[key] = shard
+
+    fused_layers = 0
+    for name, module in fused_modules:
+        match = _re.search(r"layers\.(\d+)\.", name + ".")
+        if match is None:
+            continue
+        prefix = f"language_model.model.layers.{match.group(1)}.block_sparse_moe.experts."
+        with torch.no_grad():
+            for expert_id in range(module.num_experts):
+                w1_key = f"{prefix}{expert_id}.w1.weight"
+                w2_key = f"{prefix}{expert_id}.w2.weight"
+                w3_key = f"{prefix}{expert_id}.w3.weight"
+                if not all(key in key_files for key in (w1_key, w2_key, w3_key)):
+                    continue
+                with safe_open(key_files[w1_key], framework="pt") as handle:
+                    w1 = handle.get_tensor(w1_key)
+                with safe_open(key_files[w2_key], framework="pt") as handle:
+                    w2 = handle.get_tensor(w2_key)
+                with safe_open(key_files[w3_key], framework="pt") as handle:
+                    w3 = handle.get_tensor(w3_key)
+                module.gate_up_proj[expert_id, :, : module.intermediate_size].copy_(w1.transpose(0, 1))
+                module.gate_up_proj[expert_id, :, module.intermediate_size :].copy_(w3.transpose(0, 1))
+                module.down_proj[expert_id].copy_(w2.transpose(0, 1))
+        fused_layers += 1
+    return fused_layers
 
 
 def rewrite_kimi_k3_state_dict_for_external_export(model: nn.Module, destination, prefix: str = ""):

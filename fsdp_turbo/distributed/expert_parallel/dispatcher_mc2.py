@@ -18,7 +18,7 @@ from fsdp_turbo.distributed.expert_parallel.utils import (
 from fsdp_turbo.ops.clipped_swiglu import clipped_swiglu
 
 if TYPE_CHECKING:
-    from fsdp_turbo.distributed.expert_parallel.dispatcher import FP4QuantConfig, FP8QuantConfig
+    from fsdp_turbo.quantization import AOBaseConfig
     from fsdp_turbo.distributed.expert_parallel.ep_balance import EPBalanceStrategy
 
 
@@ -35,7 +35,7 @@ def mc2_experts_forward_fn(
     act_limit: Optional[float] = None,
     act_alpha: Optional[float] = None,
     ep_balance_strategy: Optional[EPBalanceStrategy] = None,
-    quant_config: Optional[FP4QuantConfig | FP8QuantConfig] = None,
+    quant_config: Optional[AOBaseConfig] = None,
     expert_module: Optional[torch.nn.Module] = None,
     **kwargs: object,
 ) -> torch.Tensor:

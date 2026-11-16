@@ -176,7 +176,7 @@ def swiglu(inputs, dim=-1, fused=True):
     Returns:
         Output tensor after applying SwiGLU activation
     """
-    device_type = 'cpu' if not fused else None  # Use CPU implementation if not fused
+    device_type = 'cpu' if not fused else inputs.device.type  # CPU tensors dispatch to the CPU implementation
     return dispatch_op('swiglu', inputs, dim, device_type=device_type)
 
 

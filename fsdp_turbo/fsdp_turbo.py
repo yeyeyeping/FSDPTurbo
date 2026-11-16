@@ -154,7 +154,8 @@ class FSDPTurbo(torch.nn.Module):
         if self.parallel_state.get_cp_group_size() > 1 and cp_plan.loss_function_patches:
             apply_cp_loss_patches(cp_plan.loss_function_patches, self.parallel_state.get_cp_group())
 
-    def apply_ep_modules(self):
+    def apply_ep_modules(self) -> None:
+        """Install EP and pass quantization metadata to its framework-owned setup."""
         if self.config.distributed.expert_parallel_size > 1:
             plan = self.config.distributed.ep_plan
             if plan.dispatcher == "moonep":
@@ -172,12 +173,21 @@ class FSDPTurbo(torch.nn.Module):
                 enabled=plan.reuse_dispatch_splits,
                 cache_cap=plan.dispatch_split_cache_cap,
             )
+            from fsdp_turbo.quantization.cache import cached_weight_quant
+
+            quant_plan = self.config.quantization.quantization_plan
             self.model = expert_parallelize_modules(
                 self.model,
                 self.parallel_state.get_ep_device_mesh(),
                 plan,
                 edp_mesh=self.parallel_state.get_device_mesh("edp"),
                 dispatch_split_policy=dispatch_split_policy,
+                quantization_options=dict(
+                    enable_lp_all_gather=quant_plan.enable_fsdp_low_precision_all_gather,
+                    fsdp_world_size=quant_plan.fsdp_world_size,
+                    fsdp_low_precision_all_gather_mode=quant_plan.fsdp_low_precision_all_gather_mode,
+                    weight_quant_fn=cached_weight_quant,
+                ),
             )
             if plan.dispatcher != "moonep":
                 self.model = expert_fully_shard_modules(
@@ -240,10 +250,10 @@ class FSDPTurbo(torch.nn.Module):
         if not memory.recompute:
             return
         from contextlib import nullcontext
-        from fsdp_turbo.quantization.core.recompute_phase import (
-            mark_module_for_recompute,
-            mxfp8_recompute_context,
-        )
+        from fsdp_turbo.quantization import get_mxfp8linear_config
+
+        quant_plan = self.config.quantization.quantization_plan
+        quant_config = get_mxfp8linear_config(quant_plan) if quant_plan._recompute_aware else None
 
         from fsdp_turbo.memory.op_replay.op_replay import build_op_replay_context_fn
         from fsdp_turbo.memory.recompute.recompute import compose_checkpoint_contexts
@@ -267,9 +277,9 @@ class FSDPTurbo(torch.nn.Module):
 
         def mxfp8_context_factory(module):
             contexts = [] if replay_context is None else [replay_context]
-            if module is not None:
-                mark_module_for_recompute(module)
-                contexts.append(lambda: (nullcontext(), mxfp8_recompute_context(module)))
+            if module is not None and quant_config is not None:
+                quant_config.recompute_mark_fn(module)
+                contexts.append(lambda: (nullcontext(), quant_config.recompute_context_fn(module)))
             return compose_checkpoint_contexts(contexts)
 
         self.model = recompute_modules(
@@ -301,9 +311,6 @@ class FSDPTurbo(torch.nn.Module):
         quantization_enabled = quantization_plan.converters or quantization_plan.quant_recipe
         if self.config.distributed.tensor_parallel_size <= 1 or not quantization_enabled:
             return
-        from fsdp_turbo.quantization.mx_formats.mx_linear import MXLinear
-        from fsdp_turbo.quantization.qat.w8a16.w8a16_linear import W8A16Linear
-        from fsdp_turbo.quantization.qat.w4a16.w4a16_linear import W4A16Linear
         from torch.distributed.tensor import Shard, Partial
         from fsdp_turbo.utils.str_match import module_name_match
 
@@ -311,7 +318,10 @@ class FSDPTurbo(torch.nn.Module):
         colwise = self.config.distributed.tp_plan.colwise_parallel or []
         rowwise = self.config.distributed.tp_plan.rowwise_parallel or []
         for name, mod in self.model.named_modules():
-            if not isinstance(mod, (MXLinear, W8A16Linear, W4A16Linear)):
+            # Quantized linears (MXFP8 / W8A16 / W4A16) carry _tp_mesh /
+            # _tp_output_placements attributes reserved for the
+            # framework's TP info injection.
+            if not (hasattr(mod, '_tp_mesh') and hasattr(mod, '_tp_output_placements')):
                 continue
             if any(module_name_match(p, name) for p in colwise):
                 mod._tp_mesh = tp_mesh
@@ -325,25 +335,15 @@ class FSDPTurbo(torch.nn.Module):
             return
         self.model = chunk_batch_modules(self.model, self.config.memory.chunk_batch_plan)
 
-    def apply_quantization_modules(self):
+    def apply_quantization_modules(self) -> None:
         """Apply quantization based on quantization_format + quantization_recipe."""
-        if not self.config.quantization.quantization_plan.quant_recipe:
+        plan = self.config.quantization.quantization_plan
+        if not (plan.quant_recipe or plan.converters):
             return
         try:
-            quantization_plan = self.config.quantization.quantization_plan
-            quantization_plan._recompute_aware = (
-                self.config.memory.recompute
-                and quantization_plan.quant_recipe == "mxfp8"
-                and quantization_plan.enable_fsdp_low_precision_all_gather
-                and quantization_plan.fsdp_low_precision_all_gather_mode == "on-demand"
-            )
+            from fsdp_turbo.quantization import apply_quantization_plan
 
-            from fsdp_turbo.quantization.converter.model_converter import (
-                build_model_converter,
-            )
-
-            model_converters = build_model_converter(self.config.quantization.quantization_plan)
-            model_converters.convert(self.model)
+            apply_quantization_plan(self.model, self.config.quantization.quantization_plan)
         except Exception as e:
             raise RuntimeError("Failed to convert quantization plan") from e
 

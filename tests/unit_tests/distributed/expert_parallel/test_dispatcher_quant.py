@@ -18,43 +18,59 @@ def _inputs():
     return x, gate_up, down
 
 
-def test_experts_computation_passes_owner_and_attr_to_quant_gemm():
-    """The MXFP8 path must forward the expert module and canonical attribute
-    names into quant_grouped_gemm so backward can resolve live weights.
-    """
+@pytest.mark.parametrize("balanced", [False, True])
+@pytest.mark.parametrize("limit", [None, 0.0, -1.0, 2.0])
+@pytest.mark.parametrize("clipped", [False, True])
+def test_experts_computation_passes_weights_and_activation_to_quantized_compute(balanced, limit, clipped):
+    """EP supplies this forward's weights and activation, with down preparation after activation."""
     x, gate_up, down = _inputs()
-    quant_config = Mock()
-    quant_config.get_key_dtype.return_value = torch.bfloat16
-    owner = Mock()
+    counts = torch.tensor([2, 2, 2, 2])
+    owner = torch.nn.Module()
+    owner.use_fused_clipped_swiglu = clipped
+    events = []
+    balance = Mock() if balanced else None
+    if balance is not None:
 
-    with (
-        patch(
-            "fsdp_turbo.quantization.utils.quant_grouped_gemm",
-            side_effect=lambda *a, **k: torch.randn(a[0].shape[0], a[1].shape[-2], dtype=torch.bfloat16),
-        ) as quant_gemm,
-        patch("fsdp_turbo.distributed.expert_parallel.dispatcher.grouped_matmul"),
-    ):
-        experts_computation(
-            x,
-            torch.tensor([2, 2, 2, 2]),
-            gate_up,
-            down,
-            act_fn=None,
-            act_limit=None,
-            fused=False,
-            quant_config=quant_config,
-            weight_owner=owner,
-        )
+        def prepare_down(weight):
+            events.append("down")
+            assert weight is down
+            return weight * 2
 
-    assert quant_gemm.call_count == 2
-    fc1 = quant_gemm.call_args_list[0]
-    fc2 = quant_gemm.call_args_list[1]
-    assert fc1.args[1] is gate_up
-    assert fc1.kwargs["weight_owner"] is owner
-    assert fc1.kwargs["weight_attr"] == "gate_up_proj"
-    assert fc2.args[1] is down
-    assert fc2.kwargs["weight_owner"] is owner
-    assert fc2.kwargs["weight_attr"] == "down_proj"
+        balance.prepare_down.side_effect = prepare_down
+
+    def compute(tokens, split_list, *, activation_fn, gate_up_weight, down_weight, prepare_down_fn):
+        assert gate_up_weight is gate_up and down_weight is down
+        intermediate = grouped_matmul(tokens, split_list, gate_up_weight, use_eager=True)
+        activated = activation_fn(intermediate)
+        events.append("activation")
+        if prepare_down_fn is not None:
+            down_weight = prepare_down_fn(down_weight)
+        return grouped_matmul(activated, split_list, down_weight, use_eager=True)
+
+    owner.experts_forward = Mock(side_effect=compute)
+    actual = experts_computation(
+        x,
+        counts,
+        gate_up,
+        down,
+        False,
+        act_limit=limit,
+        ep_balance=balance,
+        quant_config=object(),
+        weight_owner=owner,
+    )
+    reference = experts_computation(
+        x,
+        counts,
+        gate_up,
+        down * 2 if balanced else down,
+        False,
+        act_limit=limit,
+        weight_owner=owner,
+    )
+    torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+    owner.experts_forward.assert_called_once()
+    assert events == (["activation", "down"] if balanced else ["activation"])
 
 
 @pytest.mark.parametrize(
@@ -67,7 +83,8 @@ def test_experts_computation_passes_owner_and_attr_to_quant_gemm():
     ],
 )
 @pytest.mark.parametrize("use_fused_ops", [False, True])
-def test_experts_forward_fn_hands_module_as_owner(dispatcher, dispatch_name, use_fused_ops):
+@pytest.mark.parametrize("quantized", [False, True])
+def test_experts_forward_fn_hands_module_as_owner(dispatcher, dispatch_name, use_fused_ops, quantized):
     """Each dispatcher receives the expert owner and its quantization config."""
     module = Mock()
     module.hidden_dim = 64
@@ -78,7 +95,8 @@ def test_experts_forward_fn_hands_module_as_owner(dispatcher, dispatch_name, use
     module.act_fn = torch.nn.functional.silu
     module.limit = None
     module.alpha = None
-    module._quant_config = Mock()
+    module._quant_config = Mock() if quantized else None
+    module.config = Mock()  # A model config must not select the quantized compute path.
     ep_group = Mock()
     ep_plan = EPPlanConfig(dispatcher=dispatcher, use_fused_ops=use_fused_ops, use_swiglu=False)
     hidden_states = torch.randn(4, 64, dtype=torch.bfloat16)
@@ -89,7 +107,12 @@ def test_experts_forward_fn_hands_module_as_owner(dispatcher, dispatch_name, use
         f"fsdp_turbo.distributed.expert_parallel.expert_parallel.{dispatch_name}",
         return_value=torch.zeros_like(hidden_states),
     ) as dispatch:
-        experts_forward = get_experts_forward_fn(ep_group, ep_plan, dispatcher=dispatcher)
+        if dispatcher == "mc2" and quantized:
+            with pytest.raises(ValueError, match="MC2 fused GEMMs"):
+                get_experts_forward_fn(ep_group, ep_plan, dispatcher=dispatcher, module=module)
+            dispatch.assert_not_called()
+            return
+        experts_forward = get_experts_forward_fn(ep_group, ep_plan, dispatcher=dispatcher, module=module)
         out = experts_forward(module, hidden_states, expert_indices, expert_weights)
 
     dispatch.assert_called_once()
@@ -109,7 +132,6 @@ def test_experts_computation_without_quant_config_uses_plain_gemm():
     x, gate_up, down = _inputs()
 
     with (
-        patch("fsdp_turbo.quantization.utils.quant_grouped_gemm") as quant_gemm,
         patch(
             "fsdp_turbo.distributed.expert_parallel.dispatcher.grouped_matmul",
             wraps=grouped_matmul,
@@ -125,7 +147,6 @@ def test_experts_computation_without_quant_config_uses_plain_gemm():
             fused=False,
         )
 
-    quant_gemm.assert_not_called()
     assert plain_gemm.call_count == 2
     assert output.shape == x.shape
 
@@ -153,6 +174,7 @@ def test_custom_dispatcher_preserves_module_method_arguments():
     ep_group = Mock()
     plan = EPPlanConfig(dispatcher="custom_ep_forward_eager", fixed_router=True)
     module = Mock()
+    module._quant_config = None
     forward = get_experts_forward_fn(ep_group, plan, dispatcher=plan.dispatcher)
     hidden_states, indices, weights = Mock(), Mock(), Mock()
 

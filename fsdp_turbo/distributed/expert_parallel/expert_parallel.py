@@ -3,14 +3,19 @@ import logging
 import types
 from functools import partial
 from typing import Callable, Optional
-import os
 
 import torch
 from torch.distributed import DeviceMesh
 from torch.distributed.tensor import Shard, DTensor, Replicate, distribute_module
 from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
 
-from fsdp_turbo.distributed.expert_parallel.dispatcher import all2all_experts_forward_fn
+from fsdp_turbo.quantization import inject_quant_ep_callbacks
+from fsdp_turbo.distributed.expert_parallel.dispatcher import (
+    all2all_experts_forward_fn,
+    alltoall_combine,
+    alltoall_dispatch,
+    dispatch_preprocess,
+)
 from fsdp_turbo.distributed.expert_parallel.ep_balance import initialize_ep_balance
 from fsdp_turbo.distributed.expert_parallel.dispatcher_mc2 import mc2_experts_forward_fn
 from fsdp_turbo.distributed.expert_parallel.domino_dispatcher import get_domino_experts_forward_fn
@@ -26,10 +31,9 @@ from fsdp_turbo.distributed.expert_parallel.utils import (
 from fsdp_turbo.fsdp_turbo_config import EPPlanConfig
 from fsdp_turbo.utils.log import print_rank
 from fsdp_turbo.utils.str_match import module_name_match
+from fsdp_turbo.utils.env import SKIP_MOE_PAD_TOKENS
 
 logger = logging.getLogger(__name__)
-
-SKIP_MOE_PAD_TOKENS = os.environ.get('SKIP_MOE_PAD_TOKENS', '0') == '1'
 
 
 def expert_parallelize_modules(
@@ -38,7 +42,10 @@ def expert_parallelize_modules(
     plan: EPPlanConfig,
     edp_mesh: Optional[DeviceMesh] = None,
     dispatch_split_policy: Optional[DispatchSplitPolicy] = None,
-):
+    *,
+    quantization_options: dict[str, object] | None = None,
+) -> torch.nn.Module:
+    """Shard experts and install EP transport; inject framework metadata into W4A8 configs."""
     ep_modules = get_ep_modules(modules, plan)
 
     ep_group = ep_mesh.get_group()
@@ -46,6 +53,17 @@ def expert_parallelize_modules(
     ep_size = torch.distributed.get_world_size(ep_group)
 
     for module in ep_modules:
+        quant_config = getattr(module, "_quant_config", None)
+        if quant_config is not None:
+            inject_quant_ep_callbacks(
+                quant_config,
+                quantization_options,
+                dispatch_preprocess,
+                alltoall_dispatch,
+                alltoall_combine,
+                fixed_router_for_debug,
+            )
+        # calculate local experts id
         module.num_global_experts = len(module) if not hasattr(module, 'num_experts') else module.num_experts
         if module.num_global_experts % ep_size != 0:
             raise AssertionError(
@@ -75,7 +93,11 @@ def expert_parallelize_modules(
 
     for module in ep_modules:
         distribute_experts_module(module, ep_mesh)
-        experts_forward_fn = get_experts_forward_fn(ep_group=ep_group, ep_plan=plan, dispatcher=plan.dispatcher)
+        # Select the complete EP forward explicitly through the dispatcher plan.
+        # replace forward with ep forward
+        experts_forward_fn = get_experts_forward_fn(
+            ep_group=ep_group, ep_plan=plan, dispatcher=plan.dispatcher, module=module
+        )
         module.forward = types.MethodType(experts_forward_fn, module)
     return modules
 
@@ -130,7 +152,15 @@ def get_experts_forward_fn(
     ep_group: torch.distributed.ProcessGroup,
     ep_plan: EPPlanConfig,
     dispatcher: str = "all2all",
-):
+    module: torch.nn.Module | None = None,
+) -> Callable:
+    """Wrap the initially converted expert compute method with the selected EP transport."""
+    if module is not None and getattr(module, "_quant_config", None) is not None:
+        if not callable(getattr(module, "experts_forward", None)):
+            raise RuntimeError("Quantized experts must provide experts_forward before EP setup.")
+        if dispatcher == "mc2":
+            raise ValueError("MC2 fused GEMMs do not support quantized experts; use all2all, allgather or chunkmoe.")
+
     def experts_forward(
         self,
         hidden_states: torch.Tensor,
@@ -161,9 +191,7 @@ def get_experts_forward_fn(
         # the definition of situ of some models (e.g. kimi) is different from default, which should redefine this function.
         act_fn = None if use_swiglu else self.act_fn
 
-        quant_config = getattr(self, '_quant_config', None) or getattr(self, 'config', None)
-        if quant_config is not None and not hasattr(quant_config, 'get_key_dtype'):
-            quant_config = None
+        quant_config = getattr(self, '_quant_config', None)
 
         seq_mask = kwargs.get('seq_mask', None)
         if SKIP_MOE_PAD_TOKENS:
@@ -219,12 +247,23 @@ def get_experts_forward_fn(
                 raise RuntimeError(
                     f'EP dispatcher requires {type(self).__name__}.{method_name} to be a callable method.'
                 )
+            dispatch_kwargs = {}
+            if method_name in ("ep_forward_eager", "ep_forward_fused") and hasattr(
+                getattr(self, "_quant_config", None), "dispatch_preprocess_fn"
+            ):
+                dispatch_kwargs = dict(
+                    dispatch_preprocess_fn=dispatch_preprocess,
+                    alltoall_dispatch_fn=alltoall_dispatch,
+                    alltoall_combine_fn=alltoall_combine,
+                    fixed_router_fn=fixed_router_for_debug,
+                )
             out = method(
                 hidden_states,
                 top_k_index,
                 top_k_weights,
                 ep_group=ep_group,
                 fixed_router=ep_plan.fixed_router,
+                **dispatch_kwargs,
             )
             record_last_expert_a2a_event(self, torch.accelerator.current_stream().record_event())
             return out

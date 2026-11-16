@@ -30,19 +30,29 @@ def experts_computation(
     act_limit: float | None,
     fused: bool,
     use_fused_clipped_swiglu: bool = False,
+    compute_forward: Optional[Callable] = None,
 ) -> torch.Tensor:
     """Compute a local Domino slice, preserving its dtype and original activation fallback."""
-    intermediate = grouped_matmul(hidden_states, split_list, gate_up_weights, use_eager=not fused)
-    if use_fused_clipped_swiglu and act_limit is not None and act_limit > 0:
-        act = clipped_swiglu(intermediate, act_limit)
-    else:
+
+    def activation(intermediate: torch.Tensor) -> torch.Tensor:
+        if use_fused_clipped_swiglu and act_limit is not None and act_limit > 0:
+            return clipped_swiglu(intermediate, act_limit)
         gate, up = intermediate.chunk(2, dim=-1)
         if act_limit is not None:
             gate = gate.clamp(max=act_limit)
             up = up.clamp(min=-act_limit, max=act_limit)
-        act = act_fn(gate) * up
-    hidden_states = grouped_matmul(act, split_list, down_weights, use_eager=not fused)
-    return hidden_states
+        return act_fn(gate) * up
+
+    if compute_forward is not None:
+        return compute_forward(
+            hidden_states,
+            split_list,
+            activation_fn=activation,
+            gate_up_weight=gate_up_weights,
+            down_weight=down_weights,
+        )
+    intermediate = grouped_matmul(hidden_states, split_list, gate_up_weights, use_eager=not fused)
+    return grouped_matmul(activation(intermediate), split_list, down_weights, use_eager=not fused)
 
 
 def get_domino_experts_forward_fn(
@@ -115,6 +125,7 @@ def get_domino_experts_forward_fn(
             comm_stream,
             use_fused_clipped_swiglu=getattr(self, "use_fused_clipped_swiglu", False),
             expert_module=self,
+            compute_forward=getattr(self, "experts_forward", None),
         )
         hidden_states = torch.cat(hidden_states_list, dim=0)
         return hidden_states.view(*hidden_states_shape)
@@ -136,6 +147,7 @@ def dispatch_mlp_combine(
     comm_stream: torch.accelerator.Stream | None = None,
     use_fused_clipped_swiglu: bool = False,
     expert_module: Optional[torch.nn.Module] = None,
+    compute_forward: Optional[Callable] = None,
 ) -> list[torch.Tensor]:
     """Overlap two dispatch/combine slices while selecting the requested expert activation."""
     if not (len(hidden_states_list) == len(top_k_index_list) == len(top_k_weights_list) == _DOMINO_NUM_SLICES):
@@ -207,7 +219,19 @@ def dispatch_mlp_combine(
         if p2_out is None:
             return
 
-        if expert_module is not None and hasattr(expert_module, "ep_forward"):
+        if compute_forward is not None:
+            mlp_out = experts_computation(
+                p2_out,
+                num_tokens,
+                gate_up_weights,
+                down_weights,
+                act_fn,
+                act_limit,
+                fused,
+                use_fused_clipped_swiglu=use_fused_clipped_swiglu,
+                compute_forward=compute_forward,
+            )
+        elif expert_module is not None and hasattr(expert_module, "ep_forward"):
             mlp_out = expert_module.ep_forward(p2_out, num_tokens)
         else:
             mlp_out = experts_computation(

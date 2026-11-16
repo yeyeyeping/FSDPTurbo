@@ -39,7 +39,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-npu = ["torch_npu"]
+npu = ["torch_npu", "torchao", "fla-core", "flash-linear-attention"]
 gpu = ["transformer-engine"]
 
 [project.urls]

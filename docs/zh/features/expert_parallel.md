@@ -31,7 +31,7 @@ distributed:
 | `ep_plan.gradient_divide_factor` | 专家梯度除法因子（特殊并行组合下需手动指定） |
 | `ep_plan.moonep_config` | `dispatcher: moonep` 时的通信、显存与静态形状调优（`MoonEPConfig`），见 [MoonEP dispatcher](#moonep-dispatcher) |
 | `ep_plan.use_fused_ops` | 使能昇腾融合算子：GEMM、Permute、Unpermute、Swiglu |
-| `ep_plan.use_use_swiglu` | 激活函数是否使用swiglu|
+| `ep_plan.use_swiglu` | 激活函数是否使用swiglu|
 | `ep_plan.moe_chunk_size` | 使能chunkmoe时，token所需要chunk成的size大小，和moe_num_chunks二选一 |
 | `ep_plan.moe_num_chunks` | 使能chunkmoe时，token所需要chunk成的份数大小，和moe_chunk_size二选一 |
 | `ep_plan.chunk_moe_recompute` | 使能chunkmoe时，是否使能experts部分的重计算 |
@@ -136,7 +136,7 @@ FSDPTurbo的EP路径要求experts模块持有**3D张量参数**，而非ModuleLi
 `fsdp_turbo/distributed/expert_parallel/ep_balance/`。配置方式保持不变，
 `enable_ep_balance` 当前支持 `all2all` 和 `allgather`。
 
-- `initialize_ep_balance(module, ep_group, enabled, max_dup_experts_num)`：初始化模块的均衡策略，保留已有策略。
+- `initialize_ep_balance(module, ep_group, max_dup_experts_num)`：初始化模块的均衡策略，保留已有策略。
 - `strategy.prepare_all2all(top_k_index)`：返回重排后的路由、permute 元数据和通信 splits。
 - `strategy.prepare_allgather(top_k_index)`：返回已收集的路由、本地专家数（含重复槽位）和各专家 token 数。
 - `EPBalanceWeights(strategy, gate_up_weights)`：保存本次 forward 的重复权重缓冲区，并启动 gate/up 权重通信；
@@ -157,4 +157,11 @@ down_weights = balance.prepare_down(down_weights)
 权重准备调用的位置决定通信与计算的重叠，不应将它们提前合并成一次同步调用。
 重复专家梯度使用原有 executor 通信与累加接口，在每次 forward 的临时权重视图上回收，
 然后传给原参数；不会反复向持久参数注册 hook。无 token 的 rank 也参与这一步。
-重计算使用 forward 缓存的均衡方案与 AllGather 路由，不重新统计或通信。
+策略在 `TrainingContext` 标记为 `BACKWARD` 时复用 forward 缓存的均衡方案与
+AllGather 路由。当前训练入口尚未自动设置此状态，不能据此认定负载均衡与重计算的
+端到端组合已经验证。
+
+量化模块由第一次 `quantize_` 安装独立的 `experts_forward`。
+`expert_parallel.py::get_experts_forward_fn` 只添加通信包装，
+`dispatcher.py::experts_computation` 向该方法传入当前权重、激活和 down 权重准备回调。
+具体调用和限制见[量化与专家并行的调用顺序](quantization.md#与专家并行的调用顺序)。

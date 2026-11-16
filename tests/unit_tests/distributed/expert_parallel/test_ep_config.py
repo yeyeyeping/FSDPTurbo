@@ -14,13 +14,13 @@ from fsdp_turbo.fsdp_turbo_config import DistributedConfig, EPPlanConfig, FSDPTu
 
 @pytest.mark.parametrize("efsdp_options", [{}, {"apply_efsdp_modules": []}, {"apply_efsdp_modules": None}])
 def test_default_efsdp_modules_are_resolved_before_model_initialization(efsdp_options):
-    """Kimi-style omitted, empty and legacy-null plans select the expert modules."""
+    """Kimi-style omitted, empty and legacy-null plans select the expert modules when EP > 1."""
     plan = EPPlanConfig(
         apply_modules=["language_model.model.layers.{*}.block_sparse_moe.experts"],
         dispatcher="custom_ep_forward_eager",
         **efsdp_options,
     )
-    config = FSDPTurboConfig(distributed=DistributedConfig(ep_plan=plan))
+    config = FSDPTurboConfig(distributed=DistributedConfig(ep_plan=plan, expert_parallel_size=2))
     experts = torch.nn.Linear(2, 2)
     model = SimpleNamespace(named_modules=lambda: [("language_model.model.layers.0.block_sparse_moe.experts", experts)])
 
@@ -43,12 +43,21 @@ def test_explicit_efsdp_modules_are_preserved():
 
 
 def test_automatic_efsdp_selection_only_includes_experts():
-    """Retain the existing expert suffix filter when deriving the default."""
+    """Retain the existing expert suffix filter when deriving the default for EP > 1."""
     plan = EPPlanConfig(apply_modules=["model.layers.{*}.mlp.experts", "model.layers.{*}.router"])
+
+    config = FSDPTurboConfig(distributed=DistributedConfig(ep_plan=plan, expert_parallel_size=2))
+
+    assert config.distributed.ep_plan.apply_efsdp_modules == ["model.layers.{*}.mlp.experts"]
+
+
+def test_ep1_keeps_efsdp_modules_empty():
+    """EP=1 never wraps experts, so the auto-filled selection stays empty."""
+    plan = EPPlanConfig(apply_modules=["model.layers.{*}.mlp.experts"])
 
     config = FSDPTurboConfig(distributed=DistributedConfig(ep_plan=plan))
 
-    assert config.distributed.ep_plan.apply_efsdp_modules == ["model.layers.{*}.mlp.experts"]
+    assert config.distributed.ep_plan.apply_efsdp_modules == []
 
 
 @pytest.mark.parametrize("dispatcher", ["eager", "fused", "alltoall", "unknown", None, 42])
@@ -83,7 +92,11 @@ def test_system_test_ep_plans_select_supported_dispatchers():
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name) or node.func.id != "EPPlanConfig":
                 continue
-            options = {keyword.arg: ast.literal_eval(keyword.value) for keyword in node.keywords}
+            try:
+                options = {keyword.arg: ast.literal_eval(keyword.value) for keyword in node.keywords}
+            except ValueError:
+                # Plans with dynamic (non-literal) options cannot be checked statically.
+                continue
             config = FSDPTurboConfig(distributed=DistributedConfig(ep_plan=EPPlanConfig(**options)))
             plan = config.distributed.ep_plan
             assert callable(get_experts_forward_fn(Mock(), plan, dispatcher=plan.dispatcher)), str(test_path)

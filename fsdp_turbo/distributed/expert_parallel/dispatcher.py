@@ -2,10 +2,11 @@
 # Copyright (c) 2025, Huawei Technologies Co., Ltd. All rights reserved.
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Callable, Optional
+from typing import Callable, Optional
 import torch
-
 from torch.distributed._functional_collectives import all_to_all_single_autograd
+
+from fsdp_turbo.quantization import AOBaseConfig, quant_experts_activation, quant_experts_forward
 from fsdp_turbo.distributed.expert_parallel.comm import gather_along_first_dim_expert_parallel
 from fsdp_turbo.ops.moe import grouped_matmul, permute, unpermute, swiglu, clipped_swiglu, clamp_swiglu
 from fsdp_turbo.ops.clipped_swiglu import clipped_swiglu as clipped_swiglu_activation
@@ -16,10 +17,6 @@ from fsdp_turbo.distributed.expert_parallel.utils import (
     record_last_expert_a2a_event,
 )
 from fsdp_turbo.distributed.expert_parallel.ep_balance import EPBalanceWeights
-
-if TYPE_CHECKING:
-    from fsdp_turbo.quantization.mxfp4_config import QuantBaseConfig as FP4QuantConfig
-    from fsdp_turbo.quantization.mxfp8_config import QuantBaseConfig as FP8QuantConfig
 
 
 def dispatch_preprocess(
@@ -77,27 +74,12 @@ def dispatch_preprocess(
     return (num_tokens_per_local_expert, global_indices), (input_split, output_splits)
 
 
-def alltoall_dispatch(
-    ep_group: torch.distributed.ProcessGroup,
-    hidden_states: torch.Tensor,
-    top_k_index: torch.Tensor,
-    indices: tuple[torch.Tensor, torch.Tensor],
-    split_sizes: tuple[torch.Tensor, torch.Tensor],
-    fused: bool,
-    dispatch_overlap: Optional[Callable[[], None]] = None,
-) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
-    """Dispatch tokens, running an optional independent branch before the receive wait.
-
-    The callback runs on the caller's compute stream and must not consume the
-    pending receive tensor. The next permutation triggers its collective wait.
-    """
+def alltoall_dispatch(ep_group, hidden_states, top_k_index, indices, split_sizes, fused):
     local_indices, global_indices = indices
     input_split, output_splits = split_sizes
 
     hidden_states, unpermute_indices1 = permute(hidden_states, top_k_index, use_eager=not fused)
     hidden_states = all_to_all_single_autograd(hidden_states, output_splits.tolist(), input_split.tolist(), ep_group)
-    if dispatch_overlap is not None:
-        dispatch_overlap()
     hidden_states, unpermute_indices2 = permute(hidden_states, global_indices, use_eager=not fused)
 
     return hidden_states, (unpermute_indices1, unpermute_indices2)
@@ -139,7 +121,7 @@ def experts_computation(
     act_limit: Optional[float] = None,
     act_alpha: Optional[float] = None,
     ep_balance: Optional[EPBalanceWeights] = None,
-    quant_config: Optional[FP4QuantConfig | FP8QuantConfig] = None,
+    quant_config: Optional[AOBaseConfig] = None,
     weight_owner: Optional[torch.nn.Module] = None,
 ) -> torch.Tensor:
     """Run local expert projections, preserving activation dtype and post-down routing.
@@ -148,61 +130,14 @@ def experts_computation(
     positive limits. Empty token buffers retain zero gradients to both weights.
     Routing probabilities are applied by the caller during combination.
     """
-    is_w4a16 = False
-    if quant_config is not None:
-        from fsdp_turbo.quantization.qat.w4a16.w4a16_config import W4A16Config
 
-        is_w4a16 = isinstance(quant_config, W4A16Config)
-    if hidden_states.shape[0] == 0:
-        if ep_balance is not None:
-            down_weights = ep_balance.prepare_down(down_weights)
-        # Avoid zero-sized fused kernels and keep zero gradients connected to
-        # both expert parameters, including on ranks receiving no tokens.
-        gate, up = torch.nn.functional.linear(hidden_states, gate_up_weights[0]).chunk(2, dim=-1)
-        return torch.nn.functional.linear(gate * up, down_weights[0])
-
-    def gemm_fn(x, w, weight_attr):
-        if is_w4a16:
-            from fsdp_turbo.quantization.qat.w4a16.w4a16_gmm import mx_quant_group_gemm
-
-            num_local_experts = gate_up_weights.shape[0]
-            hidden_size = gate_up_weights.shape[-1]
-            if weight_attr == "gate_up_proj":
-                to_shape = [num_local_experts, -1, hidden_size]
-            else:
-                to_shape = [num_local_experts, hidden_size, -1]
-            return mx_quant_group_gemm(
-                x=x,
-                weight=w,
-                bias=None,
-                tokens_per_expert=split_list,
-                config=quant_config,
-                grad_enabled=torch.is_grad_enabled(),
-                to_shape=to_shape,
-                ori_weight=w,
-            )
+    def activation(intermediate: torch.Tensor) -> torch.Tensor:
+        if getattr(weight_owner, "use_fused_clipped_swiglu", False) and act_limit is not None and act_limit > 0:
+            return clipped_swiglu_activation(intermediate, act_limit)
         if quant_config is not None:
-            from fsdp_turbo.quantization.utils import quant_grouped_gemm
-
-            return quant_grouped_gemm(
-                x,
-                w,
-                split_list,
-                quant_config,
-                grad_enabled=torch.is_grad_enabled(),
-                weight_owner=weight_owner,
-                weight_attr=weight_attr,
-            )
-        return grouped_matmul(x, split_list, w, use_eager=not fused)
-
-    intermediate_hidden_states = gemm_fn(hidden_states, gate_up_weights, "gate_up_proj")
-    if getattr(weight_owner, "use_fused_clipped_swiglu", False) and act_limit is not None and act_limit > 0:
-        intermediate_activations = clipped_swiglu_activation(intermediate_hidden_states, act_limit)
-    elif is_w4a16:
-        intermediate_activations = swiglu(intermediate_hidden_states, dim=-1)
-    else:
-        intermediate_activations = apply_activation(
-            intermediate_hidden_states,
+            return quant_experts_activation(quant_config, intermediate)
+        return apply_activation(
+            intermediate,
             dim=-1,
             fused=fused,
             swiglu_limit=act_limit,
@@ -210,11 +145,28 @@ def experts_computation(
             activation=act_fn,
         )
 
+    if quant_config is not None:
+        return quant_experts_forward(
+            weight_owner,
+            hidden_states,
+            split_list,
+            gate_up_weights,
+            down_weights,
+            activation_fn=activation,
+            prepare_down_fn=ep_balance.prepare_down if ep_balance is not None else None,
+        )
+
+    if hidden_states.shape[0] == 0:
+        if ep_balance is not None:
+            down_weights = ep_balance.prepare_down(down_weights)
+        gate, up = torch.nn.functional.linear(hidden_states, gate_up_weights[0]).chunk(2, dim=-1)
+        return torch.nn.functional.linear(gate * up, down_weights[0])
+
+    intermediate = grouped_matmul(hidden_states, split_list, gate_up_weights, use_eager=not fused)
+    intermediate_activations = activation(intermediate)
     if ep_balance is not None:
         down_weights = ep_balance.prepare_down(down_weights)
-
-    hidden_states = gemm_fn(intermediate_activations, down_weights, "down_proj")
-    return hidden_states
+    return grouped_matmul(intermediate_activations, split_list, down_weights, use_eager=not fused)
 
 
 def alltoall_combine(ep_group, hidden_states, top_k_weights, unpermute_indices, split_sizes, fused):
@@ -258,13 +210,7 @@ def all2all_experts_forward_fn(
 
     # AllToAll dispatch --> MLP computation --> AllToAll combine
     hidden_states, unpermute_indices = alltoall_dispatch(
-        ep_group,
-        hidden_states,
-        top_k_index,
-        permute_indices,
-        split_sizes,
-        fused,
-        dispatch_overlap=kwargs.get("dispatch_overlap"),
+        ep_group, hidden_states, top_k_index, permute_indices, split_sizes, fused
     )
 
     if ep_balance_strategy is not None:

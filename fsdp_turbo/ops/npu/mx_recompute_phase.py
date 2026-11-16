@@ -197,7 +197,7 @@ def resolve_live_post_quant_weight(saved_weight: Any, owner_ref: Any, weight_att
     if hasattr(live_weight, "to_local"):
         live_weight = live_weight.to_local()
 
-    from fsdp_turbo.quantization.core.post_quant_weight import PostQuantWeight
+    from fsdp_turbo.ops.npu.mx_post_quant_weight import PostQuantWeight
 
     if not isinstance(live_weight, PostQuantWeight):
         raise TypeError(

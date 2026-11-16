@@ -22,6 +22,9 @@ ARG OS_FAMILY=ubuntu
 ARG TORCH_VERSION=2.10
 ARG TORCH_NPU_VERSION=2.10.0.post4
 ARG TORCHVISION_VERSION=0.25.0
+ARG TORCHAO_VERSION=0.18.0
+ARG TORCHAO_ASCEND_REPO=https://gitcode.com/Ascend/torchao-ascend.git
+ARG TORCHAO_ASCEND_TAG=TorchAO-Ascend-CI-1114
 
 # Prepare required system dependencies
 COPY configure_repo.sh /tmp/configure_repo.sh
@@ -76,7 +79,7 @@ RUN echo "Installing system dependencies for ${OS_FAMILY}..." && \
     pip install --upgrade pip packaging setuptools==80.10.2 && \
     pip cache purge
 
-# Install PyTorch, torch_npu, and FSDPTurbo runtime dependencies
+# Install PyTorch, torch_npu, torchao, torchao-ascend, and FSDPTurbo runtime dependencies
 RUN ARCH=$(uname -m) && \
     pip config set global.index-url https://repo.huaweicloud.com/repository/pypi/simple/ && \
     pip config set global.trusted-host repo.huaweicloud.com && \
@@ -91,9 +94,11 @@ RUN ARCH=$(uname -m) && \
     if [ -f /usr/local/Ascend/nnal/atb/set_env.sh ]; then \
         source /usr/local/Ascend/nnal/atb/set_env.sh; \
     fi && \
-    pip install torch==${TORCH_VERSION} torch_npu==${TORCH_NPU_VERSION} torchvision==${TORCHVISION_VERSION} && \
+    pip install torch==${TORCH_VERSION} torch_npu==${TORCH_NPU_VERSION} torchvision==${TORCHVISION_VERSION} torchao==${TORCHAO_VERSION} && \
     pip install pyyaml>=6.0 transformers>=5.16.0 datasets>=2.14.0 pillow>=9.0.0 && \
-    pip install fla-core flash-linear-attention && \
+    pip install fla-core flash-linear-attention ninja && \
+    git clone ${TORCHAO_ASCEND_REPO} -b ${TORCHAO_ASCEND_TAG} /opt/torchao-ascend && \
+    pip install --no-build-isolation -e /opt/torchao-ascend && \
     rm -rf /tmp/* /var/tmp/* && \
     pip cache purge
 

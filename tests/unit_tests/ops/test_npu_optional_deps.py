@@ -6,13 +6,14 @@ import sys
 import pytest
 
 
-def test_core_npu_ops_register_without_optional_linear_attention_deps(monkeypatch):
+@pytest.mark.parametrize('missing_module', ['fla', 'fsdp_turbo.ops.npu.causal_conv1d'])
+def test_core_npu_ops_register_without_optional_linear_attention_deps(monkeypatch, missing_module):
     pytest.importorskip('torch_npu')
     for name in list(sys.modules):
         if name == 'fsdp_turbo.ops.npu' or name.startswith('fsdp_turbo.ops.npu.'):
             monkeypatch.delitem(sys.modules, name)
     # A None entry makes ``import fla`` raise ImportError, as on an environment without flash-linear-attention.
-    monkeypatch.setitem(sys.modules, 'fla', None)
+    monkeypatch.setitem(sys.modules, missing_module, None)
 
     npu = importlib.import_module('fsdp_turbo.ops.npu')
 

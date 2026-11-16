@@ -402,11 +402,10 @@ class EPPlanConfig:
 
     def __post_init__(self):
         if self.moe_chunk_size > 0 and self.moe_num_chunks > 0:
-            logger.warning(
-                "moe_chunk_size (%s) and moe_num_chunks (%s) are both set; "
+            print_rank(
+                logger.warning,
+                f"moe_chunk_size ({self.moe_chunk_size}) and moe_num_chunks ({self.moe_num_chunks}) are both set; "
                 "moe_num_chunks takes precedence and moe_chunk_size is ignored.",
-                self.moe_chunk_size,
-                self.moe_num_chunks,
             )
         if self.max_dup_experts_num < 0:
             raise ValueError("max_dup_experts_num must be non-negative.")
@@ -1196,6 +1195,16 @@ class FSDPTurboConfig:
         enable_efsdp_prefetch = getattr(self.distributed.ep_plan, "enable_efsdp_prefetch", True)
         if not isinstance(enable_efsdp_prefetch, bool):
             raise ValueError("distributed.ep_plan.enable_efsdp_prefetch must be boolean.")
+        dispatcher = self.distributed.ep_plan.dispatcher
+        if not (
+            callable(dispatcher)
+            or isinstance(dispatcher, str)
+            and (
+                dispatcher in ("all2all", "allgather", "chunkmoe", "mc2", "domino", "moonep")
+                or dispatcher.startswith("custom_")
+            )
+        ):
+            raise ValueError(f"Unsupported distributed.ep_plan.dispatcher: {dispatcher}")
         if self.distributed.ep_plan.gradient_divide_factor is None:
             # Divide across all expert mesh dims (edp * efsdp * ep). torchrun
             # sets WORLD_SIZE; fall back to 1 for non-distributed runs.
@@ -1486,14 +1495,38 @@ class FSDPTurboConfig:
         if not self.memory.swap_activation_plan.apply_modules:
             raise ValueError("swap_activation_plan.apply_modules must not be empty when swap_activation is enabled.")
 
-    def validate_quantization_config(self):
+    def validate_quantization_config(self) -> None:
+        """Finalize quantization defaults and supported parallel combinations."""
         self.quantization.quantization_plan = (
             QuantizeConfig() if self.quantization.quantization_plan is None else self.quantization.quantization_plan
         )
         self.quantization.quantization_plan.fsdp_world_size = self.distributed.fully_shard_parallel_size
-        if not (self.quantization.quantization_plan.converters or self.quantization.quantization_plan.quant_recipe):
-            # LP all-gather only applies when quantization is actually enabled.
-            self.quantization.quantization_plan.enable_fsdp_low_precision_all_gather = False
+        plan = self.quantization.quantization_plan
+        converters = plan.converters or []
+        # A null recipe keeps training bf16; leftover converter names must not
+        # flip the plan into MX/recompute-aware mode.
+        uses_mx = plan.quant_recipe is not None and (
+            plan.quant_recipe == "mxfp8" or any(name.endswith(".mx") for name in converters)
+        )
+        if not uses_mx:
+            plan.enable_fsdp_low_precision_all_gather = False
+        if any(name.endswith(".w4a16") for name in converters):
+            if plan.block_size != 32:
+                raise ValueError("W4A16 QAT requires block_size=32.")
+            if (plan.extra_args or {}).get("weight_layout", "auto") not in ("auto", "in_first", "out_first"):
+                raise ValueError("W4A16 weight_layout must be auto, in_first, or out_first.")
+        plan._recompute_aware = (
+            self.memory.recompute
+            and uses_mx
+            and plan.enable_fsdp_low_precision_all_gather
+            and plan.fsdp_low_precision_all_gather_mode == "on-demand"
+        )
+        if (
+            self.distributed.expert_parallel_size > 1
+            and any(name.startswith("quantize.moe.") for name in converters)
+            and self.distributed.ep_plan.dispatcher == "mc2"
+        ):
+            raise ValueError("MC2 fused GEMMs do not support quantized experts; use all2all, allgather or chunkmoe.")
 
     def validate_dram_pool_config(self):
         """Normalize and validate the shared remote-memory-pool (ralloc) config."""

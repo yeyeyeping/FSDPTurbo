@@ -70,8 +70,12 @@ FSDPTurbo在checkpoint外层安装`ActStash`，覆盖`apply_modules`指定的模
   接受`context_fn_factory`，接线时对每个被包装的模块调用一次并以该模块为参数；返回的
   context_fn 由 checkpoint 每次执行时调用，返回`None`则不向 checkpoint 传 context_fn。
   多个上下文可用`compose_checkpoint_contexts`按序组合。
-- **mxfp8组合**：`FSDPTurbo.apply_recompute_modules`在开启 mxfp8 时负责注入相位切换上下文，
-  并在包装前完成模块打标；memory 包不依赖 quantization。
+- **mxfp8组合**：当 MXFP8 同时开启 LP-AG、`on-demand` 和重计算时，
+  `FSDPTurbo.apply_recompute_modules`从 `MXFP8LinearConfig` 获取
+  `recompute_mark_fn` / `recompute_context_fn`，通过主干的 `context_fn_factory` 接口注入。
+  模块在包装前打标，反向重算时进入量化上下文；方法级条目仍按主干约定向 factory 传 `None`，
+  不做模块打标。模型注册的 replay 上下文、方法级 checkpoint 和输入展平逻辑保持不变；
+  memory 包不依赖 quantization。
 - **模型侧 replay 上下文注册**：模型若在进程级保存跨层共享状态，可调`register_replay_context(fn)`
   注册一个「只在反向 replay 窗口内生效」的上下文。注册工厂在**原始前向**接线时被调用一次，
   它返回的对象必须是可重复进入的（每次重算重新进入），并与 checkpoint 自身的 context_fn 按序嵌套

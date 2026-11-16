@@ -29,6 +29,7 @@ NNODES=2 GPUS_PER_NODE=16 MASTER_ADDR=10.0.0.1 MASTER_PORT=29500 bash run.sh
 | `HCCL_NPU_SOCKET_SOCKET_PORT_RANGE` / `HCCL_NPU_SOCKET_PORT_RANGE` | NPU通信socket端口范围（示例脚本中设置为`auto`） |
 | `ASCEND_LAUNCH_BLOCKING` | NPU同步执行开关（示例脚本中设置为`1`，便于调试定位） |
 | `ASCEND_SLOG_PRINT_TO_STDOUT` | NPU日志输出到标准输出（调试用，默认关闭） |
+| `SKIP_MOE_PAD_TOKENS` | 默认 `0`；设为 `1` 时 EP 跳过 `seq_mask == 0` 的 token，调用方必须传入 `seq_mask`。由 `fsdp_turbo/utils/env.py` 在导入时读取，需在启动前设置 |
 
 Kimi 路由诊断已迁到 `ep_plan.router_debug`（`apply_custom_router`、`target_max_vio`、`router_mode`、`record_load_balance`），默认关闭。见[专家并行](./expert_parallel.md)。
 

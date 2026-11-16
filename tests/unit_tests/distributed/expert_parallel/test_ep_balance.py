@@ -144,7 +144,7 @@ def test_balanced_dispatchers_match_dense_outputs_and_gradients(tmp_path):
     pytest.importorskip('numba', reason='The duplicated-expert planner requires Numba')
     mp.start_processes(
         _distributed_balance_worker,
-        args=(f'file://{tmp_path / "gloo_init"}',),
+        args=((tmp_path / "gloo_init").resolve().as_uri(),),
         nprocs=2,
         start_method='spawn',
     )

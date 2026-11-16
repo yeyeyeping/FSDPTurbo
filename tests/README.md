@@ -19,7 +19,7 @@ CI 门禁用例看护仓库重点模型和基础特性，覆盖冒烟测试场�
 | UT | distributed | EP 负载均衡接口、重计算缓存；双进程 Gloo 比较 all2all / allgather 输出及梯度 | [test_ep_balance.py](unit_tests/distributed/expert_parallel/test_ep_balance.py) | Y | | |
 | UT | memory | 激活重计算 | [test_recompute.py](unit_tests/memory/test_recompute.py) | Y | | |
 | UT | ops | causal_conv1d / 反量化 / GDN / KDA / permute 等算子 | [test_causal_conv1d.py](unit_tests/ops/test_causal_conv1d.py) [test_dequant.py](unit_tests/ops/test_dequant.py) [test_gdn.py](unit_tests/ops/test_gdn.py) [test_kda.py](unit_tests/ops/test_kda.py) [test_npu_permute.py](unit_tests/ops/test_npu_permute.py) | Y | | |
-| UT | quantization | MXFP8 量化转换 / GMM 量化 / 重计算相位 | [test_mx_convert.py](unit_tests/quantization/test_mx_convert.py) [test_mx_gmm_quant.py](unit_tests/quantization/test_mx_gmm_quant.py) [test_mx_grouped_matmul.py](unit_tests/quantization/test_mx_grouped_matmul.py) [test_mx_quant.py](unit_tests/quantization/test_mx_quant.py) [test_mxfp8_recompute.py](unit_tests/quantization/test_mxfp8_recompute.py) [test_recompute_phase.py](unit_tests/quantization/test_recompute_phase.py) | Y | | |
+| UT | quantization | MXFP8动态量化 / 量化重计算 / torchao量化接线 | [test_mx_quant.py](unit_tests/quantization/test_mx_quant.py) [test_mxfp8_recompute.py](unit_tests/quantization/test_mxfp8_recompute.py) [test_torchao_wiring.py](unit_tests/quantization/test_torchao_wiring.py) | Y | | |
 | UT | training | dataloader / trainer | [test_dataloader.py](unit_tests/training/test_dataloader.py) [test_trainer.py](unit_tests/training/test_trainer.py) | Y | | |
 | UT | utils | module patch | [test_patch.py](unit_tests/utils/test_patch.py) | Y | | |
 | UT | ops | Clipped SwiGLU 参考实现、梯度、边界与接口约束；可选真实 NPU 前反向 | [test_clipped_swiglu.py](unit_tests/ops/test_clipped_swiglu.py) | Y | | |

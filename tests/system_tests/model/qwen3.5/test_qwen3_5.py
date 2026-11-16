@@ -13,7 +13,6 @@ from transformers import AutoConfig, AutoModelForImageTextToText, AutoProcessor
 from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5GatedDeltaNet
 
 from fsdp_turbo.fsdp_turbo import FSDPTurbo
-from fsdp_turbo.quantization.cache import clear_weight_cache
 from fsdp_turbo.fsdp_turbo_config import (
     FSDPTurboConfig,
     FSDPPlanConfig,
@@ -35,6 +34,7 @@ from fsdp_turbo.utils.model import (
     set_num_hidden_layers,
 )
 from fsdp_turbo.utils.random import set_seed
+from fsdp_turbo.quantization.cache import hook_optimizer_step
 
 
 # ============================================================
@@ -233,7 +233,6 @@ def train_step(model, batch, optimizer):
     grad_norm = compute_grad_norm(list(model.parameters()))
 
     optimizer.step()
-    clear_weight_cache()
     model.zero_grad()
 
     return loss, grad_norm
@@ -271,6 +270,7 @@ def trainer_with_config(config, config_name, description, num_steps=NUM_STEPS, e
     model.model.train(True)
 
     optimizer = AdamW(model.model.parameters(), lr=LR)
+    hook_optimizer_step(model, optimizer)
 
     if enable_profiler:
         experimental_config = torch_npu.profiler._ExperimentalConfig(

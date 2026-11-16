@@ -21,12 +21,12 @@ from fsdp_turbo.fsdp_turbo_config import (
     TPPlanConfig,
 )
 from fsdp_turbo.memory.swap_optimizer.swap_optimizer import AdamWSwap
-from fsdp_turbo.quantization.cache import clear_weight_cache
 from fsdp_turbo.training.clip_grads import compute_grad_norm
 from fsdp_turbo.utils.device import set_accelerator_compatible
 from fsdp_turbo.utils.log import set_log_level
 from fsdp_turbo.utils.model import init_submodule_weights, set_num_hidden_layers
 from fsdp_turbo.utils.random import set_seed
+from fsdp_turbo.quantization.cache import hook_optimizer_step
 from fsdp_turbo.utils.str_match import module_name_match
 
 
@@ -246,7 +246,6 @@ def train_step(model, batch, optimizer):
         raise FloatingPointError(f'Kimi-K3 produced a non-finite gradient norm: {grad_norm}.')
 
     optimizer.step()
-    clear_weight_cache()
     model.zero_grad()
     return loss, grad_norm
 
@@ -299,6 +298,7 @@ def trainer_with_config(config, config_name, description, num_steps=NUM_STEPS, e
     model.model.train(True)
     optimizer = AdamWSwap(model.model.parameters(), lr=LR)
     register_states_prefetch(model, optimizer, get_states_prefetch_pattern(model))
+    hook_optimizer_step(model, optimizer)
 
     if enable_profiler:
         if torch_npu is None:

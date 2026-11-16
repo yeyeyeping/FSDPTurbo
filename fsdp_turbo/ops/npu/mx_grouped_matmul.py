@@ -10,7 +10,7 @@ except ImportError:
     torch_npu = None
 
 from fsdp_turbo.ops.registry import register_op
-from fsdp_turbo.quantization.core.recompute_phase import resolve_live_post_quant_weight
+from fsdp_turbo.ops.npu.mx_recompute_phase import resolve_live_post_quant_weight
 from fsdp_turbo.utils.gmm_layout import from_gmm_3d, to_gmm_3d
 
 

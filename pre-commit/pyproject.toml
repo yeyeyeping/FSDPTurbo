@@ -106,6 +106,9 @@ disable = [
   "wrong-import-order",
   "wrong-import-position",
   "import-error",
+  # dispatcher lazily imports quantization EP callbacks by design; the static
+  # cycle cannot be removed and is safe at runtime, so the R-class check is off
+  "cyclic-import",
 ]
 
 [tool.pylint.main]

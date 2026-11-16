@@ -42,17 +42,13 @@ def _dequant(data, scale_bytes, block_size=32):
 
 def _matmul_pair(x, w):
     """Build (x_q, x_scale, w_q, w_scale) per backend matmul contract. NPU
-    follows the production path verbatim (MXTensor.to_mxfp8 + the mx_linear
-    call shape); the CPU fallback uses its unpacked 2D byte layout.
+    follows the production path verbatim (dynamic_mx_quant_with_dual_axis);
+    the CPU fallback uses its unpacked 2D byte layout.
     """
     if _device() != "cpu":
-        from fsdp_turbo.quantization.mx_formats.mx_tensor import MXTensor
-        from fsdp_turbo.quantization.mxfp8_config import MXFP8LinearConfig
-
-        mx = MXTensor(MXFP8LinearConfig())
-        x_mx = mx.to_mxfp8(x, "inputs")
-        w_mx = mx.to_mxfp8(w.t().contiguous(), "weight")
-        return x_mx.data, x_mx.scale, w_mx.data.t(), w_mx.scale.transpose(0, 1)
+        x_q, x_scale, _, _ = dynamic_mx_quant_with_dual_axis(x, dst_type=torch.float8_e4m3fn)
+        w_q, w_scale, _, _ = dynamic_mx_quant_with_dual_axis(w.t().contiguous(), dst_type=torch.float8_e4m3fn)
+        return x_q, x_scale, w_q.t(), w_scale.transpose(0, 1)
 
     x_q, x_scale = dynamic_mx_quant(x, dst_type=torch.float8_e4m3fn)
     q = dynamic_mx_quant(w.t().contiguous(), dst_type=torch.float8_e4m3fn)

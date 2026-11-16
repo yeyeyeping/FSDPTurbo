@@ -18,11 +18,11 @@ except ImportError:
 
 from fsdp_turbo.fsdp_turbo import FSDPTurbo
 from fsdp_turbo.fsdp_turbo_config import load_config_from_yaml
-from fsdp_turbo.quantization.cache import clear_weight_cache
 from fsdp_turbo.training.clip_grads import compute_grad_norm
 from fsdp_turbo.utils.device import set_accelerator_compatible
 from fsdp_turbo.utils.log import set_log_level
 from fsdp_turbo.utils.random import set_seed
+from fsdp_turbo.quantization.cache import hook_optimizer_step
 
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -128,8 +128,6 @@ def get_dataloader(config):
 
 
 def get_optimizer(model, config, features):
-    from fsdp_turbo.quantization.cache import hook_optimizer_step
-
     optim_cfg = config.optimizer
     if features.get("swap_optimizer"):
         from fsdp_turbo.memory.swap_optimizer.swap_optimizer import AdamWSwap
@@ -168,7 +166,6 @@ def train_step(model, batch, optimizer, features, gas):
     loss.backward()
     grad_norm = compute_grad_norm(list(model.parameters()))
     optimizer.step()
-    clear_weight_cache()
     model.zero_grad()
     return loss, grad_norm
 

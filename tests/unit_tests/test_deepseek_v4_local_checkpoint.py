@@ -9,7 +9,9 @@ import torch
 from safetensors.torch import save_file
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'examples/deepseekv4'))
-from load_4layer_shards import load_local_checkpoint
+# The helper ships with the local deepseekv4 example workspace; skip the
+# module instead of erroring the whole collection when it is absent.
+load_local_checkpoint = pytest.importorskip('load_4layer_shards').load_local_checkpoint
 
 
 class StateModel:
