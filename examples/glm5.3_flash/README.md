@@ -11,7 +11,7 @@
     - [2. 环境搭建](#2-环境搭建)
     - [3. 安装配套版本的 Triton Ascend](#3-安装配套版本的-triton-ascend)
     - [4. 安装 fla-npu](#4-安装-fla-npu)
-  - [模型检查点准备](#模型检查点准备)
+    - [5. 安装 cann-ops-transformer](#5-安装-cann-ops-transformer)
   - [数据集准备及处理](#数据集准备及处理)
   - [训练](#训练)
     - [1. 配置参数](#1-配置参数)
@@ -21,8 +21,6 @@
   - [注意事项](#注意事项)
 
 ## 版本说明
-
-> 当前版本仅验证减层、减专家的受限场景训练，使用前请先阅读[模型检查点准备](#模型检查点准备)章节。更多能力正在支持，敬请期待！
 
 当前目录提供 GLM-5.3-Flash 在 FSDPTurbo 训练流程中的示例配置。模型实现位于 `fsdp_turbo/models/glm5_next`，训练配置和启动脚本位于 `examples/glm5.3_flash`。
 
@@ -76,43 +74,51 @@ pip install tiktoken==0.13.0
 ### 3. 安装配套版本的 Triton Ascend
 
 GLM-5.3-Flash 的 KDA（Kimi Delta Attention）等线性注意力融合算子基于 Triton 实现，在昇腾环境下需要安装配套版本的 Triton-Ascend。
-请参考《Triton-Ascend》中的"[通过pip安装Triton-Ascend](https://triton-ascend.readthedocs.io/zh-cn/latest/installation_guide.html#piptriton-ascend)"章节，获取配套版本的 Triton-Ascend 安装指令。
 
-```shell
-# 供参考, 命令以文档为准
-pip install triton-ascend==3.2.2 --extra-index-url=https://mirrors.huaweicloud.com/ascend/repos/pypi
+安装 triton：
+
+```bash
+pip install triton==3.6.0
 ```
+
+安装 triton_ascend：
+下载版本转测里面的 triton_ascend 3.6.0 版本进行安装。
 
 KDA 算子实现依赖 `triton-ascend-kernels` 算子库（`modeling_glm5_next.py` 中的 `chunk_kda` 来自该包），安装步骤如下：
 
 Atlas A3 训练产品安装步骤：
 
-```shell
+```bash
 # 拉取 triton-ascend-kernels 代码仓
-git clone https://gitcode.com/fengrui886/triton-ascend-kernels
+git clone https://gitcode.com/mhh111/triton-ascend-kernels.git
 cd triton-ascend-kernels
-git checkout kda_a3
-
-# 安装
-pip install -e . --no-build-isolation --no-deps
-cd ..
-```
-
-# 安装
+git checkout kda_a5_cp
 pip install -e . --no-build-isolation --no-deps
 cd ..
 ```
 
 ### 4. 安装 fla-npu
 
+安装 fla-core、fla-linear-attention：
+
+```bash
+pip install fla-linear-attention==0.6.0
+```
+
 GLM-5.3-Flash 适配包含 AscendC KDA wrapper，需安装 fla-npu 以保证相关模块可正常导入。
 
-拉取 flash-linear-attention-npu 代码仓，并进入代码仓根目录，切到对应 commit：
+方式1（推荐）：安装 flash-linear-attention-npu 每日构建的 whl 包
+从 flash-linear-attention-npu 每日构建的网站上安装最新的 whl 包：
+
+```bash
+pip install --no-deps *.whl
+```
+
+方式2：源码安装
 
 ```bash
 git clone https://github.com/flashserve/flash-linear-attention-npu
 cd flash-linear-attention-npu
-git checkout 2062460754c8
 ```
 
 安装步骤可参考 fla-npu 仓 README：[flash-linear-attention-npu](https://github.com/flashserve/flash-linear-attention-npu/blob/main/README.md)，参考"源码一键编译并生成 wheel"完整 fla 编译。
@@ -135,33 +141,22 @@ cd ..
 pip list | grep fla
 ```
 
+### 5. 安装 cann-ops-transformer
 
-### 4. 安装 cann-ops-transformer
+```bash
 git clone https://atomgit.com/cann/ops-transformer.git && cd ops-transformer
-
 bash build.sh --pkg --soc=ascend910_93 -j16  # 全部算子编译
 ./build_out/cann-ops-transformer-*linux*.run --install-path=/指定路径
 source指定路径下的set_env.sh
+```
 
 ---
-
-## 模型检查点准备
-
-FSDPTurbo 无法直接加载官方 GLM-5.3-Flash 原始权重（fp8 全量检查点约 155 GiB/rank，加载即 OOM），必须先使用随仓库提供的检查点转换工具完成**一次性的离线减层、减专家与 fp8 反量化**：
-
-```bash
-python examples/glm5.3_flash/convert_checkpoint.py \
-    --src /path/to/GLM-5.3-Flash \
-    --dst /path/to/glm53-flash-4l-64e \
-    --num-hidden-layers 4 \
-    --n-routed-experts 64
-```
 
 **参数说明**：
 
 | 参数 | 默认值 | 说明 |
 |------|--------|------|
-| `--src` | - | 官方 GLM-5.3-Flash fp8 检查点目录 |
+| `--src` | - | 官方 GLM-5.3-Flash-BF16 权重 |
 | `--dst` | - | 输出目录（自包含 bf16 HF 检查点） |
 | `--num-hidden-layers` | **无** | 保留的语言模型层数，建议至少 4 层以上，需包含 KDA+DSA 结构 |
 | `--n-routed-experts` | **无** | 保留的专家个数，需能被 `expert_parallel_size` 整除 |
@@ -170,8 +165,9 @@ python examples/glm5.3_flash/convert_checkpoint.py \
 
 **说明**：
 
-- 转换在单进程 CPU 上完成（全量模型载入主机内存并反量化），请确保主机空余内存充足（建议 800 GiB 以上），耗时较长属正常现象；
-- 转换会自动完成 fp8→bf16 反量化（按 128x128 block scale）、层截断（同步裁剪 `layer_types` / `mlp_layer_types` / `indexer_types`）、专家裁剪，并清理 config.json 中的 `quantization_config`，tokenizer/processor 文件随同拷贝；
+- 转换在单进程 CPU 上完成，**按需流式读取源分片**：只载入保留的层与专家（4 层 + 64 专家只需几十 GiB 主机内存），不再整模型载入；
+- 转换会自动完成 fp8→bf16 反量化（按 128x128 block scale）、**官方未融合布局 → 本仓库融合布局的拼接**（q/k/v → `qkv_proj`、`q_conv1d/k_conv1d/v_conv1d` → `conv1d`、`gate/up` → `gate_up_proj`、逐专家权重 → 融合专家张量、`hc_attn_*/hc_ffn_*` → `attn_hc.*/ffn_hc.*`）、层截断（同步裁剪 `layer_types` / `mlp_layer_types` / `indexer_types`）、专家裁剪，并清理 config.json 中的 `quantization_config`，tokenizer/processor 文件随同拷贝；
+- 转换结束前会用 `load_state_dict(strict=True)` 反证所有权重都已从源检查点加载；若某个参数没被翻译出来会直接报错，不会静默存成随机初始化；
 - Vision tower 与多模态融合结构保持不变；
 - 训练侧无需再手工修改 `config.json` 的层数/专家数字段，也不要手工清除 `quantization_config`（会导致 fp8 张量被当作 bf16 垃圾数据加载）。
 
@@ -189,12 +185,12 @@ python examples/glm5.3_flash/convert_checkpoint.py \
 
 【模型路径配置】
 
-将 `model_name_or_path`、`tokenizer_name_or_path` 指向[模型检查点准备](#模型检查点准备)生成的转换后检查点目录：
+将 `model_name_or_path`、`tokenizer_name_or_path` 指向权重路径：
 
 ```yaml
 model:
-  model_name_or_path: "/path/to/glm53-flash-4l-64e"
-  tokenizer_name_or_path: "/path/to/glm53-flash-4l-64e"
+  model_name_or_path: "zai-org/GLM-5.3-Flash-BF16"
+  tokenizer_name_or_path: "zai-org/GLM-5.3-Flash-BF16"
   torch_dtype: "bf16"
 ```
 
@@ -215,7 +211,7 @@ data:
 
 ```yaml
 checkpoint:
-  output_dir: "./output/glm-5.3-Flash"
+  output_dir: "./output/GLM-5.3-Flash-BF6"
   save_steps: 10000
   save_optim: true
   load_optim: true
@@ -227,15 +223,16 @@ checkpoint:
 | 配置项 | 配置路径 | 参数说明 | 取值 |
 |--------|----------|----------|------|
 | `expert_parallel_size` | `distributed` | EP专家并行度，值为1时不开启，仅对MoE模型生效 | 默认 `16` |
-| `ulysses_parallel_size` | `distributed` | Ulysses CP 序列并行度 | 默认 `1` |
+| `ulysses_parallel_size` | `distributed` | Ulysses CP 序列并行度；只开它时 MLA/DSA 与 KDA 都走 Ulysses | 默认 `1` |
+| `kcp_parallel_size` | `distributed` | KCP 状态并行度；大于 1 时 MLA/DSA 走 KV-AllGather + 矩阵吸收，KDA 走 KCP。与 `ulysses_parallel_size` 同域，同时开启时必须相等 | 默认 `1` |
 | `kda_implementation` | `model`（config.json） | KDA 实现选择 | `triton` / `eager` |
 | `causal_conv1d_implementation` | `model`（config.json） | KDA 短卷积实现选择 | `triton` / `eager` |
 | `dsa_implementation` | `model` | DSA 注意力实现选择 | `sfa` / `dense` |
 | `indexer_implementation` | `model` | DSA indexer 实现选择 | `triton` / `eager` |
-| `use_fused_lightning_indexer` | `model` | CANN 融合 lightning indexer 开关 | 默认 `false` |
 | `npu_fused_attention` | `model` | NPU 融合注意力开关（MLA/DSA 文本注意力与视觉塔） | 默认 `1` |
+| `use_fused_clipped_swiglu` | `model` | 专家 MLP 门控激活使用 CANN 融合 clipped SwiGLU 单算子（clamp + `silu(gate) * up`）；关闭时退回 eager 的 clamp + silu 组合 | 默认 `false` |
 | `recompute` | `memory` | 重计算开关，开启后节省显存占用 | 默认 `true` |
-| `chunk_loss` | `features` | chunk loss 开关，需与 `chunk_loss_size` 配套 | 默认 `true` |
+| `chunk_loss` | `memory` | chunk loss 开关，需与 `chunk_loss_size` 配套 | 默认 `true` |
 
 【单机运行配置】
 
@@ -270,39 +267,68 @@ bash examples/glm5.3_flash/run.sh
 
 训练日志默认写入 `examples/glm5.3_flash/log/train_glm53flash.log`。
 
+`run.sh` / `run_multinode.sh` 已把仓库根目录加进 `PYTHONPATH`。若手动
+`python examples/glm5.3_flash/train.py` 启动，必须自己带上，否则 `import fsdp_turbo`
+会落到 site-packages 里安装的旧副本（配置校验、modeling 都与本仓库不一致）：
+
+```shell
+PYTHONPATH=$PWD torchrun ... train.py --config examples/glm5.3_flash/config.yaml
+```
+
+配置里的 `distributed.cp_plan.ulysses_function_patches` / `kcp_function_patches`
+必须显式写成 `[]`（GLM-5.3-Flash 的 CP 前向内置于 modeling），不能留空不写。
+
 ---
 
 ## 长序列与并行配置建议
 
-GLM-5.3-Flash 的 Ulysses CP 前向已内置于模型实现（`Glm5NextModel` / `Glm5NextTextAttention` / `Glm5NextTextLinearAttention`），开启 CP 只需设置 `distributed.ulysses_parallel_size > 1`，无需额外配置 patch。
+GLM-5.3-Flash 的 CP 前向已内置于模型实现（`Glm5NextModel` / `Glm5NextTextAttention` / `Glm5NextTextLinearAttention`），开启 CP 无需额外配置 patch。
 
-不同序列长度下的推荐配置（`config.yaml` 的 `model` 段，chunk loss 在 `features` 段）：
+**开启 `kcp_parallel_size > 1` 即进入 KV-AllGather + KCP 模式：**
 
-**序列长度 <= 64K**：
+- **MLA/DSA 层**：序列保持连续分片，每层只 all-gather 压缩 KV latent（`kv_lora_rank`），把 `W_UK`/`W_UV` 折进 query 后对本 rank 的因果前缀做一次 `npu_sparse_flash_attention`；query 与输出都不通信。要求 `dsa_implementation: "sfa"`，dense 路径会回退到 Ulysses。
+- **KDA 线性注意力层**：走 KCP 状态并行，每个 rank 保留全部 head 与本地序列分片，卷积 halo 与 delta-rule 递推状态由 kernel 跨 rank 传递。
+
+只设置 `ulysses_parallel_size > 1` 时，两类层都走 Ulysses 的 head/sequence all-to-all；两者描述同一个 CP 域，同时开启时必须相等。
+
+KV-AllGather 路径的前提：`data.batch_size = 1`、`dsa_implementation: "sfa"`、模型会把融合序列 pad 到 `cp_size * index_kpool`（每个 rank 的本地长度须为 `index_kpool` 的整数倍）、不支持 cache 与左侧 padding。连续分片下越靠后的 rank 因果前缀越长，DSA indexer 评分量理论最坏约为平均值的 2 倍。
+
+不同序列长度下的推荐配置（`config.yaml` 的 `model` 段，chunk loss 在 `memory` 段）：
+
+**序列长度 <= 256K**：
+建议开Ulysses cp
 
 ```yaml
 model:
-  use_fused_lightning_indexer: true
-
-features:
-  chunk_loss: true
-  chunk_loss_size: 512
-```
-
-**序列长度 >= 128K**（eager indexer 的 `[B, S, NH, P]` fp32 score 张量与 dense mask 均会 OOM，需切换 SFA 路径）：
-
-```yaml
-model:
-  use_fused_lightning_indexer: false
   indexer_implementation: "triton"
   dsa_implementation: "sfa"
 
-features:
+ep_plan:
+  dispatcher: "custom_ep_forward_fused"
+
+memory:
   chunk_loss: true
-  chunk_loss_size: 512
+  chunk_loss_size: 8192
 ```
 
-> 注意：`use_fused_lightning_indexer: true` 与 `dsa_implementation: "sfa"` **互斥**（CANN indexer 无法保证所选 pool 全部有效，会导致 SFA backward AICore 访存越界），二者不可同时开启。
+**序列长度 >= 512K**（eager indexer 的 `[B, S, NH, P]` fp32 score 张量与 dense mask 均会 OOM，需切换 SFA 路径）：
+建议开kcp + kvallgather-cp
+
+```yaml
+model:
+  indexer_implementation: "triton"
+  dsa_implementation: "sfa"
+  npu_fused_attention: 1
+
+ep_plan:
+  dispatcher: "chunkmoe"
+  moe_chunk_size: 4096
+  chunk_moe_recompute: true
+
+memory:
+  chunk_loss: true
+  chunk_loss_size: 8192
+```
 
 **性能优化配置**：
 
@@ -321,10 +347,12 @@ memory:
 - [chunk loss](../../docs/zh/features/chunk_loss.md)：
 
 ```yaml
-features:
+memory:
   chunk_loss: true          # true 表示开启，false 表示关闭
-  chunk_loss_size: 512      # 计算loss时在seq维度切分成大小为chunk_loss_size的小块进行计算
+  chunk_loss_size: 8192      # 计算loss时在seq维度切分成大小为chunk_loss_size的小块进行计算
 ```
+
+与 CP 同时开启时无需额外开关：GLM-5.3-Flash 的模型 forward 自带 CP chunk loss 路径（全局标签移位 + 跨 rank 归一化），`memory.chunk_loss: true` 与 CP 可直接组合。
 
 ---
 
@@ -346,6 +374,5 @@ features:
 
 1. 启动脚本中的 CANN 路径为示例环境路径，使用前需改为当前机器实际路径。
 2. 默认配置使用 16 卡单机训练，运行前请检查 `npu-smi info`，避免占用他人任务。
-3. 官方 fp8 全量检查点**不能直接训练**，必须先经 [模型检查点准备](#模型检查点准备) 章节的转换工具完成减层、减专家与反量化。
-4. `dsa_implementation: "sfa"` 依赖 `torch_npu.npu_sparse_flash_attention`；如果当前 TorchNPU 不支持该接口，可先切换为 `dense` 做功能验证。
-5. 多模态样本的图片 token 展开后实际序列长度可能超过 `max_seq_length`，配置长序列训练时请为多模态 token 预留足够长度预算。
+3. `dsa_implementation: "sfa"` 依赖 `torch_npu.npu_sparse_flash_attention`；如果当前 TorchNPU 不支持该接口，可先切换为 `dense` 做功能验证。
+4. 多模态样本的图片 token 展开后实际序列长度可能超过 `max_seq_length`，配置长序列训练时请为多模态 token 预留足够长度预算。

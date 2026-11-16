@@ -90,6 +90,34 @@ def test_sparse_flash_attention_cpu_masks_negative_indices():
     assert not torch.allclose(output, clamped_output)
 
 
+def test_sparse_flash_attention_cpu_supports_query_prefix_of_kv():
+    """KV-AllGather prefix: the query block is a causal suffix of the KV."""
+    torch.manual_seed(43)
+    batch_size, query_length, num_heads, head_dim = 1, 3, 2, 4
+    kv_length, topk_size = 7, 4
+    query = torch.randn(batch_size, query_length, num_heads, head_dim)
+    key = torch.randn(batch_size, kv_length, 1, head_dim)
+    value = torch.randn(batch_size, kv_length, 1, head_dim)
+    # Row i is the global position kv_length - query_length + i, so its causal
+    # prefix is [0, position] and the indices never point past the row.
+    topk_indices = torch.stack(
+        [
+            torch.cat(
+                (
+                    torch.arange(max(0, offset + 1 - topk_size), offset + 1),
+                    torch.full((topk_size - min(offset + 1, topk_size),), -1),
+                )
+            )
+            for offset in range(kv_length - query_length, kv_length)
+        ]
+    ).unsqueeze(0)
+
+    output = get_op('sparse_flash_attention', 'cpu')(query, key, value, topk_indices, 0.2)
+
+    expected = _reference_sparse_flash_attention(query, key, value, topk_indices.long(), 0.2)
+    torch.testing.assert_close(output, expected, rtol=1e-5, atol=1e-6)
+
+
 def test_sparse_flash_attention_cpu_applies_rope():
     torch.manual_seed(23)
     rope_head_dim = 2

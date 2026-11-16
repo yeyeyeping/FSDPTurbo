@@ -1,22 +1,12 @@
 # Copyright © 2026 Huawei Technologies Co., Ltd.
-"""Sparse flash attention over the indexer's selected keys, for MLA-absorb DSA.
+"""Sparse attention over the indexer's selected keys, for MLA-absorb DSA.
 
-The dense path expands the top-k indices into a [B, 1, Q_S, KV_S] boolean mask
-and hands that to FlashAttentionScore. Building the mask costs more than the
-attention it feeds: measured at B=1 S=8192, 209.6 ms of scatter/gather/concat/
-reduce against 131 ms of FA. npu_sparse_flash_attention consumes the indices.
-
-The operator only accepts the absorbed MLA layout, verified against the wheel:
-  qk_head_dim   must equal 512 (the kv_lora_rank), so the query has to carry
-                W_UK already folded in and the key is the compressed latent
-  kv_head_num   must be 1, i.e. one shared latent rather than expanded per-head
-                K/V -- which also keeps sparse_indices at 67 MB instead of 4.3 GB
-  rope          mandatory, and its head dim must be exactly 64
-  attention_mode must be 2; the schema's default of 0 is rejected
-  sparse_block_size must be 1 for token-level indices; larger values return
-                inf/nan
-Index order within a row does not matter (checked: 2.8e-07 between a permuted
-and an unpermuted call), so the indices are passed through untouched.
+Avoids the dense [B, 1, Q_S, KV_S] mask, whose construction at B=1 S=8192 costs
+209.6 ms against 131 ms of FA. The operator requires the absorbed MLA layout:
+qk_head_dim 512 (kv_lora_rank folded into the query, key is the shared latent;
+kv_head_num 1 keeps sparse_indices at 67 MB instead of 4.3 GB), rope head dim
+64, attention_mode 2, and sparse_block_size 1 for token-level indices. Index
+order within a row is irrelevant, so indices pass through untouched.
 """
 
 import logging
@@ -43,12 +33,9 @@ _HAS_TORCH_NPU_SFA = _SFA is not None and _SFA_GRAD is not None
 
 
 def make_rope_pair(query, key, rope_head_dim, query_rope=None, key_rope=None, *, check_width=True):
-    """Return the (query_rope, key_rope) pair the operator requires.
-
-    A model with real positional Q/K channels passes them through; one without
-    gets zeros, which contribute nothing to the q.k score and so leave the
-    attention unchanged. Zeroing is only ever applied to the no-rope case -- a
-    model that has rope of an unsupported width must fail rather than lose it.
+    """Return (query_rope, key_rope) for the operator: pass real rope through,
+    zero-fill a model without rope, and reject an unsupported rope width instead
+    of silently dropping it.
     """
     if rope_head_dim == 0:
         return (query.new_zeros((*query.shape[:-1], SFA_ROPE_DIM)), key.new_zeros((*key.shape[:-1], SFA_ROPE_DIM)))
@@ -179,12 +166,12 @@ def _sparse_flash_attention_npu(
     cu_seqlens: torch.Tensor | None = None,
     return_softmax_stats: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Attention over the indexer's selected keys, with no dense mask.
+    """Attention over the indexer's top-k keys, without a dense mask.
 
-    query is the absorbed query [B, S, N, kv_lora_rank]; key and value are the
-    shared compressed latent [B, S, 1, kv_lora_rank]. topk_indices is the
-    indexer's [B, S, topk], with -1 marking unused slots. Packed TND inputs
-    and callers requesting stats use CANN SFA/SFAG.
+    query [B, S, N, kv_lora_rank] is absorbed; key/value [B, KV, 1, kv_lora_rank]
+    are the shared latent; topk_indices [B, S, topk] uses -1 for unused slots.
+    ``S <= KV`` is a KV-AllGather prefix aligned to the key end by
+    ``sparse_mode=3``; TND inputs and stats requests use CANN SFA/SFAG.
     """
     use_cann = cu_seqlens is not None or return_softmax_stats
     if not use_cann and not _HAS_TORCH_NPU_SFA:
@@ -228,12 +215,24 @@ def _sparse_flash_attention_npu(
 
     layout = "BSND"
     actual_seq_qlen = None
+    actual_seq_kvlen = None
     if cu_seqlens is not None:
         layout = "TND"
         actual_seq_qlen = cu_seqlens[1:].contiguous()
+        actual_seq_kvlen = actual_seq_qlen
     elif not use_cann:
         # The legacy torch_npu kernel needs lengths even for a dense batch.
-        actual_seq_qlen = torch.full((query.shape[0],), query.shape[1], dtype=torch.int32, device=query.device)
+        query_length, key_length = query.shape[1], key.shape[1]
+        if key_length < query_length:
+            raise ValueError(
+                "The index-selected attention expects the query block to be a suffix of the key "
+                f"sequence; got query_length={query_length}, key_length={key_length}."
+            )
+        # sparse_mode=3 (rightDownCausal) already aligns the query block to the
+        # end of the key sequence, so a KV-AllGather prefix attends causally
+        # without an explicit query offset.
+        actual_seq_qlen = torch.full((query.shape[0],), query_length, dtype=torch.int32, device=query.device)
+        actual_seq_kvlen = torch.full((query.shape[0],), key_length, dtype=torch.int32, device=key.device)
 
     return SparseFlashAttentionFunction.apply(
         query,
@@ -244,7 +243,7 @@ def _sparse_flash_attention_npu(
         key_rope,
         scale,
         actual_seq_qlen,
-        actual_seq_qlen,
+        actual_seq_kvlen,
         sparse_mode,
         layout,
         return_softmax_stats,

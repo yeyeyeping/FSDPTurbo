@@ -1,13 +1,8 @@
 # Copyright (c) 2025, Huawei Technologies Co., Ltd. All rights reserved.
 """fp8 dequantization helpers for GLM5Next checkpoints.
 
-``transformers`` may load fine-grained fp8 checkpoints either as the plain
-``Glm5NextTextExperts`` (bf16) or as a drop-in fp8 module that keeps fp8
-weights + block scales and dequantizes on the fly.  The latter assumes CUDA
-kernels and does not fit the fsdp_turbo EP dispatcher, so the expert weights
-are dequantized to bf16 **before** FSDP/EP wrapping (data conversion, not a
-behaviour patch: the EP forward itself lives on ``Glm5NextTextExperts`` as
-regular ``ep_forward_eager`` / ``ep_forward_fused`` methods).
+Expert weights are dequantized to bf16 before FSDP/EP wrapping: Transformers'
+drop-in fp8 module assumes CUDA kernels and does not fit the EP dispatcher.
 """
 
 import logging
@@ -37,17 +32,12 @@ def _dump_module(module) -> str:
 def _dequant_fp8_weight(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     """Dequantize a fp8 weight with its scale tensor to bf16.
 
-    Supports both scale layouts seen in GLM5.3 checkpoints:
-    - fine-grained 128x128 blockwise: weight [E, out, in], scale [E, out/128, in/128]
-    - broadcast: scale with ndim smaller than weight, e.g. per-expert
-      [E, 1, 1] or per-tensor scalar; broadcast against the fp8 view.
+    Handles fine-grained 128x128 blockwise scales ([rows, cols] per matrix
+    with an optional leading expert dim) and broadcast scales with fewer dims.
     """
     block = 128
     out_dim, in_dim = weight.shape[-2], weight.shape[-1]
     rows, cols = out_dim // block, in_dim // block
-    # Fine-grained 128x128 blockwise scales: a [rows, cols] grid per weight row
-    # (expert). 3D weights [E, out, in] carry [E, rows, cols] grids; plain 2D
-    # weights [out, in] carry [rows, cols] or [1, rows, cols] grids.
     if scale.ndim in (2, 3) and scale.shape[-1] == cols and scale.shape[-2] == rows:
         if scale.ndim == 2:
             scale = scale.unsqueeze(0)
@@ -58,7 +48,6 @@ def _dequant_fp8_weight(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tens
         # per-expert / per-row scalar scales: [E] / [E,1,1]
         scale = scale.reshape(weight.shape[0], *([1] * (weight.ndim - 1)))
     elif scale.numel() == 1:
-        # per-tensor scalar scale
         scale = scale.reshape(*([1] * weight.ndim))
     return (weight.to(scale.dtype) * scale).to(torch.bfloat16)
 
@@ -128,9 +117,9 @@ def is_glm5_experts(module: torch.nn.Module) -> bool:
 def dequantize_glm5_experts_fp8(model: torch.nn.Module) -> int:
     """Dequantize fp8 expert weights (and any other fp8 params) to bf16.
 
-    Must run BEFORE FSDPTurbo wrapping and BEFORE convert_model_dtype (a
-    blind ``.to(bfloat16)`` on a fp8 param drops its scale and silently
-    corrupts the weights). Returns the number of dequantized modules.
+    Must run before FSDPTurbo wrapping and convert_model_dtype, whose blind
+    ``.to(bfloat16)`` would drop the fp8 scales. Returns the number of
+    dequantized modules.
     """
     from fsdp_turbo.utils.log import print_rank
 

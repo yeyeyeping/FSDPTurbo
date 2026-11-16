@@ -264,7 +264,7 @@ class CPPlanConfig:
     # patching for models whose Ulysses forwards are built into the modeling
     # classes (validate_cp_config keeps the two cases apart).
     ulysses_function_patches: Optional[List[Dict[str, Any]]] = None
-    kcp_function_patches: List[Dict[str, Any]] = field(default_factory=list)
+    kcp_function_patches: Optional[List[Dict[str, Any]]] = None
     kv_allgather_function_patches: List[Dict[str, Any]] = field(default_factory=list)
     loss_function_patches: List[Dict[str, Any]] = field(default_factory=list)
     kda_backend: str = "kcp"  # hybrid_p2p selects the Hybrid P2P subclass path.
@@ -650,10 +650,11 @@ class FSDPTurboConfig:
             raise ValueError("memory.chunk_loss_size must be a positive integer.")
         if not self.memory.chunk_loss:
             return
-        # Context parallelism is supported: Kimi K3 routes the chunked loss
-        # through cp_chunk_lm_loss (global label shift + cross-rank
-        # normalization). A model whose chunk-loss path cannot run under CP must
-        # reject the combination in its own wiring.
+        # Context parallelism is supported: models whose forward implements a
+        # CP-aware chunk loss (Kimi K3, Qwen3.8, GLM-5.3-Flash) route through
+        # cp_chunk_lm_loss (global label shift + cross-rank normalization). A
+        # model whose chunk-loss path cannot run under CP must reject the
+        # combination in its own wiring.
         recompute_plan = self.memory.recompute_plan if self.memory.recompute else []
         recompute_patterns = (
             recompute_plan.apply_modules if isinstance(recompute_plan, RecomputePlanConfig) else recompute_plan
@@ -937,6 +938,7 @@ class FSDPTurboConfig:
         # an explicit empty ulysses_function_patches opts out for models whose
         # Ulysses forwards are built into the modeling classes.
         ulysses_patches_specified = self.distributed.cp_plan.ulysses_function_patches is not None
+        kcp_patches_specified = self.distributed.cp_plan.kcp_function_patches is not None
         if self.distributed.cp_plan.qsa_cp_query_chunk_size is not None and (
             isinstance(self.distributed.cp_plan.qsa_cp_query_chunk_size, bool)
             or not isinstance(self.distributed.cp_plan.qsa_cp_query_chunk_size, int)
@@ -1086,6 +1088,13 @@ class FSDPTurboConfig:
                 "distributed.cp_plan.ulysses_function_patches must be set when Ulysses is enabled; "
                 "set it to [] only when the model's Ulysses forwards are built into the modeling classes."
             )
+        # Same convention as Ulysses: an explicit [] opts out for models whose
+        # KCP forwards are built into the modeling classes (GLM-5.3-Flash).
+        if kcp_parallel_size > 1 and not plan.kcp_function_patches and not kcp_patches_specified:
+            raise ValueError(
+                "distributed.cp_plan.kcp_function_patches must be set when KCP is enabled; "
+                "set it to [] only when the model's KCP forwards are built into the modeling classes."
+            )
         # Qwen QSA and GDN forwards embed their own KV-AllGather handling.
         # They must not be combined with a generic KV patch. Patch-free native
         # KV-AllGather and incompatible patch combinations are validated above.
@@ -1114,11 +1123,7 @@ class FSDPTurboConfig:
             )
 
     def _validate_kda_cp_config(self) -> None:
-        """Normalize KDA/MLA backends and validate state-CP combinations.
-
-        Called after common CP axes and function patches have been normalized.
-        Generic Ulysses patch and chunk-batch checks stay in validate_cp_config.
-        """
+        """Normalize KDA/MLA backends and validate state-CP combinations."""
         kcp_parallel_size = self.distributed.kcp_parallel_size
         kda_p2p_parallel_size = self.distributed.kda_p2p_parallel_size
         ulysses_parallel_size = self.distributed.ulysses_parallel_size
@@ -1156,8 +1161,6 @@ class FSDPTurboConfig:
                 from fsdp_turbo.ops.kcp import get_kcp_kda_backend
 
                 get_kcp_kda_backend(plan.kda_backend)
-                if not plan.kcp_function_patches:
-                    raise ValueError("distributed.cp_plan.kcp_function_patches must be set when KCP is enabled.")
 
         # Reuse the existing KDA state-CP limits for both execution paths.
         if kcp_parallel_size > 1 or hybrid_cp_enabled:

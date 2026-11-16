@@ -111,7 +111,10 @@ distributed:
 >   replacement: fsdp_turbo.models.qwen.qwen3_5_moe.qwen3_5.qwen3_5_model_forward
 >```
 
-若模型的Ulysses forward已内置在modeling类中（如GLM-5.3-Flash），无需任何替换，需在`cp_plan`中显式声明`ulysses_function_patches: []`以通过配置校验；完全不写该键且`ulysses_parallel_size > 1`时校验报错。
+若模型的CP forward已内置在modeling类中，无需任何替换：
+
+- Ulysses：在`cp_plan`中显式声明`ulysses_function_patches: []`（如GLM-5.3-Flash）；完全不写该键且`ulysses_parallel_size > 1`时校验报错。
+- KCP：设置`kcp_parallel_size > 1`，并保持`kcp_function_patches: []`（如GLM-5.3-Flash：MLA/DSA层走KV-AllGather + 矩阵吸收，KDA层走KCP状态并行）；完全不写该键且`kcp_parallel_size > 1`时校验报错。
 
 ### 专家并行（MoE模型，可选）
 

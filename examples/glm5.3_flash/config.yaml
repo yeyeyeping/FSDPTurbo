@@ -4,21 +4,18 @@
 
 # --- Model Configuration ---
 model:
-  model_name_or_path: "zai-org/GLM-5.3-flash"
-  tokenizer_name_or_path: "zai-org/GLM-5.3-flash"
+  model_name_or_path: "zai-org/GLM-5.3-Flash-BF16"
+  tokenizer_name_or_path: "zai-org/GLM-5.3-Flash-BF16"
   torch_dtype: "bf16"
-
-  use_fused_lightning_indexer: false
-
   indexer_implementation: "triton"
-
   dsa_implementation: "sfa"
-
   npu_fused_attention: 1
 
 # --- Optimizer Configuration ---
 optimizer:
-  optimizer_type: "AdamW"
+  # AdamWSwap keeps master params and m/v states on the host, cutting the
+  # device-side static footprint so hot expert ranks keep MoE headroom at 512k.
+  optimizer_type: "AdamWSwap"
   weight_decay: 0.1
   adam_beta1: 0.9
   adam_beta2: 0.95
@@ -60,11 +57,11 @@ checkpoint:
 
 # --- Data Configuration ---
 data:
-  dataset_path: "/home/dataset/coco/llava_instruct_150k_fsdp_turbo_100.json"
+  dataset_path: "/home/dataset/LLaVA-Instruct-150K/llava_instruct_150k_fsdp_turbo_10k.json"
   dataset_config: null
   text_column: "text"
   image_column: "images"
-  media_key: "medias"  # codespell:ignore
+  media_key: "images"
   use_data_balance: false
   conversation_column: "messages"
   split: "train"
@@ -80,26 +77,15 @@ distributed:
   data_parallel_size: 1
   fully_shard_parallel_size: 16
   tensor_parallel_size: 1
-  # Ulysses CP splits the fused sequence across these ranks: 2 with
-  # world_size 8 (DP×FSDP stays 8; ulysses is carved inside the same mesh).
-  # The Ulysses forwards are built into the modeling classes (Glm5NextModel /
-  # Glm5NextTextAttention / Glm5NextTextLinearAttention), so no extra patches
-  # are required.
-  ulysses_parallel_size: 16
-  # KCP is disabled by default. To enable it, set this value above 1 and
-  # set ulysses_parallel_size to 1 because KCP and Ulysses are mutually exclusive.
+
+  ulysses_parallel_size: 1
+
   kcp_parallel_size: 1
   expert_parallel_size: 16
   expert_fully_shard_parallel_size: 1
   expert_data_parallel_size: 1
 
   # --- FSDP Plan ---
-  # NOTE: apply_modules is a mapping of module pattern -> per-module FSDP
-  # options (empty dict = defaults), not a flat list. Do NOT add the parent
-  # module (model.language_model) here: modules are wrapped in pre-order, so
-  # the parent would shard the layers' params first and the layers.{*} entry
-  # would then fail with "Cannot concatenate overlapping meshes". Leftover
-  # params (norms/router) are sharded by the root-level fully_shard call.
   fsdp_plan:
     apply_modules:
       model.visual:
@@ -121,23 +107,14 @@ distributed:
   ep_plan:
     apply_modules:
       - model.language_model.layers.{*}.mlp.experts
-    # GLM5Next experts store fused 3D weights and use a limited swiglu, so use
-    # the model-specific EP forward implemented on Glm5NextTextExperts
-    # (ep_forward_eager / ep_forward_fused) instead of the generic dispatchers.
-    dispatcher: custom_ep_forward_eager
+    dispatcher: "custom_ep_forward_fused"
     fixed_router: false
 
   # --- Context Parallel Plan ---
   # Only the patch set whose parallel size is greater than 1 is applied.
   cp_plan:
-    # GLM-5.3-Flash's Ulysses forwards are built into the modeling classes
-    # (Glm5NextModel / Glm5NextTextAttention / Glm5NextTextLinearAttention),
-    # so no attention-side function patches are needed here; only the CP-aware
-    # loss (global shift, per-shard logits, global token-count normalisation)
-    # is patched.
-    # The explicit empty list is required: config validation rejects Ulysses
-    # without patches unless the model opts out through this key.
     ulysses_function_patches: []
+    kcp_function_patches: []
     loss_function_patches:
       - target_functions:
           - transformers.loss.loss_utils.ForCausalLMLoss
@@ -145,16 +122,11 @@ distributed:
 
 # --- Memory Configuration ---
 memory:
+  chunk_loss: true
+  chunk_loss_size: 8192
   recompute: true
   recompute_plan:
     # Vision tower (runs on the full sequence under Ulysses CP).
     - model.visual.blocks.{*}
     # LM decoder layers (run on the local CP shard; one unit per layer).
     - model.language_model.layers.{*}
-
-features:
-  # Chunked lm_head loss: computes loss in chunks through lm_head so the full
-  # [B, S, vocab] logits are never materialized. Orthogonal to memory.recompute;
-  # works with Ulysses CP too (the model forward has a combined CP path).
-  chunk_loss: true
-  chunk_loss_size: 512

@@ -21,49 +21,17 @@
 from huggingface_hub.dataclasses import strict
 
 from transformers.configuration_utils import PreTrainedConfig
-from transformers.utils import auto_docstring
 
 
-@auto_docstring(checkpoint="zai-org/GLM-5.3-Flash")
 @strict
 class Glm5NextTextConfig(PreTrainedConfig):
     r"""
-    n_group (`int`, *optional*, defaults to 1):
-        Number of routed expert groups.
-    mlp_layer_types (`list[str]`, *optional*):
-        Per-layer feed-forward schedule. Values are `"dense"` or `"sparse"`.
-    index_topk (`int`, *optional*, defaults to 2048):
-        Number of sparse-attention positions selected by the DSA indexer.
-    index_head_dim (`int`, *optional*, defaults to 128):
-        DSA indexer projection head dimension.
-    index_n_heads (`int`, *optional*, defaults to 32):
-        Number of DSA indexer heads.
-    layer_types (`list[str]`, *optional*):
-        Per-layer attention cache schedule. Values are `"linear_attention"` for
-        KDA layers and `"deepseek_sparse_attention"` for MLA (DSA) layers.
-    indexer_types (`list[str]`, *optional*):
-        Per-layer DSA indexer mode. Values are `"full"` (run the indexer) or `"shared"`
-        (reuse the previous full layer's top-k selection).
-    swiglu_limit (`float`, *optional*, defaults to 10.0):
-        Clamp limit applied to SwiGLU gate/up projections.
-    linear_head_dim (`int`, *optional*, defaults to 128):
-        Dimension of each head in linear attention.
-    linear_num_heads (`int`, *optional*, defaults to 64):
-        Number of heads used in linear attention layers.
-    linear_conv_kernel_dim (`int`, *optional*, defaults to 4):
-        Kernel size of the convolution used in linear attention layers.
-    linear_lower_bound (`float`, *optional*, defaults to -5.0):
-        Whether the forget gate has a lower bound to apply to the decay.
-    hc_mult (`int`, *optional*, defaults to 4):
-        Number of MHC residual streams.
-    hc_eps (`float`, *optional*, defaults to 1e-6):
-        Numerical floor used by MHC Sinkhorn normalization.
-    hc_sinkhorn_iters (`int`, *optional*, defaults to 20):
-        Number of Sinkhorn iterations used by MHC routing.
-    index_kpool (`int`, *optional*, defaults to 16):
-        Pool size of the compressed token groups selected by the DSA indexer.
-    index_kpool_always_select_tail (`bool`, *optional*, defaults to `True`):
-        Whether the incomplete KPool tail is always included in sparse attention.
+    Indexer/DSA: `n_group`, `index_topk`, `index_head_dim`, `index_n_heads`, `index_kpool`.
+    Per-layer schedules: `mlp_layer_types` (`"dense"`/`"sparse"`), `layer_types` (`"linear_attention"`
+    KDA / `"deepseek_sparse_attention"` MLA), `indexer_types` (`"full"` runs the indexer,
+    `"shared"` reuses the previous full layer's top-k).
+    KDA: `swiglu_limit`, `linear_head_dim`, `linear_num_heads`, `linear_conv_kernel_dim`, `linear_lower_bound`.
+    MHC: `hc_mult` (residual streams), `hc_eps` (Sinkhorn floor), `hc_sinkhorn_iters`.
     """
 
     model_type = "glm5_next_text"
@@ -97,12 +65,10 @@ class Glm5NextTextConfig(PreTrainedConfig):
     }
 
     attribute_map = {"num_local_experts": "n_routed_experts"}
-
     vocab_size: int = 154880
     hidden_size: int = 4096
     intermediate_size: int = 12288
     moe_intermediate_size: int = 2048
-
     num_hidden_layers: int = 45
     num_attention_heads: int = 64
     num_key_value_heads: int = 64
@@ -124,7 +90,6 @@ class Glm5NextTextConfig(PreTrainedConfig):
     rms_norm_eps: float = 1e-5
     use_cache: bool = True
     pad_token_id: int | None = 154820
-
     bos_token_id: int | None = None
     eos_token_id: int | list[int] | None = None
     tie_word_embeddings: bool = False
@@ -136,7 +101,6 @@ class Glm5NextTextConfig(PreTrainedConfig):
     index_n_heads: int = 32
     head_dim: int = 0
     layer_types: list[str] | None = None
-    # `"full"` runs the indexer, `"shared"` reuses the previous full layer's index mask.
     indexer_types: list[str] | None = None
     base_config_key = "text_config"
     swiglu_limit: float = 10.0
@@ -149,7 +113,6 @@ class Glm5NextTextConfig(PreTrainedConfig):
     hc_sinkhorn_iters: int = 20
     output_router_logits: bool = False
     router_aux_loss_coef: float = 0.001
-
     index_kpool: int = 16
     index_kpool_always_select_tail: bool = True
 
@@ -173,7 +136,7 @@ class Glm5NextTextConfig(PreTrainedConfig):
             for layer_type in self.layer_types
         ]
 
-        # Per-layer indexer mode: a pattern (e.g. `"FSSF..."`) overrides the freq/offset schedule.
+        # An explicit pattern overrides the freq/offset schedule.
         if self.indexer_types is None:
             pattern = kwargs.get("index_topk_pattern")
             if pattern is not None:
@@ -187,18 +150,16 @@ class Glm5NextTextConfig(PreTrainedConfig):
                     "full" if (max(i - offset + 1, 0) % freq) == 0 else "shared" for i in range(self.num_hidden_layers)
                 ]
 
-        # Convert dict to attributes (if given)
         if (linear_attn_dict := kwargs.get("linear_attn_config")) is not None:
             self.linear_head_dim = linear_attn_dict.get("head_dim", self.linear_head_dim)
             self.linear_num_heads = linear_attn_dict.get("num_heads", self.linear_num_heads)
             self.linear_conv_kernel_dim = linear_attn_dict.get("short_conv_kernel_size", self.linear_conv_kernel_dim)
             self.linear_lower_bound = linear_attn_dict.get("gate_lower_bound", self.linear_lower_bound)
 
-            # Additional lower bound logic as per original dict
             if linear_attn_dict.get("safe_gate", True) and self.linear_lower_bound is None:
                 self.linear_lower_bound = -5.0
 
-        # NOTE: this forces an intentional override as we have the convention of head_dim being the RoPE based dim
+        # head_dim is the RoPE dim by convention, overriding any user value.
         kwargs.pop("head_dim", None)
         self.head_dim = self.qk_rope_head_dim
         self.qk_head_dim = self.qk_rope_head_dim + self.qk_nope_head_dim
@@ -206,7 +167,7 @@ class Glm5NextTextConfig(PreTrainedConfig):
         super().__post_init__(**kwargs)
 
     def validate_architecture(self):
-        """Part of `@strict`-powered validation. Validates the architecture of the config."""
+        """Part of `@strict` validation."""
         if self.num_attention_heads != self.num_key_value_heads:
             raise ValueError(
                 f"num_attention_heads ({self.num_attention_heads}) must be the same as "
@@ -228,16 +189,12 @@ class Glm5NextTextConfig(PreTrainedConfig):
             )
 
 
-@auto_docstring(checkpoint="zai-org/GLM-5.3-Flash")
 @strict
 class Glm5NextVisionConfig(PreTrainedConfig):
     r"""
-    out_hidden_size (`int`, *optional*, defaults to 1536):
-        The output hidden size of the vision model.
-    projection_intermediate_size (`int`, *optional*, defaults to 10240):
-        The projection_intermediate_size size for the vision patch merger.
-    swiglu_limit (`float`, *optional*, defaults to 10.0):
-        Clamp limit applied to the vision SwiGLU gate/up projections.
+    out_hidden_size (`int`): Vision output hidden size.
+    projection_intermediate_size (`int`): Vision patch-merger intermediate size.
+    swiglu_limit (`float`): Clamp limit for the vision SwiGLU gate/up.
     """
 
     model_type = "glm5_next_vision"
@@ -262,29 +219,11 @@ class Glm5NextVisionConfig(PreTrainedConfig):
     swiglu_limit: float = 10.0
 
 
-@auto_docstring(checkpoint="zai-org/GLM-5.3-Flash")
 @strict
 class Glm5NextConfig(PreTrainedConfig):
     r"""
-    image_token_id (`int`, *optional*, defaults to 154854):
-        The image token index to encode the image prompt.
-    video_token_id (`int`, *optional*, defaults to 154855):
-        The video token index to encode the video prompt.
-    image_start_token_id (`int`, *optional*, defaults to 154830):
-        The image start token index to encode the start of image.
-    image_end_token_id (`int`, *optional*, defaults to 154831):
-        The image end token index to encode the end of image.
-    video_start_token_id (`int`, *optional*, defaults to 154832):
-        The video start token index to encode the start of video.
-    video_end_token_id (`int`, *optional*, defaults to 154833):
-        The video end token index to encode the end of video.
-
-    ```python
-    >>> from transformers import Glm5NextConfig
-
-    >>> # Initializing a GLM-5.3-Flash style configuration
-    >>> configuration = Glm5NextConfig()
-    ```
+    Token ids for the image/video placeholders and delimiters: `image_token_id`, `image_start_token_id`,
+    `image_end_token_id`, `video_token_id`, `video_start_token_id`, `video_end_token_id`.
     """
 
     model_type = "glm5_next"
@@ -305,8 +244,7 @@ class Glm5NextConfig(PreTrainedConfig):
         if isinstance(self.text_config, dict):
             self.text_config = self.sub_configs["text_config"](**self.text_config)
         elif self.text_config is None:
-            # Flat (text-only) GLM-5.3-Flash checkpoints store the text fields at the
-            # top level; forward them so `text_config` is populated for BC.
+            # Flat text-only checkpoints carry the text fields at the top level.
             self.text_config = self.sub_configs["text_config"](**kwargs)
 
         if isinstance(self.vision_config, dict):

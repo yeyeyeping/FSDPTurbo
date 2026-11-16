@@ -18,9 +18,7 @@ memory:
   chunk_loss_size: 512   # 每块处理的token数
 ```
 
-字段校验在`FSDPTurboConfig.__post_init__`的`validate_chunk_loss_config`；chunk loss
-不能与head/root的recompute/swap_activation钩子叠加（启动时报错）。开启后模型前向
-按块计算lm_head与交叉熵，`logits=None`。
+`chunk_loss_size` 是每块的序列 token 数，必须为正整数。字段校验在`FSDPTurboConfig.__post_init__`的`validate_chunk_loss_config`；chunk loss不能与head/root的recompute/swap_activation钩子叠加（启动时报错）。开启后模型前向按块计算lm_head与交叉熵，`logits=None`。
 
 ## 与上下文并行（CP）的关系
 

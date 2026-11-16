@@ -84,14 +84,12 @@ def sparse_flash_attention(
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Attend over the indexer's selected keys without building a dense mask.
 
-    query is the absorbed MLA query [B, S, N, kv_lora_rank]; key and value are
-    the shared compressed latent [B, KV, 1, kv_lora_rank]; topk_indices is the
-    indexer's [B, S, topk] with -1 marking unused slots.
-
-    With int32 ``cu_seqlens=[0,...,T]``, Q/K/V and RoPE use unpadded TND,
-    and indices [T, topk] are local to each sequence. When requested, the
-    output is followed by detached FP32 softmax maxima and exponential sums
-    shaped [B,S,H] for BSND or [T,H] for TND.
+    query is the absorbed [B, S, N, kv_lora_rank]; key/value the shared latent
+    [B, KV, 1, kv_lora_rank]; topk_indices [B, S, topk] with -1 for unused slots.
+    ``S <= KV`` is the KV-AllGather prefix (causal suffix of the key sequence,
+    indices carry global positions). int32 ``cu_seqlens=[0,...,T]`` switches
+    Q/K/V, RoPE and per-sequence indices to unpadded TND; requested stats are
+    returned detached in FP32, shaped [B,S,H] (BSND) or [T,H] (TND).
     """
     options = {}
     if cu_seqlens is not None or return_softmax_stats:

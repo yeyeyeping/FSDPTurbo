@@ -28,7 +28,7 @@ if [ $? -ne 0 ]; then
     exit 1
 fi
 
-export MODEL_PATH=${MODEL_PATH:-/home/dataset/GLM-5.3-Flash}
+export MODEL_PATH=${MODEL_PATH:-/home/dataset/GLM-5.3-Flash-BF16}
 export DATASET_PATH=${DATASET_PATH:-/home/dataset/coco/llava_instruct_150k_fsdp_turbo_100.json}
 export NUM_HIDDEN_LAYERS=${NUM_HIDDEN_LAYERS:-4}
 

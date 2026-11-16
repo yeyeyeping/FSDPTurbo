@@ -1,30 +1,18 @@
 #!/bin/bash
 # ============================================================
 # GLM5.3 flash Multi-node Distributed Training Launch Script
-#
-# Static rank assignment via --node_rank.
-#
-# HOSTS (defined below) lists all node IPs, master first; each node
-# infers its NODE_RANK from its own IP's position in the list, so the
-# same command works on every node:
-#   bash run_multinode.sh
-# Override when needed:
-#   NODE_RANK=1 ...        explicit rank, skips inference
-#   HOSTS=a,b,c ...        different cluster
-#   NNODES=3 ...           only when running without HOSTS
 # ============================================================
 
 set -e
-
 ulimit -n 65535
 
-export HCCL_SOCKET_IFNAME=enp48s3u1u1
-export GLOO_SOCKET_IFNAME=enp48s3u1u1
-export TP_SOCKET_IFNAME=enp48s3u1u1
+export HCCL_SOCKET_IFNAME=***
+export GLOO_SOCKET_IFNAME=***
+export TP_SOCKET_IFNAME=***
 export HCCL_CONNECT_TIMEOUT=1200
 
-export ASCEND_COREDUMP_SIGNAL=none
 export HCCL_NPU_SOCKET_PORT_RANGE="auto"
+export PYTHONPATH="$SCRIPT_DIR/../..${PYTHONPATH:+:$PYTHONPATH}"
 
 # --- Cluster Configuration ---
 # Master node IP, must be set manually and identical on every node.
@@ -34,17 +22,10 @@ if [[ -z "$MASTER_ADDR" ]]; then
     exit 1
 fi
 
-# Total number of nodes, identical on every node. Defaults to the
-# number of entries in HOSTS (resolved below); set explicitly only
-# when running without HOSTS.
-NNODES=${NNODES:-""}
-
 MASTER_PORT=${MASTER_PORT:-29500}
 NPUS_PER_NODE=${NPUS_PER_NODE:-16}
 
-# All node IPs of this job, comma-separated, MASTER FIRST. The position
-# of this machine's IP in the list is its NODE_RANK. Edit here when the
-# cluster changes; can also be overridden from the command line.
+# All node IPs of this job
 HOSTS=${HOSTS:-"*.*.*.*,*.*.*.*"}
 NNODES=${NNODES:-$(echo "$HOSTS" | awk -F',' '{print NF}')}
 if [[ -z "$NNODES" ]]; then
@@ -57,10 +38,6 @@ CONFIG_FILE=${CONFIG_FILE:-"config.yaml"}
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
-# ------------------------------------------------------------
-# Detect every IPv4 address of the current machine (a node may
-# have several NICs, so we match the master against all of them).
-# ------------------------------------------------------------
 get_local_ips() {
     local ips=""
     # hostname -I: space-separated list of all addresses
@@ -84,13 +61,6 @@ is_master() {
     return 1
 }
 
-# ------------------------------------------------------------
-# Resolve NODE_RANK:
-#   master (by IP match)          -> 0
-#   NODE_RANK env already set     -> use it as-is
-#   HOSTS given                   -> position of this machine's IP
-#   otherwise                     -> fatal error with guidance
-# ------------------------------------------------------------
 if [[ -n "${NODE_RANK:-}" ]]; then
     # Explicit override wins.
     :
@@ -135,13 +105,8 @@ if [[ "$NODE_RANK" -ne 0 ]]; then
     ROLE="worker(node $NODE_RANK)"
 fi
 
-# Model reduction (layers/experts) is a standalone offline step now -- run
-# python examples/glm5.3_flash/convert_checkpoint.py once (pass --num-hidden-layers
-# / --n-routed-experts explicitly; no defaults), then point
-# config.yaml's model.model_name_or_path at the reduced checkpoint.
-
 mkdir -p "$SCRIPT_DIR/log"
-LOGFILE="$SCRIPT_DIR/log/train_glm53flash.log"
+LOGFILE="$SCRIPT_DIR/log/train_glm53flash_morenodes.log"
 
 echo "============================================================"
 echo "  glm5.3-flash Multi-node Training"
@@ -156,17 +121,6 @@ echo "  CONFIG:        $CONFIG_FILE"
 echo "  LOG:           $LOGFILE"
 echo "============================================================"
 
-# --- CANN Environment ---
-# CANN_DIR=${CANN_DIR:-/usr/local/Ascend}
-# source $CANN_DIR/ascend-toolkit/set_env.sh
-# source $CANN_DIR/nnal/atb/set_env.sh
-
-# HCCL_NPU_SOCKET_PORT_RANGE / HCCL_CONNECT_TIMEOUT are already exported
-# above with cluster-specific values; do not override them here.
-
-# Static torchrun: every node must pass its own --node_rank (resolved
-# above), and the master creates the store on MASTER_ADDR:MASTER_PORT.
-# Start the master first; workers join immediately after.
 torchrun \
     --nnodes="$NNODES" \
     --nproc_per_node="$NPUS_PER_NODE" \

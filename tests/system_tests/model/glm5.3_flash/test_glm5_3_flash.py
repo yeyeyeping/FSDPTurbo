@@ -12,6 +12,7 @@ from transformers import AutoConfig, AutoModelForImageTextToText, AutoProcessor
 
 from fsdp_turbo.fsdp_turbo import FSDPTurbo
 from fsdp_turbo.fsdp_turbo_config import (
+    CPPlanConfig,
     DataConfig,
     DistributedConfig,
     EPPlanConfig,
@@ -58,6 +59,9 @@ USE_FUSED_LIGHTNING_INDEXER = os.environ.get('USE_FUSED_LIGHTNING_INDEXER', '0')
 FULLY_SHARD_PARALLEL_SIZE = int(os.environ.get('FULLY_SHARD_PARALLEL_SIZE', '8'))
 EXPERT_PARALLEL_SIZE = int(os.environ.get('EXPERT_PARALLEL_SIZE', '8'))
 EXPERT_FULLY_SHARD_PARALLEL_SIZE = int(os.environ.get('EXPERT_FULLY_SHARD_PARALLEL_SIZE', '1'))
+# KCP mode: MLA/DSA layers use KV-AllGather + matrix absorption, KDA layers use
+# KCP state parallelism. Requires DSA_IMPL=sfa; 1 keeps the non-CP baseline.
+KCP_SIZE = int(os.environ.get('KCP_SIZE', '1'))
 
 # Profiler configuration
 ENABLE_PROFILER = os.environ.get('ENABLE_PROFILER', '0').lower() in ('1', 'true', 'yes', 'on')
@@ -105,6 +109,13 @@ def get_model_processor(config):
     text_config.dsa_implementation = DSA_IMPL
     text_config.indexer_implementation = INDEXER_IMPL
     text_config.use_fused_lightning_indexer = USE_FUSED_LIGHTNING_INDEXER
+    if KCP_SIZE > 1:
+        if DSA_IMPL != 'sfa':
+            raise ValueError('KCP_SIZE > 1 requires DSA_IMPL=sfa: the MLA layers gather only the compressed latent.')
+        # The KDA layers run KCP state parallelism, which needs the Triton
+        # chunk_kda / causal_conv1d kernels.
+        text_config.kda_implementation = 'triton'
+        text_config.causal_conv1d_implementation = 'triton'
 
     with torch.device('meta'):
         model = AutoModelForImageTextToText.from_config(
@@ -124,7 +135,7 @@ def get_data_config():
         is_multimodal=True,
         text_column='text',
         image_column='images',
-        media_key='medias',
+        media_key='images',
         conversation_column='messages',
         split=DATASET_SPLIT,
         batch_size=BATCH_SIZE,
@@ -219,6 +230,19 @@ def get_complete_custom_config():
             ),
             expert_parallel_size=EXPERT_PARALLEL_SIZE,
             expert_fully_shard_parallel_size=EXPERT_FULLY_SHARD_PARALLEL_SIZE,
+            kcp_parallel_size=KCP_SIZE,
+            cp_plan=CPPlanConfig(
+                # The CP forwards are built into the modeling classes: the
+                # explicit empty patch lists are the opt-out.
+                ulysses_function_patches=[],
+                kcp_function_patches=[],
+                loss_function_patches=[
+                    {
+                        'target_functions': ['transformers.loss.loss_utils.ForCausalLMLoss'],
+                        'type': 'causal_lm_loss',
+                    }
+                ],
+            ),
             ep_plan=EPPlanConfig(
                 apply_modules=['model.language_model.layers.{*}.mlp.experts'],
                 dispatcher='custom_ep_forward_eager',
@@ -321,7 +345,6 @@ def trainer_with_config(config, config_name, description, num_steps=NUM_STEPS, e
 
             torch.distributed.barrier()
             torch.npu.reset_peak_memory_stats()
-            print(f'[Rank {torch.accelerator.current_device_index()}] start step {step}')
 
             step_start = time.perf_counter()
             loss, grad_norm = train_step(model, batch, optimizer)
@@ -334,7 +357,7 @@ def trainer_with_config(config, config_name, description, num_steps=NUM_STEPS, e
             torch.distributed.barrier()
             if torch.accelerator.current_device_index() == 0:
                 print(
-                    f'[Rank {torch.accelerator.current_device_index()}] step {step} '
+                    f'[Rank {torch.accelerator.current_device_index()}] step {step + 1} '
                     f'step time: {step_time:.4f}s '
                     f'loss: {loss.item():.4f} '
                     f'grad norm: {grad_norm:.4f} '
@@ -343,7 +366,7 @@ def trainer_with_config(config, config_name, description, num_steps=NUM_STEPS, e
                 )
 
     if torch.accelerator.current_device_index() == 0:
-        print(f'\nTest completed: {config_name}\n')
+        print(f'\n Glm-5.3-Flash Test completed: {config_name}\n')
 
 
 def test_glm5_3_flash():

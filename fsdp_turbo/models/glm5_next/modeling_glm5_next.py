@@ -36,12 +36,6 @@ from transformers.activations import ACT2FN
 from transformers.cache_utils import Cache, DynamicCache
 from transformers.generation import GenerationMixin
 
-# from transformers.integrations import (
-#     use_experts_implementation,
-#     use_kernel_forward_from_hub,
-#     use_kernel_func_from_hub_with_fallback,
-#     use_kernelized_func,
-# )
 from transformers.integrations.accelerate import force_accelerate_hooks
 from transformers.masking_utils import create_recurrent_attention_mask
 from transformers.modeling_flash_attention_utils import FlashAttentionKwargs
@@ -54,7 +48,7 @@ from transformers.modeling_outputs import (
 )
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from transformers.processing_utils import Unpack
-from transformers.utils import TransformersKwargs, auto_docstring, can_return_tuple, torch_compilable_check
+from transformers.utils import TransformersKwargs, can_return_tuple, torch_compilable_check
 from transformers.utils.generic import (
     accepts_precomputed_kwargs,
     get_max_seqlen,
@@ -64,17 +58,23 @@ from transformers.utils.generic import (
 from transformers.utils.output_capturing import OutputRecorder, capture_outputs
 from transformers.vision_utils import get_vision_attention_seqlens, get_vision_position_ids
 
-# Ops go through the local dispatch registry: the fused NPU kernels are used
-# when registered for the active device, with eager fallbacks elsewhere.
+# Ops dispatch by device: fused NPU kernels when registered, eager fallbacks otherwise.
+from fsdp_turbo.distributed.expert_parallel.dispatcher import (
+    alltoall_combine,
+    alltoall_dispatch,
+    dispatch_preprocess,
+)
 from fsdp_turbo.models.glm5_next.configuration_glm5_next import (
     Glm5NextConfig,
     Glm5NextTextConfig,
     Glm5NextVisionConfig,
 )
 from fsdp_turbo.ops.causal_conv1d import causal_conv1d
+from fsdp_turbo.ops.clipped_swiglu import clipped_swiglu
 from fsdp_turbo.ops.fused_attention import npu_fusion_attention
 from fsdp_turbo.ops.kda import chunk_kda
 from fsdp_turbo.ops.lightning_indexer import lightning_indexer_score
+from fsdp_turbo.ops.moe import grouped_matmul
 from fsdp_turbo.ops.quantize import swiglu
 from fsdp_turbo.ops.rms_norm import rms_norm
 from fsdp_turbo.ops.sinkhorn import hc_split_sinkhorn
@@ -88,9 +88,7 @@ _KERNEL_IMPORT_ERROR: dict = {}
 
 def _require_kernel(kernel, key: str, option: str) -> None:
     """Fail at model build when the config selects a kernel that did not import.
-
-    Without this the failure surfaces deep in the first forward, far from the
-    option that caused it.
+    Otherwise the failure surfaces deep in the first forward, far from the cause.
     """
     if kernel is None:
         raise RuntimeError(
@@ -106,21 +104,16 @@ IMPL_EAGER = "eager"
 IMPL_TRITON = "triton"
 IMPL_DENSE = "dense"
 IMPL_SFA = "sfa"
-# 'triton' routes through the ops registry: on NPU the backend is selected
-# automatically (AscendC when fla_npu is installed, then triton-ascend-kernels,
-# then the eager fallback with a warning), like the Kimi K3 modeling.
+# 'triton' routes through the ops registry: AscendC (fla_npu) -> triton-ascend-kernels -> eager (warns).
 IMPL_FOR_KDA = (IMPL_EAGER, IMPL_TRITON)
 IMPL_FOR_CAUSAL_CONV = (IMPL_EAGER, IMPL_TRITON)
 IMPL_FOR_DSA = (IMPL_DENSE, IMPL_SFA)
 IMPL_FOR_INDEXER = (IMPL_EAGER, IMPL_TRITON)
 
 
-# @use_kernel_forward_from_hub("RMSNorm")
 class Glm5NextTextRMSNorm(nn.Module):
     def __init__(self, hidden_size, eps: float = 1e-6) -> None:
-        """
-        Glm5NextTextRMSNorm is equivalent to T5LayerNorm
-        """
+        """Equivalent to T5LayerNorm."""
         super().__init__()
         self.weight = nn.Parameter(torch.ones(hidden_size))
         self.variance_epsilon = eps
@@ -146,13 +139,8 @@ class Glm5NextTextMLP(nn.Module):
         self.gate_up_proj = nn.Linear(self.hidden_size, 2 * self.intermediate_size, bias=False)
         self.down_proj = nn.Linear(self.intermediate_size, self.hidden_size, bias=False)
         self.swiglu_limit = config.swiglu_limit
-        # NOTE: the clamp bounds are deliberately NOT cached in non-persistent
-        # buffers. Buffers registered in __init__ survive meta-device loading
-        # (from_pretrained low_cpu_mem_usage) as uninitialized memory and are
-        # never re-materialized; on some devices they come back as NaN/±inf,
-        # silently poisoning the clamp (same bug class as the _ones buffer
-        # fixed in Glm5NextTextUnweightedRMSNorm). They are rebuilt per call
-        # in forward() instead -- a few thousand elements, negligible cost.
+        # NOTE: clamp bounds are not cached: non-persistent buffers come back as
+        # NaN/±inf after meta-device loading, so forward() rebuilds them per call.
 
     def forward(self, x):
         gate_up = self.gate_up_proj(x)
@@ -164,7 +152,6 @@ class Glm5NextTextMLP(nn.Module):
         return self.down_proj(swiglu(gate_up, dim=-1))
 
 
-# @use_experts_implementation
 class Glm5NextTextExperts(nn.Module):
     """Collection of expert weights stored as 3D tensors."""
 
@@ -242,18 +229,11 @@ class Glm5NextTextExperts(nn.Module):
         fixed_router: bool,
         fused: bool,
     ) -> torch.Tensor:
-        # Deferred import: keeps this modeling file loadable without the EP
-        # dispatcher being initialized (pure-tensor / single-device usage).
-        from fsdp_turbo.distributed.expert_parallel.dispatcher import (
-            alltoall_combine,
-            alltoall_dispatch,
-            dispatch_preprocess,
-        )
+        # Deferred import: keeps the modeling file loadable without EP initialized.
         from fsdp_turbo.distributed.expert_parallel.utils import (
             fixed_router_for_debug,
             normalize_expert_args,
         )
-        from fsdp_turbo.ops.moe import grouped_matmul
 
         top_k_index, top_k_weights = normalize_expert_args(top_k_index, top_k_weights)
         if fixed_router:
@@ -269,6 +249,28 @@ class Glm5NextTextExperts(nn.Module):
         # gate_up_proj is [E, 2I, H]; the model hidden dim is its last dimension.
         hidden_states = hidden_states.reshape(-1, gate_up_proj.shape[-1])
 
+        return self._ep_forward_local(
+            hidden_states,
+            top_k_index,
+            top_k_weights,
+            gate_up_proj,
+            down_proj,
+            ep_group=ep_group,
+            fused=fused,
+        ).view(orig_shape)
+
+    def _ep_forward_local(
+        self,
+        hidden_states: torch.Tensor,
+        top_k_index: torch.Tensor,
+        top_k_weights: torch.Tensor,
+        gate_up_proj: torch.Tensor,
+        down_proj: torch.Tensor,
+        *,
+        ep_group: ProcessGroup,
+        fused: bool,
+    ) -> torch.Tensor:
+        """Run dispatch -> expert GEMMs -> combine for the local tokens."""
         expert_ids_per_ep_rank = getattr(
             self,
             "expert_ids_per_ep_rank",
@@ -277,32 +279,39 @@ class Glm5NextTextExperts(nn.Module):
         indices, split_sizes = dispatch_preprocess(
             ep_group, top_k_index, self.num_global_experts, expert_ids_per_ep_rank
         )
-        if fused and (indices[0] == 0).any():
+        # Empty permute buffers break the Ascend fused backward's tiling; no local
+        # tokens routed to this rank -> use the eager permute/unpermute.
+        if fused and (indices[0] == 0).all():
             fused = False
 
         hidden_states, unpermute_indices = alltoall_dispatch(
             ep_group, hidden_states, top_k_index, indices, split_sizes, fused
         )
         if hidden_states.numel():
-            # grouped_matmul signature: (inputs, m_split, weights); weights follow
-            # the [num_experts, out, in] linear convention, which is exactly
-            # GLM5Next's native storage layout, so no transpose is needed.
-            intermediate = grouped_matmul(hidden_states, indices[0], gate_up_proj, use_eager=not fused)
-            hidden_states = grouped_matmul(self._apply_gate(intermediate), indices[0], down_proj, use_eager=not fused)
+            # grouped_matmul weights use the [E, out, in] convention -- the native layout.
+            m_split = indices[0]
+            if fused and (m_split == 0).any():
+                # npu_grouped_matmul rejects empty groups; dropping zero-count experts is exact.
+                keep = m_split != 0
+                m_split = m_split[keep]
+                gate_up_proj = gate_up_proj[keep]
+                down_proj = down_proj[keep]
+            gated = self._apply_gate(grouped_matmul(hidden_states, m_split, gate_up_proj, use_eager=not fused))
+            hidden_states = grouped_matmul(gated, m_split, down_proj, use_eager=not fused)
         else:
             # Keep zero-token local experts connected to autograd.
             intermediate = F.linear(hidden_states, gate_up_proj.sum(dim=0))
             hidden_states = F.linear(self._apply_gate(intermediate), down_proj.sum(dim=0)) * 0.0
 
-        return alltoall_combine(ep_group, hidden_states, top_k_weights, unpermute_indices, split_sizes, fused).view(
-            orig_shape
-        )
+        return alltoall_combine(ep_group, hidden_states, top_k_weights, unpermute_indices, split_sizes, fused)
 
     def _apply_gate(self, gate_up: torch.Tensor) -> torch.Tensor:
+        if getattr(self, "use_fused_clipped_swiglu", False):
+            # One CANN kernel for clamp + silu(gate) * up: avoids the strided clamp copy and temporaries.
+            return clipped_swiglu(gate_up, self.swiglu_limit)
         gate, up = gate_up.chunk(2, dim=-1)
         gate = gate.clamp(min=None, max=self.swiglu_limit)
         up = up.clamp(min=-self.swiglu_limit, max=self.swiglu_limit)
-        # Simple swiglu instead of alpha
         return F.silu(gate) * up
 
 
@@ -348,9 +357,7 @@ class Glm5NextTextTopkRouter(nn.Module):
 
 
 class Glm5NextTextMoE(nn.Module):
-    """
-    A mixed expert module containing shared experts.
-    """
+    """Mixed expert module containing shared experts."""
 
     def __init__(self, config: Glm5NextConfig):
         super().__init__()
@@ -377,48 +384,17 @@ class Glm5NextTextUnweightedRMSNorm(nn.Module):
         self.eps = eps
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # The rms_norm op requires a weight operand; this norm is unweighted,
-        # so pass all-ones. Built fresh per call: a persistent=False buffer
-        # registered at __init__ was observed being overwritten with
-        # uninitialized garbage on some ranks (bit-exact reproduced in
-        # examples/glm5.3_flash/test_rms_norm.py), which silently turns the
-        # entire network's activations into ~1e20-scale garbage and
-        # detonates the sinkhorn backward as step-1 grad NaN.
+        # rms_norm needs a weight operand: build all-ones per call (an __init__
+        # buffer came back uninitialized on some ranks, see examples/glm5.3_flash/test_rms_norm.py).
         ones = torch.ones(x.shape[-1], dtype=x.dtype, device=x.device)
         return rms_norm(x, ones, self.eps)
 
 
 class Glm5NextTextHyperConnection(nn.Module):
-    r"""
-    Manifold-Constrained Hyper-Connections
-    (mHC) (Xie et al., 2026) to strengthen the conventional residual connections between adjacent
-    Transformer blocks
+    r"""Manifold-Constrained Hyper-Connections (mHC, Xie et al., 2026) strengthening the residual path.
 
-    Owns the learned (`fn`, `base`, `scale`)
-    parameters that turn the incoming `hc_mult` residual streams into collapse / expand
-    weights. The decoder layer instantiates two of these (one for the attention site,
-    one for the mlp site).
-
-    ASCII shape guide — `B` = batch, `S` = seq, `H` = hc_mult, `D` = hidden_size::
-
-              hidden_streams        flatten(2)        RMSNorm-rescale + F.linear(fn)
-         [B, S, H, D]  ──────────►  [B, S, H*D]  ─────────────────────────────────►
-                                                             mix-logits
-                                                             [B, S, (2+H)*H]
-                                                                    │
-                            ┌───────────────────────────────────────┴──────────────────────────────┐
-                            ▼                          ▼                                           ▼
-                        pre logits                post logits                               comb logits
-                        [B, S, H]                 [B, S, H]                                 [B, S, H, H]
-                        × scale[0]                × scale[1]                                × scale[2]
-                        + base[:H]                + base[H:2H]                              + base[2H:]
-                        σ() + eps                 2·σ()                                     softmax(-1) + eps
-                        │                         │                                         │
-                        pre                       post                                      Sinkhorn(iters)
-                        (stream collapse weights) (block-output placement, range [0, 2])    row/col normalise
-                                                                                            │
-                                                                                            comb
-                                                                                            (stream mixer)
+    Owns `fn` / `base` / `scale`, mapping `hc_mult` streams `[B, S, H, D]` to
+    `pre` / `post` `[B, S, H]` and `comb` `[B, S, H, H]`.
     """
 
     def __init__(self, config: Glm5NextTextConfig):
@@ -432,30 +408,19 @@ class Glm5NextTextHyperConnection(nn.Module):
         mix = (2 + self.hc_mult) * self.hc_mult
         self.fn = nn.Parameter(torch.empty(mix, self.hc_mult * config.hidden_size))
         self.base = nn.Parameter(torch.empty(mix))
-        # 3 = number of outputs from the mHC mapping: `pre` (input projection
-        # weights), `post` (sublayer output projection weights), `comb` (the
-        # H×H residual combine matrix that gets Sinkhorn-projected onto the
-        # doubly-stochastic manifold). Each output gets its own learned scale.
+        # 3 mHC outputs: `pre`, `post` and the H×H `comb` (Sinkhorn-projected); one scale each.
         self.scale = nn.Parameter(torch.empty(3))
 
     def forward(self, hidden_streams: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        r"""
-        Compute `pre`, `post`, `comb` from the mHC mapping (paper §2.2 eq. 8).
-        `comb` is projected onto the doubly-stochastic manifold via Sinkhorn-
-        Knopp: starting from the sigmoid-positive matrix, alternate row and
-        column normalisation for `hc_sinkhorn_iters` steps. `pre` then collapses
-        the `hc_mult` parallel streams into a single sequence (input projection
-        into the sublayer); `post` and `comb` are returned for the caller to
-        apply on the sublayer output.
+        r"""Map the streams to `pre` / `post` / `comb` (paper §2.2 eq. 8); `comb` gets
+        `hc_sinkhorn_iters` Sinkhorn-Knopp steps, `post` / `comb` are applied by the caller.
         """
         hc = self.hc_mult
         flat = self.input_norm(hidden_streams.flatten(start_dim=2).float())
         mixes = F.linear(flat, self.fn.float())
 
         pre, post, comb = hc_split_sinkhorn(mixes, self.scale, self.base, hc, self.hc_sinkhorn_iters, self.hc_eps)
-        # Collapse the `hc_mult` parallel streams down to a single sequence using
-        # the `pre` weights: one weighted sum across the stream axis, ready for
-        # the sublayer (attn / MLP).
+        # Collapse the `hc_mult` streams into one sequence with the `pre` weights for the sublayer.
         collapsed = (pre.unsqueeze(-1) * hidden_streams).sum(dim=2).to(hidden_streams.dtype)
         return post, comb, collapsed
 
@@ -501,18 +466,15 @@ class Glm5NextTextForgetGate(nn.Module):
         A_log = self.A_log.float().view(1, 1, self.num_heads, 1)
         decay_rate = torch.exp(A_log)
 
-        # Safe lower bound decay
         if self.safe_gate_lower_bound is not None:
             return self.safe_gate_lower_bound * torch.sigmoid(decay_rate * g)
 
-        # Softplus "log(1 + exp(x))" with uper bound restraint to avoid overflows
-        # NOTE: Softplus for larger values (e.g. 20+), Softplus(x) == x
+        # Softplus with the >20 identity (Softplus(x) == x) to avoid overflow.
         g_softplus = torch.where(g > 20.0, g, torch.log(1.0 + torch.exp(g)))
 
         return -decay_rate * g_softplus
 
 
-# @use_kernel_forward_from_hub("RMSNormGated")
 class Glm5NextTextRMSNormGated(nn.Module):
     def __init__(self, hidden_size, eps=1e-6, **kwargs):
         super().__init__()
@@ -526,16 +488,13 @@ class Glm5NextTextRMSNormGated(nn.Module):
         # Strict FP32 norm (do not downcast on the weights)
         hidden_states = rms_norm(hidden_states.to(torch.float32), self.weight.to(torch.float32), self.variance_epsilon)
 
-        # Apply gating
         hidden_states = hidden_states * ACT2FN[self.activation](gate.to(torch.float32))
 
         return hidden_states.to(input_dtype)
 
 
 def apply_mask_to_padding_states(hidden_states, attention_mask):
-    """
-    Tunes out the hidden states for padding tokens, see https://github.com/state-spaces/mamba/issues/66
-    """
+    """Zero the hidden states for padding tokens, see https://github.com/state-spaces/mamba/issues/66."""
     # NOTE: attention mask is a 2D boolean tensor
     if attention_mask is not None:
         dtype = hidden_states.dtype
@@ -544,7 +503,6 @@ def apply_mask_to_padding_states(hidden_states, attention_mask):
     return hidden_states
 
 
-# @use_kernel_func_from_hub_with_fallback("causal_conv1d_update", "causal_conv1d")
 def causal_conv1d_update(
     hidden_states: torch.Tensor,
     conv_state: torch.Tensor,
@@ -564,7 +522,6 @@ def causal_conv1d_update(
     return out.to(hidden_states.dtype)
 
 
-# @use_kernel_func_from_hub_with_fallback("causal_conv1d_fn", "causal_conv1d")
 def causal_conv1d_fn(
     hidden_states: torch.Tensor,
     weight: nn.Parameter,
@@ -588,17 +545,12 @@ def causal_conv1d_fn(
 
 
 def l2norm(x: torch.FloatTensor, dim: int = -1, eps: float = 1e-6):
-    """
-    This function is intended to align with the l2norm implementation in the FLA library.
-
-    # NOTE: FLA compares against `F.normalize` but does + eps instead of max(..., eps) leading to a slight differences
-    """
+    """Align with FLA's l2norm: `+ eps` instead of `F.normalize`'s `max(..., eps)`, a slight difference."""
     # main difference to qwen's gdn variation: intentionally use sqrt and / to match original triton
     inv_norm = torch.sqrt((x * x).sum(dim=dim, keepdim=True) + eps)
     return x / inv_norm
 
 
-# @use_kernel_func_from_hub_with_fallback("fused_recurrent_kda", "fla")
 def recurrent_kimi_delta_attention(
     query,
     key,
@@ -619,7 +571,6 @@ def recurrent_kimi_delta_attention(
         query = l2norm(query, dim=-1, eps=1e-6)
         key = l2norm(key, dim=-1, eps=1e-6)
 
-    # shapes and other metadata
     batch_size, sequence_length, num_heads, k_head_dim = key.shape
     v_head_dim = value.shape[-1]
     scale = 1 / (query.shape[-1] ** 0.5)
@@ -634,7 +585,6 @@ def recurrent_kimi_delta_attention(
         else initial_state.to(value)
     )
 
-    # recurrent iteration
     for i in range(sequence_length):
         q_i = query[:, i]
         k_i = key[:, i]
@@ -652,7 +602,6 @@ def recurrent_kimi_delta_attention(
     return core_attn_out.to(initial_dtype), last_recurrent_state if output_final_state else None
 
 
-# @use_kernel_func_from_hub_with_fallback("chunk_kda", "fla")
 def chunk_kimi_delta_attention(
     query,
     key,
@@ -677,14 +626,12 @@ def chunk_kimi_delta_attention(
         query = l2norm(query, dim=-1, eps=1e-6)
         key = l2norm(key, dim=-1, eps=1e-6)
 
-    # shapes and other metadata
     batch_size, num_heads, sequence_length, k_head_dim = key.shape
     v_head_dim = value.shape[-1]
     scale = 1 / (query.shape[-1] ** 0.5)
     pad_size = (chunk_size - sequence_length % chunk_size) % chunk_size
     total_sequence_length = sequence_length + pad_size
 
-    # prepare all the relevant input
     query = F.pad(query, (0, 0, 0, pad_size)) * scale
     key = F.pad(key, (0, 0, 0, pad_size))
     value = F.pad(value, (0, 0, 0, pad_size))
@@ -693,14 +640,12 @@ def chunk_kimi_delta_attention(
     v_beta = value * beta.unsqueeze(-1)
     k_beta = key * beta.unsqueeze(-1)
 
-    # reshape to chunks
     query, key, value, g, k_beta, v_beta = [
         x.reshape(x.shape[0], x.shape[1], -1, chunk_size, x.shape[-1]) for x in (query, key, value, g, k_beta, v_beta)
     ]
     beta = beta.reshape(beta.shape[0], beta.shape[1], -1, chunk_size)
 
-    # Intra chunk
-    # Main difference to GDN is the per head application of `g` which was broadcasted across heads instead
+    # Intra chunk: unlike GDN, `g` is applied per head instead of broadcast across heads.
     g = g.cumsum(dim=-2)
     mask = torch.triu(torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=query.device), diagonal=0)
     strict_upper = torch.triu(torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=query.device), diagonal=1)
@@ -735,7 +680,6 @@ def chunk_kimi_delta_attention(
         attn_inter = (q_i * g_i.exp()) @ last_recurrent_state
         # Intra chunk
         attn_intra = (q_i.unsqueeze(-2) * k_i.unsqueeze(-3) * decay_mask[:, :, i]).sum(dim=-1).masked_fill(mask, 0)
-        # New update rule
         v_prime = k_cumdecay[:, :, i] @ last_recurrent_state
         v_new = v_i - v_prime
 
@@ -755,9 +699,6 @@ def chunk_kimi_delta_attention(
     return core_attn_out, last_recurrent_state
 
 
-# @use_kernelized_func(
-#     [chunk_kimi_delta_attention, recurrent_kimi_delta_attention, causal_conv1d_fn, causal_conv1d_update]
-# )
 class Glm5NextTextLinearAttention(nn.Module):
     """Kimi-style KDA (Kimi Linear Attention) for GLM-5.3-Flash."""
 
@@ -809,24 +750,31 @@ class Glm5NextTextLinearAttention(nn.Module):
         attention_mask: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ):
-        from fsdp_turbo.distributed.context_parallel.ulysses.utils import get_ulysses_context
+        from .context_parallel import get_kcp_context
 
-        # Under Ulysses CP the fused qkv_proj / grouped conv1d / forget_gate
-        # layout needs the dedicated sequence/head all-to-all forward: with a
-        # sharded sequence the causal conv and the delta-rule recursion would
-        # only ever see rank-local tokens.
-        ulysses_group, _, ulysses_size = get_ulysses_context()
-        if ulysses_size > 1:
-            from .context_parallel import get_ulysses_linear_attention_forward
+        # KCP and Ulysses share one CP domain; KCP (stateful recursion, all heads local) wins.
+        kcp_group, _, kcp_size = get_kcp_context()
+        if kcp_size > 1:
+            from .context_parallel import get_kcp_linear_attention_forward
 
-            return get_ulysses_linear_attention_forward(type(self).forward, ulysses_group)(
+            return get_kcp_linear_attention_forward(type(self).forward, kcp_group)(
                 self, hidden_states, cache_params=cache_params, attention_mask=attention_mask, **kwargs
             )
 
-        # Zero out padding
+        from .context_parallel import get_cp_context
+
+        # Ulysses CP: conv and delta-rule recursion would only see rank-local tokens;
+        # delegate to the sequence/head all-to-all forward.
+        cp_group, _, cp_size = get_cp_context()
+        if cp_size > 1:
+            from .context_parallel import get_ulysses_linear_attention_forward
+
+            return get_ulysses_linear_attention_forward(type(self).forward, cp_group)(
+                self, hidden_states, cache_params=cache_params, attention_mask=attention_mask, **kwargs
+            )
+
         hidden_states = apply_mask_to_padding_states(hidden_states, attention_mask)
 
-        # Set up dimensions for reshapes later
         batch_size, seq_len = hidden_states.shape[:2]
         hidden_shape = (batch_size, seq_len, -1, self.head_dim)
 
@@ -866,6 +814,8 @@ class Glm5NextTextLinearAttention(nn.Module):
                     bias=self.conv1d.bias,
                     activation=self.activation,
                     cu_seqlens=cu_seqlens,
+                    # AscendC tiling groups channels per head; 1 puts all q|k|v in one tile and overflows the UB.
+                    head_num=mixed_qkv.shape[-1] // self.head_dim,
                 )
             else:
                 mixed_qkv = causal_conv1d_fn(
@@ -876,7 +826,6 @@ class Glm5NextTextLinearAttention(nn.Module):
                     **kwargs,
                 ).transpose(1, 2)
 
-            # Cut out any tail
             mixed_qkv = mixed_qkv[:, -seq_len:, :]
 
         query, key, value = torch.split(
@@ -893,7 +842,6 @@ class Glm5NextTextLinearAttention(nn.Module):
         g = self.forget_gate(hidden_states)
         beta = torch.sigmoid(self.b_proj(hidden_states))
 
-        # KDA
         if use_precomputed_states and seq_len == 1:
             g = self.forget_gate(hidden_states)
             core_attn_out, last_recurrent_state = recurrent_kimi_delta_attention(
@@ -927,8 +875,6 @@ class Glm5NextTextLinearAttention(nn.Module):
                     skip_recompute=True,
                     **kwargs,
                 )
-                # if pad_len > 0:
-                #     core_attn_out = core_attn_out[:, :seq_len]
             else:
                 g = self.forget_gate(hidden_states)
                 core_attn_out, last_recurrent_state = chunk_kimi_delta_attention(
@@ -946,7 +892,6 @@ class Glm5NextTextLinearAttention(nn.Module):
         if cache_params is not None:
             cache_params.update_recurrent_state(last_recurrent_state.to(torch.float32), self.layer_idx)
 
-        # Final gated norm and proj
         gate = self.g_b_proj(self.g_a_proj(hidden_states)).view(hidden_shape)
         output = self.o_norm(core_attn_out, gate).reshape(batch_size, seq_len, -1)
         output = self.o_proj(output)
@@ -955,16 +900,12 @@ class Glm5NextTextLinearAttention(nn.Module):
 
 
 class Glm5NextTextIndexer(nn.Module):
-    """
-    DeepSeek Sparse Attention (DSA) indexer with k-pool compression for GLM-5.3-Flash.
+    """DeepSeek Sparse Attention (DSA) indexer with k-pool compression for GLM-5.3-Flash.
 
-    The indexer uses lightweight projections (`wq_b`, `wk`) separate from the main MLA
-    attention path. It scores compressed k-pool candidates, expands selected pools back
-    into raw cache indices, and optionally appends the current incomplete tail pool.
-
-    **Cache strategy**: the indexer state cache lives on the per-layer `DynamicIndexedLayer`
-    (or the `StaticIndexedLayer` for static caches) inside the shared cache, accessed via
-    `past_key_values.update_indexer()`.
+    Lightweight `wq_b` / `wk` projections score compressed k-pool candidates, expand the
+    selected pools back to raw cache indices and optionally append the incomplete tail pool.
+    The indexer state cache lives on the per-layer `DynamicIndexedLayer` /
+    `StaticIndexedLayer` inside the shared cache, via `past_key_values.update_indexer()`.
     """
 
     def __init__(self, config, layer_idx: int):
@@ -991,31 +932,26 @@ class Glm5NextTextIndexer(nn.Module):
         self.index_kpool_compress_ape = nn.Parameter(torch.zeros(self.index_kpool, self.head_dim))
         self.index_kpool_compress_gate = nn.Parameter(torch.zeros(self.head_dim, self.hidden_size))
 
-        # npu_sparse_flash_attention's backward reads slots [0, min(q_pos+1, width))
-        # and does not stop at -1, so for that consumer every index has to be packed
-        # against the front of the row. The dense mask does not care, and is left
-        # bit-identical.
+        # npu_sparse_flash_attention's backward ignores the -1 sentinel, so indices must be
+        # packed against the front of the row; the dense mask is unchanged.
         self.pack_indices_for_sparse_kernel = getattr(config, "dsa_implementation", IMPL_DENSE) == IMPL_SFA
         self.indexer_implementation = getattr(config, "indexer_implementation", IMPL_EAGER)
         self._indexer_score = None
         if self.indexer_implementation == IMPL_TRITON:
-            # 'triton' routes through the ops registry: the fused Triton-Ascend
-            # kernel runs on NPU (arch35 takes the eager reference), other
-            # devices always take the eager reference.
+            # 'triton' routes through the ops registry (NPU fused, eager elsewhere).
             self._indexer_score = lightning_indexer_score
 
-        # Optional fused NPU lightning indexer (fsdp_turbo.ops.npu wrapper over
-        # cann_ops_transformer): scores q against the pooled keys and selects
-        # the top-k pools on-chip, avoiding the eager path's [B, S, NH, P]
-        # fp32 score tensor (~34 GB at S=32k for the full-sequence indexer
-        # calls under Ulysses CP -- the OOM). Requires an NPU/CANN env.
-        # Enable via text_config.use_fused_lightning_indexer (e.g. 32k runs).
-        self.use_fused_lightning_indexer = bool(getattr(config, "use_fused_lightning_indexer", False))
-        self._lightning_indexer_bsnd = None
-        if self.use_fused_lightning_indexer:
-            from fsdp_turbo.ops.npu.lightning_indexer_bsnd import lightning_indexer_bsnd
+    @torch.no_grad()
+    def pack_states(self, hidden_states: torch.Tensor, attention_mask: torch.BoolTensor) -> torch.Tensor:
+        """Pack per-token indexer state into `[B, S, 2*head_dim+1]`: key, gate scores, validity.
 
-            self._lightning_indexer_bsnd = lightning_indexer_bsnd
+        Under CP a rank exchanges this instead of `hidden_states` + `q_resid` (257 vs 5632 columns).
+        """
+        batch_size, seq_len = hidden_states.shape[:2]
+        k = self.k_norm(self.wk(hidden_states)).view(batch_size, seq_len, -1, self.head_dim).squeeze(2)
+        gate_scores = F.linear(hidden_states, self.index_kpool_compress_gate)
+        valid_channel = attention_mask.to(k.dtype)[..., None]
+        return torch.cat([k, gate_scores, valid_channel], dim=-1)
 
     @torch.no_grad()
     def forward(
@@ -1024,30 +960,23 @@ class Glm5NextTextIndexer(nn.Module):
         q_resid: torch.Tensor,
         attention_mask: torch.BoolTensor,
         past_key_values: Cache | None,
-    ) -> torch.LongTensor:
+    ) -> torch.Tensor:
         """
-        Selects the top-k tokens per query for DeepSeek Sparse Attention (DSA) based on grouping pools (and tails).
+        Select the top-k tokens per query for DSA from grouped pools (plus the tail).
 
         Args:
             hidden_states: Input hidden states `[B, S, hidden_size]`.
-            q_resid: Query residual from `q_a_layernorm(q_a_proj(x))`, shape `[B, S, q_lora_rank]`.
+            q_resid: `q_a_layernorm(q_a_proj(x))`, shape `[B, S, q_lora_rank]`.
             attention_mask: Local boolean padding mask of shape `[B, S]`.
             past_key_values: Cache object containing the indexer state cache for this layer.
 
         Returns:
-            `torch.Tensor`: the `int32` top-k token indices of shape `[B, S, topk]` (or `[B, S, 2*topk - 1]` with tail).
-            The eager / SDPA paths turn these into an additive sparse mask.
+            `int32` top-k token indices `[B, S, topk]` (or `[B, S, 2*topk - 1]` with tail);
+            the eager / SDPA paths turn these into an additive sparse mask.
         """
         batch_size, seq_len = hidden_states.shape[:2]
-        hidden_shape = (batch_size, seq_len, -1, self.head_dim)
 
-        q = self.wq_b(q_resid).view(hidden_shape)
-        k = self.k_norm(self.wk(hidden_states)).view(hidden_shape).squeeze(2)
-
-        gate_scores = F.linear(hidden_states, self.index_kpool_compress_gate)
-        valid_channel = attention_mask.to(k.dtype)[..., None]
-
-        packed_states = torch.cat([k, gate_scores, valid_channel], dim=-1)
+        packed_states = self.pack_states(hidden_states, attention_mask)
 
         kv_len = seq_len
         current_length = seq_len
@@ -1059,97 +988,65 @@ class Glm5NextTextIndexer(nn.Module):
             kv_len = cache_layer.keys.shape[-2]
             current_length = cache_layer.get_seq_length()
 
-        # Get pools based on the valid key entries (based on padding / causality)
         valid_keys = packed_states[..., -1].bool()
-        # Every consumer of `get_visible_tokens` below only ever reads a few columns
-        # of it, so the query positions are carried instead of the [B, S, kv_len]
-        # boolean tensor -- 67 MB at S=8192, and the index_select over it was the
-        # single most expensive kernel in the indexer.
+        # Consumers read only a few columns, so carry query positions instead of the
+        # [B, S, kv_len] bool tensor (67 MB at S=8192).
         query_positions = self.get_query_positions(seq_len, current_length, valid_keys.device)
+
+        q = self.wq_b(q_resid).view(batch_size, seq_len, -1, self.head_dim)
+        # Weight per head, pre-scaled the way both scoring paths expect
+        weights = self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float() * (self.n_heads**-0.5)
+
+        selected, pool_indices = self._select_pools(
+            packed_states=packed_states,
+            q=q,
+            weights=weights,
+            query_positions=query_positions,
+            valid_keys=valid_keys,
+            kv_len=kv_len,
+        )
+        return self._pools_to_token_indices(
+            selected=selected,
+            pool_indices=pool_indices,
+            valid_keys=valid_keys,
+            query_positions=query_positions,
+            kv_len=kv_len,
+            rows_mask=attention_mask,
+        )
+
+    def _select_pools(
+        self,
+        packed_states: torch.Tensor,
+        q: torch.Tensor,
+        weights: torch.Tensor,
+        query_positions: torch.Tensor,
+        valid_keys: torch.BoolTensor,
+        kv_len: int,
+    ) -> tuple[torch.LongTensor, torch.LongTensor]:
+        """Score the compressed k-pools and return the per-query top-k pool ids.
+
+        `q` / `weights` / `query_positions` may cover only the rank-local rows (CP), while
+        pools come from the complete `packed_states`.
+        """
+        batch_size, seq_len = q.shape[:2]
 
         # Key difference: Score across pools, not on a per token basis
         pool_keys, pool_indices, pool_valid = self.get_pooled_states(packed_states=packed_states)
         # Clamp invalid / static pool ends
         pool_end = pool_indices[..., -1].clamp(0, kv_len - 1)  # [B, P]
-        # A pool is selectable only if its final token is visible to the query
-        # (causal + padding). The [B, S, P] candidate mask is NOT materialised
-        # here: at S=256k it is 8 GiB of bool plus same-size copies in the
-        # consumers below. The triton path gates validity per query chunk, the
-        # eager path builds it once (it materialises the full [B, S, P] scores
-        # anyway), and the selected pools' validity is derived after selection
-        # from their gathered token indices.
+        # A pool needs its final token visible (causal + padding); the [B, S, P] mask
+        # is never materialised (8 GiB of bool at S=256k).
 
-        # Weight per head, pre-scaled the way both scoring paths expect
-        weights = self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float() * (self.n_heads**-0.5)
-
-        # Similar budgeting as in original but compressed by its pool size
         select_k = min(self.index_topk // self.index_kpool, pool_keys.shape[1])
 
-        if self._lightning_indexer_bsnd is not None:
-            # Fused lightning indexer (cann_ops_transformer via the
-            # fsdp_turbo.ops.npu wrapper): replaces ONLY the scoring + pool
-            # top-k, which in eager materializes the [B, S, NH, P] fp32 score
-            # tensor (the 32k OOM source). The op scores q [B, S, NH, D]
-            # against the pooled keys [B, P, D] on-chip; per its contract
-            # `weights` must be fp32 with BOTH scales folded in
-            # (weights_scaling * softmax_scale) -- GLM5's `weights` above
-            # already carries n_heads**-0.5, so only softmax_scale is added.
-            # The returned pool-level indices splice into the shared tail
-            # pipeline below (validity gating, pool expansion, tail, padding).
-            # CAVEATS: (1) HARD INCOMPATIBILITY with dsa_implementation='sfa'
-            # (guarded below): the op ranks by raw score and cannot guarantee
-            # an all-valid selection -- one wasted slot leaves the packed row
-            # exactly one pool (8 slots) short of the span that SFA's backward
-            # reads. (2) the op aligns pools to the KV end (front partial pool
-            # from kv_len % compress_rate) while GLM5's eager pools start at
-            # the first valid token with the partial pool at the tail -- the
-            # two agree exactly only when kv_len % index_kpool == 0 (true for
-            # the divisible CP shards and the 8k/32k runs).
-            if self.pack_indices_for_sparse_kernel:
-                # Fail fast with the root cause instead of the aicore fault it
-                # produces: npu_sparse_flash_attention's backward reads every
-                # slot of [0, min(q_pos + 1, width)) without stopping at -1,
-                # so a row short of its span faults the kernel (MTE
-                # out-of-range). Use indexer_implementation='triton'
-                # (lightning_indexer_score gates validity on-chip, so topk
-                # selects valid pools first and the packing stays dense).
-                raise ValueError(
-                    "use_fused_lightning_indexer cannot serve "
-                    "dsa_implementation='sfa': the cann op selects top-k pools "
-                    "by raw score without valid_candidates, so a causally "
-                    "invisible pool can take a selection slot and leave the "
-                    "packed row short of the grad kernel's read span. Use "
-                    "indexer_implementation='triton' instead."
-                )
-            sparse_indices, sparse_values = self._lightning_indexer_bsnd(
-                q,
-                pool_keys,
-                weights * self.softmax_scale,
-                select_k,
-                compress_rate=self.index_kpool,
-                kv_len=kv_len,
-            )
-            selected = sparse_indices.long()
-        elif self._indexer_score is not None:
-            # The kernel keeps the per-head scores on chip; the eager pair of
-            # matmuls below writes [B, S, NH, P] to memory first -- 2 GB in fp32
-            # at S=8192, and again for the relu and the scale.
-            #
-            # The merged [B, S, P] score tensor still lands in HBM whole, and
-            # torch.topk adds a workspace on top of it -- 8 GiB + ~18 GiB at
-            # S=128k, which OOMs next to FSDP's resident memory. topk is
-            # per query row, so scoring + selecting in row chunks is exact and
-            # bounds the peak to one chunk (~512 MiB of scores here).
-            # contiguous(): a dim-1 slice of the full-tensor layout keeps the
-            # full-S strides, which the kernel's block-pointer indexing
-            # (contiguous row stride) would misread.
+        if self._indexer_score is not None:
+            # Row-chunked scoring is exact (topk is per row) and bounds the peak, which
+            # otherwise OOMs at S=128k; contiguous() because dim-1 slices keep full-S strides.
             chunk_rows = max(1, min(seq_len, (1 << 29) // max(1, batch_size * pool_keys.shape[1] * 4)))
             selected = torch.empty(batch_size, seq_len, select_k, dtype=torch.long, device=q.device)
             for s0 in range(0, seq_len, chunk_rows):
                 s1 = min(s0 + chunk_rows, seq_len)
-                # Per-chunk validity gate: the same formula the eager path
-                # applies to the whole [B, S, P] mask, bounded to the chunk
-                # (128 MiB of bool at chunk_rows=4096, P=32768).
+                # Per-chunk validity gate: the eager formula bounded to the chunk.
                 valid_chunk = (
                     self.tokens_visible_to_query(pool_end, query_positions[s0:s1], valid_keys) & pool_valid[:, None]
                 )
@@ -1171,28 +1068,35 @@ class Glm5NextTextIndexer(nn.Module):
             index_scores = torch.where(valid_candidates, index_scores, torch.finfo(index_scores.dtype).min)
             selected = index_scores.topk(select_k, dim=-1).indices
 
-        # Selection is based on 2 steps
-        #   1. The actual scores (selected indices)
-        #   2. And removing invalid rows based on padding (selected valid)
+        return selected, pool_indices
+
+    def _pools_to_token_indices(
+        self,
+        selected: torch.LongTensor,
+        pool_indices: torch.LongTensor,
+        valid_keys: torch.BoolTensor,
+        query_positions: torch.Tensor,
+        kv_len: int,
+        rows_mask: torch.BoolTensor,
+    ) -> torch.Tensor:
+        """Expand the selected pools back to raw token indices and pack the tail.
+
+        `query_positions` are global and `rows_mask` covers the rows `selected` spans,
+        so one implementation serves the full sequence and a local shard.
+        """
+        batch_size = selected.shape[0]
+        # Rows are selected by score, then filtered for padding.
         num_pools = pool_indices.shape[1]
-        flat_sel = (
-            selected + torch.arange(batch_size, device=hidden_states.device)[:, None, None] * num_pools
-        ).reshape(-1)
+        flat_sel = (selected + torch.arange(batch_size, device=selected.device)[:, None, None] * num_pools).reshape(-1)
         selected_indices = self._gather_rows(
             pool_indices.reshape(batch_size * num_pools, self.index_kpool), flat_sel
         ).view(*selected.shape, self.index_kpool)
 
-        # Validity of the selected pools, derived from the gathered token
-        # indices rather than a gather over the [B, S, P] candidate mask (the
-        # bool -> int8 copy plus the gather workspace faulted a 16.8 GiB
-        # allocation at S=256k). Equivalent to valid_candidates.gather: a pool
-        # is selectable iff every token is valid (invalid pools store -1
-        # indices) and its end token is visible to the query -- causal and
-        # padding, exactly what tokens_visible_to_query checks on pool_end.
+        # Validity from the gathered indices, not a gather over the [B, S, P] mask
+        # (workspace faulted at S=256k): all tokens valid + end visible.
         pool_ok = selected_indices.ge(0).all(-1)
         selected_end = selected_indices[..., -1].clamp(0, kv_len - 1)
-        # valid_keys is [B, kv_len] but selected_end is [B, S, K] -- aclnnGather
-        # rejects the rank mismatch, so index it directly instead.
+        # aclnnGather rejects the [B, kv_len] vs [B, S, K] rank mismatch; index directly.
         selected_valid = (
             pool_ok
             & selected_end.le(query_positions[None, :, None])
@@ -1202,7 +1106,6 @@ class Glm5NextTextIndexer(nn.Module):
             ]
         )
 
-        # Convert selected pools back into the raw tokens
         # [B, S, K, P] -> [B, S, K * P]
         topk_indices = selected_indices.flatten(-2)
         selected_valid_flat = selected_valid[..., None].expand_as(selected_indices).flatten(-2)
@@ -1227,17 +1130,52 @@ class Glm5NextTextIndexer(nn.Module):
 
         topk_indices = topk_indices[..., :output_width]
         if self.pack_indices_for_sparse_kernel:
-            # A padded query would otherwise hold nothing but -1, and the sparse
-            # kernel still reads its causal span. Any in-range index keeps that read
-            # legal; the row carries no gradient because the loss masks it out.
-            topk_indices = torch.where(attention_mask[..., None], topk_indices, torch.zeros_like(topk_indices))
+            # The sparse kernel still reads a padded query's causal span; any
+            # in-range index keeps the read legal (the loss masks it out).
+            topk_indices = torch.where(rows_mask[..., None], topk_indices, torch.zeros_like(topk_indices))
         else:
-            topk_indices = torch.where(attention_mask[..., None], topk_indices, -1)
+            topk_indices = torch.where(rows_mask[..., None], topk_indices, -1)
 
-        # if self.layer_idx == 0 and torch.distributed.get_rank() == 0:
-        #     print(f"[idx] select_k={select_k} n_pools={index_scores.shape[-1]} "
-        #           f"valid={(topk_indices >= 0).sum().item()}", flush=True)
-        return topk_indices.long()
+        # Emit int32: token positions fit; int64 would cost 8.6 GiB per live
+        # tensor at 512k (checkpoint-saved and autograd-held).
+        return topk_indices.to(torch.int32)
+
+    @torch.no_grad()
+    def forward_pooled_rows(
+        self,
+        packed_states: torch.Tensor,
+        rows_q_resid: torch.Tensor,
+        rows_hidden_states: torch.Tensor,
+        rows_mask: torch.BoolTensor,
+        row_offset: int,
+    ) -> torch.Tensor:
+        """Select top-k token indices for the local query rows under CP.
+
+        Pooling stays global on `packed_states`; scoring / top-k run on local rows and
+        `row_offset` keeps positions identical, so the caller can all-gather the rows.
+        """
+        batch_size, rows = rows_mask.shape
+        kv_len = packed_states.shape[1]
+        valid_keys = packed_states[..., -1].bool()
+        query_positions = self.get_query_positions(rows, row_offset + rows, valid_keys.device)
+        q = self.wq_b(rows_q_resid).view(batch_size, rows, -1, self.head_dim)
+        weights = self.weights_proj(rows_hidden_states.to(self.weights_proj.weight.dtype)).float() * self.n_heads**-0.5
+        selected, pool_indices = self._select_pools(
+            packed_states=packed_states,
+            q=q,
+            weights=weights,
+            query_positions=query_positions,
+            valid_keys=valid_keys,
+            kv_len=kv_len,
+        )
+        return self._pools_to_token_indices(
+            selected=selected,
+            pool_indices=pool_indices,
+            valid_keys=valid_keys,
+            query_positions=query_positions,
+            kv_len=kv_len,
+            rows_mask=rows_mask,
+        )
 
     def _gather_rows(self, source: torch.Tensor, flat_index: torch.Tensor) -> torch.Tensor:
         return source[flat_index]
@@ -1255,12 +1193,7 @@ class Glm5NextTextIndexer(nn.Module):
     ) -> torch.BoolTensor:
         """Whether each named key is visible to each query, without the dense mask.
 
-        `get_visible_tokens` defines visibility as `(j <= q_pos[s]) & valid_keys[b, j]`.
-        Substituting the gathered index for `j` gives this directly, so the
-        [B, S, kv_len] tensor never has to exist to read a few of its columns.
-
-        kv_indices is [B, K] (shared by every query) or [B, S, K] (per query);
-        the return has a query axis either way.
+        Visibility is `(j <= q_pos[s]) & valid_keys[b, j]`; the gathered index avoids the dense tensor.
         """
         if kv_indices.dim() == 2:
             key_valid = valid_keys.gather(-1, kv_indices)
@@ -1276,10 +1209,7 @@ class Glm5NextTextIndexer(nn.Module):
     ) -> torch.Tensor:
         """How many valid keys each query can see.
 
-        The dense form is `visible_tokens.long().sum(-1)`, a reduction over
-        [B, S, kv_len]. Because visibility is a prefix condition, the same count
-        is an inclusive cumulative sum over the kv axis read at the query's own
-        position -- one pass over [B, kv_len] instead of [B, S, kv_len].
+        Visibility is a prefix condition: one cumsum over [B, kv_len] read at the query position.
         """
         kv_length = valid_keys.shape[-1]
         cumulative = valid_keys.long().cumsum(-1)
@@ -1292,12 +1222,7 @@ class Glm5NextTextIndexer(nn.Module):
         q_length: int,
         current_length: int,
     ) -> torch.BoolTensor:
-        """
-        Check whether a token is visible for Q based on
-            - Causality
-            - Padding status
-                - Valid keys which is a (cached) variation of the attention mask
-        """
+        """Whether a token is visible for Q by causality and padding (valid_keys caches the mask)."""
         device = valid_keys.device
 
         kv_positions = torch.arange(valid_keys.shape[-1], device=device)
@@ -1310,24 +1235,11 @@ class Glm5NextTextIndexer(nn.Module):
         self,
         packed_states: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.LongTensor, torch.BoolTensor]:
+        """(Re-)build compressed k-pool candidates from the packed state.
+
+        Pooling starts at the first real token, not raw slot 0, so [P, P, A, B, C, D, ...]
+        groups like [A, B, C, D, ...].
         """
-        (Re-)Build compressed k-pool candidates from the packed state.
-
-        Pooling starts at the first real token, not raw slot 0. This is the part
-        that makes:
-
-            [P, P, A, B, C, D, ...]
-
-        behave like:
-
-            [A, B, C, D, ...]
-
-        for k-pool grouping.
-        """
-        # All states we need
-        #   1. The actual keys
-        #   2. The compressed gate scores
-        #   3. The valid keys based on padding and causality
         keys, gate_scores, valid_keys = torch.split(
             packed_states,
             [self.head_dim, self.head_dim, 1],
@@ -1335,18 +1247,12 @@ class Glm5NextTextIndexer(nn.Module):
         )
         valid_keys = valid_keys.bool().squeeze(-1)
 
-        # Metadata
         batch_size, seq_len = keys.shape[:2]
         number_of_pools = (seq_len + self.index_kpool - 1) // self.index_kpool
         device = keys.device
 
-        # Example, index_kpool=4:
-        #   [P, P, A, B, C, D, E, F]
-        #          ^
-        #      first_key
-        #
-        #   pool 0 -> first_key + [0, 1, 2, 3] -> [A, B, C, D]
-        #   pool 1 -> first_key + [4, 5, 6, 7] -> [E, F, out, out]
+        # index_kpool=4 example: [P, P, A, B, C, D, E, F] with first_key at the first real
+        # token -> pool 0 = [A, B, C, D], pool 1 = [E, F, out, out].
         first_key = torch.where(
             valid_keys.any(-1),
             valid_keys.long().argmax(-1),
@@ -1367,7 +1273,6 @@ class Glm5NextTextIndexer(nn.Module):
         )
         grouped_valid_keys = self._gather_rows(valid_keys.reshape(-1), flat_idx).view(*pool_shape)
 
-        # Only allow those within range (clamp)
         grouped_valid_keys = grouped_valid_keys & (pool_indices < seq_len)
         pool_valid = grouped_valid_keys.all(-1)
         pool_indices = torch.where(grouped_valid_keys, pool_indices, -1)
@@ -1395,27 +1300,12 @@ class Glm5NextTextIndexer(nn.Module):
     ) -> torch.Tensor:
         """Place the incomplete tail directly after the selected pools.
 
-        `append_visible_tail` concatenates the tail at a fixed offset, which leaves
-        a run of -1 between the last selected pool and the tail. That gap is what
-        breaks npu_sparse_flash_attention's backward: it reads
-        `slots [0, min(query_position + 1, width))` from the causal rule rather than
-        stopping at the -1 sentinel, so a -1 inside that span becomes a read at a
-        negative offset -- either an invalid GM address or, worse, silently wrong
-        gradients. Packing the tail against the pools keeps that span dense.
-
-        The width also stays at `index_topk` rather than growing by `kpool - 1`.
-        A saturated row would otherwise hold `index_topk + tail_count` indices
-        against a width of `index_topk + kpool - 1`, and fall short again whenever
-        `tail_count < kpool - 1`. Reserving the tail's slots inside the budget
-        keeps the row exactly full instead, at the cost of up to `kpool - 1` tokens
-        from the lowest-scoring selected pool.
+        A -1 gap breaks npu_sparse_flash_attention's backward (it reads to the causal span
+        boundary, not the -1 sentinel); width stays `index_topk`, dropping up to `kpool - 1` tokens.
         """
         if self.index_kpool - 1 == 0:
             return topk_indices
-        # Pack at the final width, not the incoming one. `get_pooled_states` drops
-        # pools that no query can reach, so `select_k` -- and with it the width of
-        # `topk_indices` -- can come in below `index_topk`; padding afterwards would
-        # reopen the hole this method exists to close.
+        # Pack at the final width: select_k may be below index_topk, and later padding would reopen the hole.
         width = self.index_topk
         history_width = topk_indices.shape[-1]
         visible_count = self.count_visible_tokens(query_positions, key_valid)  # [B, S]
@@ -1425,8 +1315,7 @@ class Glm5NextTextIndexer(nn.Module):
         history_indices = positions.clamp(max=history_width - 1).expand(*topk_indices.shape[:2], -1)
         topk_indices = topk_indices.gather(-1, history_indices)
 
-        # Selected pools are already packed to the front: topk orders by score and
-        # the invalid pools carry finfo.min, so they sort last.
+        # topk orders by score and invalid pools carry finfo.min, so they sort last.
         history_length = torch.minimum(selected_valid.sum(-1) * self.index_kpool, width - tail_count)
         is_history = positions < history_length.unsqueeze(-1)
         tail_offset = positions - history_length.unsqueeze(-1)
@@ -1450,28 +1339,15 @@ class Glm5NextTextIndexer(nn.Module):
         key_valid: torch.BoolTensor,
         kv_length: int,
     ) -> torch.Tensor:
-        """
-        Append the current incomplete pool as raw token indices.
-        So we if we have a pool size of 4:
-            - [P P A B C D E F]
-            - [A B C D] (selected pool)
-            - [E F] (appended tail)
-        """
+        """Append the incomplete tail pool as raw indices (kpool=4: [P P A B C D E F] -> [A B C D] + [E F])."""
         if (max_tail_width := self.index_kpool - 1) == 0:
             return topk_indices
 
         batch_size = key_valid.shape[0]
         device = key_valid.device
 
-        # Example, index_kpool=4:
-        #   visible keys: [A, B, C, D, E, F]
-        #   full pools:   [A, B, C, D]
-        #   tail:                     [E, F]
-        #
-        # visible_count = 6
-        # tail_count    = 6 % 4 = 2
-        # tail_start    = first_key + visible_count - tail_count
-        # tail_indices  = tail_start + [0, 1, ..., index_kpool - 2]
+        # index_kpool=4 example: [A, B, C, D, E, F] -> pools [A, B, C, D], tail [E, F];
+        # tail_count = visible_count % 4 = 2, tail_start = first_key + visible_count - tail_count.
         first_key = torch.where(
             key_valid.any(-1),
             key_valid.long().argmax(-1),
@@ -1491,16 +1367,12 @@ class Glm5NextTextIndexer(nn.Module):
         kv_idx = tail_indices.clamp(0, kv_length - 1)
         tail_visible = self.tokens_visible_to_query(kv_idx, query_positions, key_valid)
 
-        # Get the valid conclusion
         tail_indices = torch.where(tail_valid & tail_visible, tail_indices, tail_indices.new_tensor(-1))
         return torch.cat([topk_indices, tail_indices], dim=-1)
 
 
 def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
-    """
-    This is the equivalent of torch.repeat_interleave(x, dim=1, repeats=n_rep). The hidden states go from (batch,
-    num_key_value_heads, seqlen, head_dim) to (batch, num_attention_heads, seqlen, head_dim)
-    """
+    """Equivalent to `torch.repeat_interleave(x, dim=1, repeats=n_rep)`: `(B, kv_heads, S, D) -> (B, heads, S, D)`."""
     batch, num_key_value_heads, slen, head_dim = hidden_states.shape
     if n_rep == 1:
         return hidden_states
@@ -1508,14 +1380,8 @@ def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
     return hidden_states.reshape(batch, num_key_value_heads * n_rep, slen, head_dim)
 
 
-# The NPU fused-attention replacement of the eager MLA/DSA (and vision)
-# attention below is toggled by ``use_npu_fused_attention`` on the model's
-# text/vision config, set from config.yaml's ``model.npu_fused_attention``
-# (1/0) by train.py. Disabled keeps the bit-exact eager path (used for loss /
-# grad_norm alignment runs).
-# Latched when the fused kernel rejects the current shapes on this CANN version
-# (e.g. unsupported head dim / seq length): eager is then used for the rest of
-# the run so a single incompatible batch cannot crash training.
+# `use_npu_fused_attention` (train.py / config.yaml) toggles the fused path; disabled keeps
+# the bit-exact eager path, and a runtime failure latches eager for the rest of the run.
 _NPU_FUSED_ATTENTION_ERROR: str | None = None
 
 
@@ -1530,17 +1396,9 @@ def _npu_fusion_attention_forward(
 ) -> tuple[torch.Tensor, None]:
     """MLA/DSA attention via the NPU fused-attention op (BNSD layout).
 
-    Diffs vs the eager path that are handled here:
-    - MLA: the compressed KV heads are expanded with `repeat_kv` so Q/K/V share
-      the same head count (CANN requires a single `head_num`-shaped input set
-      when K/V shapes must match Q's).
-    - MLA: when the value head dim differs from the qk head dim, the smaller side
-      is zero-padded to a common D; padding contributes exactly zero to both
-      scores and outputs, so the result matches the eager math.
-    - DSA: the additive mask (0 == visible, dtype-min == masked) is converted to
-      the boolean mask CANN expects (1/True == masked out).
-    - inner_precise=1 keeps softmax accumulation in high precision to stay
-      close to the fp32 softmax of the eager path.
+    Beyond the eager path: `repeat_kv` unifies Q/K/V heads, the smaller qk/v head dim is
+    zero-padded (exact), the mask becomes CANN's 1 == masked bool, and `inner_precise=1`
+    keeps softmax in fp32.
     """
     d_qk = query.shape[-1]
     d_v = value.shape[-1]
@@ -1582,8 +1440,7 @@ def _npu_fusion_attention_forward(
 
     if d_v < d:
         attn_output = attn_output[..., :d_v]
-    # (B, num_heads, seq_len, head_dim) -> (batch, seq_len, num_heads, head_dim),
-    # the layout eager_attention_forward returns.
+    # (B, heads, S, D) -> (B, S, heads, D), the layout eager_attention_forward returns.
     return attn_output.transpose(1, 2).contiguous(), None
 
 
@@ -1632,13 +1489,10 @@ def eager_attention_forward(
 
 
 class Glm5NextTextAttention(nn.Module):
-    """
-    DeepSeek-V3 MLA + a DSA indexer, extended with **cross-layer top-k sharing**.
+    """DeepSeek-V3 MLA + a DSA indexer, extended with cross-layer top-k sharing.
 
-    `config.indexer_types[layer_idx]` decides whether this layer runs its own indexer (`"full"`) or
-    reuses the previous full layer's top-k selection (`"shared"`).
-    `next_skip_topk` signals that the *next* layer will reuse this
-    layer's top-k, so it is propagated upward via `prev_topk_indices`.
+    `indexer_types[layer_idx]` selects `"full"` or `"shared"`; `next_skip_topk` propagates
+    this layer's top-k upward via `prev_topk_indices`.
     """
 
     def __init__(self, config: Glm5NextTextConfig, layer_idx: int):
@@ -1705,8 +1559,7 @@ class Glm5NextTextAttention(nn.Module):
         self.dsa_implementation = getattr(config, "dsa_implementation", IMPL_DENSE)
         self._sparse_flash_attention = None
         if self.dsa_implementation == IMPL_SFA:
-            # npu_sparse_flash_attention wrapper is optional; fail at model build
-            # with a clear message instead of deep in the first forward.
+            # Fail at model build instead of deep in the first forward.
             try:
                 from fsdp_turbo.ops.npu.sparse_flash_attention import sparse_flash_attention_npu
             except ImportError as err:
@@ -1717,10 +1570,10 @@ class Glm5NextTextAttention(nn.Module):
             self._sparse_flash_attention = sparse_flash_attention
 
     def expand_kv(self, kv_nope: torch.Tensor, k_rot: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Expands the compressed latents into key and value states. Args:
-            - kv_nope: key + value without positional encoding, shape [batch_size, 1, seqlen, self.kv_lora_rank]
-            - k_rot: shared key with positional encoding, shape [batch_size, 1, seqlen, self.qk_rope_head_dim]
-        Returns the key and value states, two tensors of shape [batch, num_heads, seq, (k or v)_head_dim].
+        """Expand compressed latents into key and value states.
+
+        `kv_nope` is `[B, 1, S, kv_lora_rank]` and `k_rot` `[B, 1, S, qk_rope_head_dim]`;
+        returns keys / values of shape `[B, num_heads, S, (k|v)_head_dim]`.
         """
         batch_size, _, seq_length, _ = kv_nope.shape
         key_shape = (batch_size, seq_length, -1, self.qk_nope_head_dim + self.v_head_dim)
@@ -1729,7 +1582,6 @@ class Glm5NextTextAttention(nn.Module):
         k_nope, value_states = torch.split(kv_nope, [self.qk_nope_head_dim, self.v_head_dim], dim=-1)
         k_rot = k_rot.expand(-1, k_nope.shape[1], -1, -1)  # does not affect the underlying storage
 
-        # Concatenate k_nope and k_rot in a new tensor
         key_states = kv_nope.new_empty(*kv_nope.shape[:-1], self.qk_nope_head_dim + self.qk_rope_head_dim)
         key_states[..., : self.qk_nope_head_dim].copy_(k_nope)
         key_states[..., self.qk_nope_head_dim :].copy_(k_rot)
@@ -1743,19 +1595,30 @@ class Glm5NextTextAttention(nn.Module):
         prev_topk_indices: torch.Tensor | None = None,
         **kwargs: Unpack[FlashAttentionKwargs],
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        from fsdp_turbo.distributed.context_parallel.ulysses.utils import get_ulysses_context
+        from .context_parallel import get_cp_context, get_kcp_context
 
-        # The DSA indexer runs inside this forward and must score the complete
-        # sequence: under Ulysses CP a rank-sharded sequence would make the
-        # indexer select positions in [0, local_seq_len), which are meaningless
-        # once q/k/v cover the whole sequence. Delegate to the dedicated
-        # forward that gathers the indexer inputs, selects global top-k
-        # indices and exchanges heads for the complete sequence.
-        ulysses_group, _, ulysses_size = get_ulysses_context()
-        if ulysses_size > 1:
+        # KCP MLA: contiguous shard, only the latent is gathered, one absorbed
+        # prefix attention per rank; dense cannot absorb and falls back to Ulysses.
+        kcp_group, _, kcp_size = get_kcp_context()
+        if kcp_size > 1 and self.dsa_implementation == IMPL_SFA:
+            from .context_parallel import get_kv_allgather_dsa_forward
+
+            return get_kv_allgather_dsa_forward(type(self).forward, kcp_group)(
+                self,
+                hidden_states,
+                attention_mask=attention_mask,
+                past_key_values=past_key_values,
+                prev_topk_indices=prev_topk_indices,
+                **kwargs,
+            )
+
+        # The DSA indexer must score the complete sequence (rank-local positions are
+        # meaningless here); delegate to the dedicated CP forward.
+        cp_group, _, cp_size = get_cp_context()
+        if cp_size > 1:
             from .context_parallel import get_ulysses_dsa_forward
 
-            return get_ulysses_dsa_forward(type(self).forward, ulysses_group)(
+            return get_ulysses_dsa_forward(type(self).forward, cp_group)(
                 self,
                 hidden_states,
                 attention_mask=attention_mask,
@@ -1778,15 +1641,13 @@ class Glm5NextTextAttention(nn.Module):
 
         use_sfa = self.dsa_implementation == IMPL_SFA
         if use_sfa:
-            # The absorbed path never materialises per-head K/V, so there is
-            # nothing to hand to the MLA cache.
+            # The absorbed path never materialises per-head K/V to cache.
             if past_key_values is not None and past_key_values.get_seq_length(self.layer_idx) > 0:
                 raise NotImplementedError("dsa_implementation='sfa' does not support decoding from an MLA KV cache.")
             key_states = value_states = None
         else:
             key_states, value_states = self.expand_kv(k_pass, k_rot)
 
-            # Cache update
             if past_key_values is not None:
                 key_states, value_states = past_key_values.update(key_states, value_states, self.layer_idx)
 
@@ -1834,16 +1695,13 @@ class Glm5NextTextAttention(nn.Module):
     def absorbed_kv_weights(self) -> tuple[torch.Tensor, torch.Tensor]:
         """Split `kv_b_proj` into the MLA up-projections `W_UK` and `W_UV`.
 
-        `kv_b_proj.weight` is [num_heads * (qk_nope_head_dim + v_head_dim), kv_lora_rank];
-        `expand_kv` splits the same rows the same way after applying the Linear.
-        Returns two [num_heads, *, kv_lora_rank] views, so the gradients of both
-        accumulate back into the one parameter.
+        Both are [num_heads, *, kv_lora_rank] views of the one parameter, split exactly
+        like `expand_kv`, so their gradients accumulate together.
         """
         weight = self.kv_b_proj.weight
         if isinstance(weight, DTensor):
-            # Under FSDP2 the parameter is unsharded before forward, so this is
-            # a plain tensor by the time we get here. Reshaping a still-sharded
-            # DTensor would silently mix rows across heads, so refuse instead.
+            # FSDP2 unshards before forward, so this is a plain tensor here;
+            # reshaping a still-sharded DTensor would silently mix head rows.
             raise NotImplementedError(
                 "dsa_implementation='sfa' needs an unsharded kv_b_proj.weight, but it is "
                 f"still a DTensor with placements {weight.placements}."
@@ -1861,18 +1719,9 @@ class Glm5NextTextAttention(nn.Module):
     ) -> torch.Tensor:
         """Attend over the indexer's selected keys without building a dense mask.
 
-        `npu_sparse_flash_attention` only accepts the absorbed MLA layout: one
-        shared latent as both key and value, with `W_UK` folded into the query.
-        Folding is exact -- (q @ W_UK) . k_pass and q . (W_UK @ k_pass) are the
-        same product -- so `self.scaling` still belongs to qk_head_dim and must
-        not follow the query's widening to kv_lora_rank.
-
-        query_states is [B, N, Q_S, qk_head_dim] and k_pass is [B, KV_S, kv_lora_rank];
-        the return is [B, Q_S, N, v_head_dim], the layout the dense path produces.
-
-        head_offset / num_query_heads slice the absorbed W_UK / W_UV rows when
-        query_states carries only one head shard: under Ulysses CP rank r owns
-        heads [r*N_local, (r+1)*N_local) of the complete sequence.
+        Folding `W_UK` into the query is exact, so `scaling` still belongs to qk_head_dim
+        and must not follow the widening to kv_lora_rank. `head_offset` / `num_query_heads`
+        slice W_UK / W_UV for a Ulysses head shard.
         """
         w_uk, w_uv = self.absorbed_kv_weights()
         if num_query_heads is not None:
@@ -1904,15 +1753,15 @@ class Glm5NextTextAttention(nn.Module):
         """
         Convert topk_indices into the mask expected by the active backend.
 
-        Only supporting SDPA and Eager as we have a 3D dependency which cannot be mapped to FA
-        without a custom kernel that can select on a per indices bases per row (query -> topk keys).
+        Only SDPA / eager: the per-row query -> topk-keys dependency cannot be mapped
+        to FA without a custom kernel.
         """
-        # -1 is invalid as per convention in the indexer
-        # NOTE: The indexer already took care of also excluding padding tokens and causality
+        # -1 marks invalid; the indexer already excluded padding and future tokens.
         topk_valid = topk_indices.ge(0) & topk_indices.lt(kv_length)
 
-        # Clamp only so scatter has a legal index
-        safe_indices = topk_indices.clamp(0, kv_length - 1)
+        # Clamp only so scatter has a legal index; scatter_add_ requires int64, so cast
+        # the indexer's int32 positions back at this use site.
+        safe_indices = topk_indices.clamp(0, kv_length - 1).long()
         selected_counts = torch.zeros(
             topk_indices.shape[0],  # batch size
             topk_indices.shape[1],  # q_length
@@ -1931,7 +1780,7 @@ class Glm5NextTextAttention(nn.Module):
 
         # Eager
         min_dtype = torch.finfo(query_states.dtype).min
-        # we need 0s where the tokens should be taken into account, and -inf otherwise (mask is already of boolean type)
+        # 0 where a token is visible, -inf otherwise (mask is already boolean)
         mask = torch.where(mask, torch.full((), 0.0, device=query_states.device, dtype=query_states.dtype), min_dtype)
         return mask
 
@@ -1970,7 +1819,6 @@ class Glm5NextTextDecoderLayer(GradientCheckpointingLayer):
 
         residual = hidden_states
         post, comb, hidden_states = self.attn_hc(hidden_states)
-        # Self attn
         hidden_states = self.input_layernorm(hidden_states)
         topk_indices = None
         if self.block_type == "linear_attention":
@@ -1997,7 +1845,6 @@ class Glm5NextTextDecoderLayer(GradientCheckpointingLayer):
 
         residual = hidden_states
         post, comb, hidden_states = self.ffn_hc(hidden_states)
-        # Feed forward
         hidden_states = self.post_attention_layernorm(hidden_states)
         hidden_states = self.mlp(hidden_states)
         hidden_states = post.to(dtype).unsqueeze(-1) * hidden_states.unsqueeze(-2) + torch.matmul(
@@ -2007,7 +1854,6 @@ class Glm5NextTextDecoderLayer(GradientCheckpointingLayer):
         return hidden_states, topk_indices
 
 
-@auto_docstring
 class Glm5NextPreTrainedModel(PreTrainedModel):
     config: Glm5NextConfig
     base_model_prefix = "model"
@@ -2022,9 +1868,7 @@ class Glm5NextPreTrainedModel(PreTrainedModel):
 
     _no_split_modules = ["Glm5NextTextDecoderLayer", "Glm5NextVisionBlock"]
     _skip_keys_device_placement = ["past_key_values"]
-    # NOTE: this can be fixed but is limited by
-    # 1. assuming the cache name
-    # 2. linear attention not being considered atm
+    # NOTE: fixable, but limited by assuming the cache name and ignoring linear attention
     _is_stateful = True
     _can_compile_fullgraph = True
 
@@ -2038,11 +1882,8 @@ class Glm5NextPreTrainedModel(PreTrainedModel):
 
     @torch.no_grad()
     def _init_weights(self, module):
-        # A fp8 param can only exist here if its checkpoint weight failed to
-        # load (the quantizer creates fp8 params for converted modules and the
-        # initializer then crashes on normal_ for Float8_e4m3fn). Skip the
-        # random init for those so the load finishes and the missing-keys
-        # report shows exactly which modules need a key-mapping fix.
+        # fp8 params mean failed checkpoint loads (the quantizer pre-creates them); skip
+        # random init so the load finishes and the missing-keys report names the real gaps.
         weight = getattr(module, "weight", None)
         if (
             weight is not None
@@ -2053,8 +1894,7 @@ class Glm5NextPreTrainedModel(PreTrainedModel):
             return
         super()._init_weights(module)
         if isinstance(module, Glm5NextTextForgetGate):
-            # Following FLA initialization
-            # NOTE: This is incredibly important so keep it this way at all costs
+            # Following FLA initialization; keep this exactly as is (A_log / dt_bias pairing)
             if module.safe_gate_lower_bound is not None:
                 init.zeros_(module.A_log)
             else:
@@ -2096,7 +1936,6 @@ class Glm5NextPreTrainedModel(PreTrainedModel):
 
 
 # Do not inherit from DSv4 as it messes modular prefixes up for the PreTrainedModel
-@auto_docstring
 class Glm5NextTextModel(Glm5NextPreTrainedModel):
     config: Glm5NextTextConfig
 
@@ -2112,12 +1951,10 @@ class Glm5NextTextModel(Glm5NextPreTrainedModel):
         self.norm = Glm5NextTextRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.gradient_checkpointing = False
         self.hc_head = Glm5NextTextHyperHead()
-        # Initialize weights and apply final processing
         self.post_init()
 
     @merge_with_config_defaults
     @capture_outputs
-    @auto_docstring
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
@@ -2193,9 +2030,8 @@ class Glm5NextVisionMLP(nn.Module):
         self.up_proj = nn.Linear(self.hidden_size, self.intermediate_size, bias=bias)
         self.down_proj = nn.Linear(self.intermediate_size, self.hidden_size, bias=bias)
         self.swiglu_limit = config.swiglu_limit
-        # NOTE: bounds rebuilt in forward() for the same reason as
-        # Glm5NextTextMLP -- non-persistent buffers come back as
-        # uninitialized memory after meta-device loading on some devices.
+        # NOTE: bounds rebuilt in forward() for the same reason as the text MLP
+        # (uninitialized non-persistent buffers after meta-device loading).
 
     def forward(self, hidden_state):
         gate_up = torch.cat([self.gate_proj.weight, self.up_proj.weight], dim=0)
@@ -2206,8 +2042,7 @@ class Glm5NextVisionMLP(nn.Module):
         min_bound = torch.cat([gate_up.new_full((d,), float("-inf")), gate_up.new_full((d,), -limit)])
         max_bound = gate_up.new_full((2 * d,), limit)
         gate_up = torch.clamp(gate_up, min=min_bound, max=max_bound)
-        # swiglu() is npu_swiglu on NPU and eager silu(x1) * x2 off it -- same
-        # dispatch Glm5NextTextMLP uses, so the two MLPs stay in step.
+        # swiglu() follows the same NPU/eager dispatch as Glm5NextTextMLP.
         return self.down_proj(swiglu(gate_up, dim=-1))
 
 
@@ -2234,12 +2069,9 @@ class Glm5NextVisionPatchMerger(nn.Module):
         return self.down_proj(self.act_fn(gate) * up)
 
 
-# @use_kernel_forward_from_hub("RMSNorm")
 class Glm5NextRMSNorm(nn.Module):
     def __init__(self, hidden_size, eps: float = 1e-6) -> None:
-        """
-        Glm5NextRMSNorm is equivalent to T5LayerNorm
-        """
+        """Equivalent to T5LayerNorm."""
         super().__init__()
         self.weight = nn.Parameter(torch.ones(hidden_size))
         self.variance_epsilon = eps
@@ -2370,7 +2202,6 @@ class Glm5NextVisionBlock(GradientCheckpointingLayer):
         self.attn = Glm5NextVisionAttention(config)
         self.mlp = Glm5NextVisionMLP(config, bias=config.attention_bias)
 
-    @auto_docstring
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -2378,10 +2209,7 @@ class Glm5NextVisionBlock(GradientCheckpointingLayer):
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
         **kwargs,
     ) -> torch.Tensor:
-        r"""
-        cu_seqlens (`torch.Tensor`):
-            Cumulative sequence lengths used for packed variable-length attention in Flash Attention kernels.
-        """
+        r"""cu_seqlens: cumulative sequence lengths for packed variable-length attention kernels."""
         hidden_states = hidden_states + self.attn(
             self.norm1(hidden_states),
             cu_seqlens=cu_seqlens,
@@ -2424,7 +2252,6 @@ class Glm5NextVisionPatchEmbed(nn.Module):
         return hidden_states
 
 
-@auto_docstring
 class Glm5NextVisionModel(Glm5NextPreTrainedModel):
     config: Glm5NextVisionConfig
     input_modalities = ("image", "video")
@@ -2472,21 +2299,16 @@ class Glm5NextVisionModel(Glm5NextPreTrainedModel):
 
     @merge_with_config_defaults
     @capture_outputs
-    @auto_docstring
     def forward(
         self,
         hidden_states: torch.Tensor,
         grid_thw: torch.Tensor,
         **kwargs,
     ) -> torch.Tensor:
-        r"""
-        hidden_states (`torch.Tensor` of shape `(seq_len, hidden_size)`):
-            The final hidden states of the model.
-        grid_thw (`torch.Tensor` of shape `(num_images_or_videos, 3)`):
-            The temporal, height and width of feature shape of each image in LLM.
+        r"""Run the vision tower.
 
-        Returns:
-            `torch.Tensor`: hidden_states.
+        `hidden_states` is `(seq_len, hidden_size)`; `grid_thw` is `(num_images_or_videos, 3)`
+        with the temporal, height and width of each image in the LLM. Returns `hidden_states`.
         """
         position_ids = get_vision_position_ids(grid_thw, self.spatial_merge_size, kwargs=kwargs)
         cu_seqlens, max_seqlen = get_vision_attention_seqlens(grid_thw, self.config, kwargs=kwargs)
@@ -2519,7 +2341,6 @@ class Glm5NextVisionModel(Glm5NextPreTrainedModel):
         )
 
 
-@auto_docstring
 class Glm5NextModel(Glm5NextPreTrainedModel):
     base_model_prefix = "model"
     # Reference: fix gemma3 grad acc #37208
@@ -2531,23 +2352,19 @@ class Glm5NextModel(Glm5NextPreTrainedModel):
         self.visual = Glm5NextVisionModel._from_config(config.vision_config)
         self.language_model = Glm5NextTextModel._from_config(config.text_config)
 
-        # Initialize weights and apply final processing
         self.post_init()
 
     @accepts_precomputed_kwargs(modality="video")
     @can_return_tuple
-    @auto_docstring
     def get_video_features(
         self,
         pixel_values_videos: torch.FloatTensor,
         video_grid_thw: torch.LongTensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | BaseModelOutputWithPast:
-        # Same as in `Glm46V`
-        # reshape video_grid_thw -> [b, 3] -> [1, h, w] * frames
+        # Same as Glm46V: reshape video_grid_thw -> [b, 3] -> [1, h, w] * frames
         t = video_grid_thw[:, 0]
         hw = video_grid_thw[:, 1:]
-        # repeat each (h,w) row `t` times
         flattened_hw = torch.repeat_interleave(hw, t, dim=0)
         prefix_ones = video_grid_thw.new_ones(flattened_hw.shape[0], 1)
         flattened_video_grid_thw = torch.cat([prefix_ones, flattened_hw], dim=1)
@@ -2560,7 +2377,6 @@ class Glm5NextModel(Glm5NextPreTrainedModel):
 
     @accepts_precomputed_kwargs(modality="image")
     @can_return_tuple
-    @auto_docstring
     def get_image_features(
         self,
         pixel_values: torch.FloatTensor,
@@ -2582,10 +2398,7 @@ class Glm5NextModel(Glm5NextPreTrainedModel):
         image_features: torch.FloatTensor | None = None,
         video_features: torch.FloatTensor | None = None,
     ):
-        """
-        Obtains multimodal placeholder mask from `input_ids` or `inputs_embeds`, and checks that the placeholder token count is
-        equal to the length of multimodal features. If the lengths are different, an error is raised.
-        """
+        """Build the multimodal placeholder masks and check token/feature counts match."""
         if input_ids is None:
             special_mm_mask = inputs_embeds == self.get_input_embeddings()(
                 torch.full((), self.config.image_token_id, dtype=torch.long, device=inputs_embeds.device)
@@ -2628,7 +2441,6 @@ class Glm5NextModel(Glm5NextPreTrainedModel):
         return special_image_mask, special_video_mask
 
     @can_return_tuple
-    @auto_docstring
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
@@ -2643,14 +2455,14 @@ class Glm5NextModel(Glm5NextPreTrainedModel):
         video_grid_thw: torch.LongTensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | BaseModelOutputWithPast:
-        from fsdp_turbo.distributed.context_parallel.ulysses.utils import get_ulysses_context
+        from .context_parallel import get_cp_context
 
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
 
-        ulysses_group, _, ulysses_size = get_ulysses_context()
-        if ulysses_size > 1 and (past_key_values is not None or use_cache):
-            raise ValueError("Post-fusion Ulysses CP for GLM-5.3-Flash does not support cache inputs.")
+        cp_group, _, cp_size = get_cp_context()
+        if cp_size > 1 and (past_key_values is not None or use_cache):
+            raise ValueError("Post-fusion context parallelism for GLM-5.3-Flash does not support cache inputs.")
 
         if pixel_values is not None:
             image_embeds = self.get_image_features(pixel_values, image_grid_thw, **kwargs).pooler_output
@@ -2675,13 +2487,9 @@ class Glm5NextModel(Glm5NextPreTrainedModel):
             )
             inputs_embeds = inputs_embeds.masked_scatter(video_mask, video_embeds)
 
-        # Under Ulysses CP the vision tower and multimodal fusion above ran on
-        # the complete sequence (replicated on every CP rank); shard the fused
-        # token sequence before entering the language model. GLM-5.3 text uses
-        # NoPE (no rotary) and plain arange positions, but the DSA indexer
-        # depends on them: materialise the GLOBAL position ids before sharding
-        # so each shard keeps its global values.
-        if ulysses_size > 1:
+        # Under CP the vision tower ran on the full sequence; shard the fused tokens
+        # before the LM, but materialise GLOBAL position ids first (the indexer needs them).
+        if cp_size > 1:
             from fsdp_turbo.distributed.context_parallel.batch import shard_fused_sequence_inputs
 
             if position_ids is None:
@@ -2690,7 +2498,7 @@ class Glm5NextModel(Glm5NextPreTrainedModel):
                 inputs_embeds=inputs_embeds,
                 position_ids=position_ids,
                 attention_mask=attention_mask,
-                group=ulysses_group,
+                group=cp_group,
             )
 
         outputs = self.language_model(
@@ -2699,11 +2507,10 @@ class Glm5NextModel(Glm5NextPreTrainedModel):
             attention_mask=attention_mask,
             past_key_values=past_key_values,
             inputs_embeds=inputs_embeds,
-            use_cache=False if ulysses_size > 1 else use_cache,
+            use_cache=False if cp_size > 1 else use_cache,
             **kwargs,
         )
 
-        # Only change is the output type to Moe
         return MoeModelOutputWithPast(
             last_hidden_state=outputs.last_hidden_state,
             past_key_values=outputs.past_key_values,
@@ -2719,24 +2526,13 @@ def load_balancing_loss_func(
     top_k=2,
     attention_mask: torch.Tensor | None = None,
 ) -> torch.Tensor | int:
-    r"""
-    Computes auxiliary load balancing loss as in Switch Transformer - implemented in Pytorch.
-
-    function presented in equations (4) - (6) of the paper. It aims at penalizing cases where the routing between
-    experts is too unbalanced.
+    r"""Auxiliary Switch-Transformer load-balancing loss (paper eq. (4)-(6)).
 
     Args:
-        gate_logits:
-            Logits from the `gate`, should be a tuple of model.config.num_hidden_layers tensors of
-            shape [batch_size X sequence_length, num_experts].
-        num_experts:
-            Number of experts
-        top_k:
-            The number of experts to route per-token, can be also interpreted as the `top-k` routing
-            parameter.
-        attention_mask (`torch.Tensor`, *optional*):
-            The attention_mask used in forward function
-            shape [batch_size X sequence_length] if not None.
+        gate_logits: tuple with one entry per hidden layer, each `[batch_size X sequence_length, num_experts]`.
+        num_experts: Number of experts.
+        top_k: The number of experts to route per-token.
+        attention_mask: Optional `[batch_size X sequence_length]` mask.
 
     Returns:
         The auxiliary loss.
@@ -2754,16 +2550,14 @@ def load_balancing_loss_func(
     expert_mask = torch.nn.functional.one_hot(selected_experts, num_experts)
 
     if attention_mask is None:
-        # Compute the percentage of tokens routed to each experts
         tokens_per_expert = torch.mean(expert_mask.float(), dim=0)
 
-        # Compute the average probability of routing to these experts
         router_prob_per_expert = torch.mean(routing_weights, dim=0)
     else:
         batch_size, sequence_length = attention_mask.shape
         num_hidden_layers = concatenated_gate_logits.shape[0] // (batch_size * sequence_length)
 
-        # Compute the mask that masks all padding tokens as 0 with the same shape of expert_mask
+        # Mask padding tokens as 0 with the same shape of expert_mask
         expert_attention_mask = (
             attention_mask[None, :, :, None, None]
             .expand((num_hidden_layers, batch_size, sequence_length, top_k, num_experts))
@@ -2771,12 +2565,11 @@ def load_balancing_loss_func(
             .to(compute_device)
         )
 
-        # Compute the percentage of tokens routed to each experts
         tokens_per_expert = torch.sum(expert_mask.float() * expert_attention_mask, dim=0) / torch.sum(
             expert_attention_mask, dim=0
         )
 
-        # Compute the mask that masks all padding tokens as 0 with the same shape of tokens_per_expert
+        # Mask padding tokens as 0 with the same shape of tokens_per_expert
         router_per_expert_attention_mask = (
             attention_mask[None, :, :, None]
             .expand((num_hidden_layers, batch_size, sequence_length, num_experts))
@@ -2784,7 +2577,6 @@ def load_balancing_loss_func(
             .to(compute_device)
         )
 
-        # Compute the average probability of routing to these experts
         router_prob_per_expert = torch.sum(routing_weights * router_per_expert_attention_mask, dim=0) / torch.sum(
             router_per_expert_attention_mask, dim=0
         )
@@ -2793,7 +2585,6 @@ def load_balancing_loss_func(
     return overall_loss * num_experts
 
 
-@auto_docstring
 class Glm5NextForConditionalGeneration(Glm5NextPreTrainedModel, GenerationMixin):
     """
     Main Glm5Next conditional generation class.
@@ -2802,18 +2593,12 @@ class Glm5NextForConditionalGeneration(Glm5NextPreTrainedModel, GenerationMixin)
     _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
     # Reference: fix gemma3 grad acc #37208
     accepts_loss_kwargs = False
-    # The upstream (zai-org) checkpoint uses a flat text layout ("model.layers.N.*",
-    # "model.embed_tokens", "model.norm", "visual.*") while this implementation
-    # nests the text stack under "model.language_model.*". Without the rewrite
-    # below, EVERY checkpoint key mismatches: the quantizer pre-creates fp8
-    # params for converted modules that then all end up as missing keys and the
-    # initializer crashes on normal_ for Float8_e4m3fn. load_pretrained applies
-    # these regexes on the checkpoint side at load time; save_pretrained applies
-    # the inverse mapping, so saved checkpoints stay in the upstream layout.
+    # Upstream checkpoints use a flat text layout; this implementation nests it under
+    # "model.language_model.*" (the quantizer pre-creates fp8 params that crash the
+    # initializer). Saving inverts the rewrite.
     _checkpoint_conversion_mapping = {
-        # Hyper-connections FIRST: their keys also start with "model.layers." and
-        # would otherwise already be rewritten by the generic prefix entry below
-        # (the mapping entries are applied as a sequential re.sub chain).
+        # Hyper-connections FIRST: the generic prefix entry below would already rewrite
+        # their "model.layers." keys (sequential re.sub chain).
         r"^model\.layers\.(\d+)\.hc_attn_fn\.": r"model.language_model.layers.\1.attn_hc.fn.",
         r"^model\.layers\.(\d+)\.hc_attn_base\.": r"model.language_model.layers.\1.attn_hc.base.",
         r"^model\.layers\.(\d+)\.hc_attn_scale\.": r"model.language_model.layers.\1.attn_hc.scale.",
@@ -2839,7 +2624,6 @@ class Glm5NextForConditionalGeneration(Glm5NextPreTrainedModel, GenerationMixin)
 
         self.post_init()
 
-    @auto_docstring
     def get_video_features(
         self,
         pixel_values_videos: torch.FloatTensor,
@@ -2852,7 +2636,6 @@ class Glm5NextForConditionalGeneration(Glm5NextPreTrainedModel, GenerationMixin)
         """
         return self.model.get_video_features(pixel_values_videos, video_grid_thw, **kwargs)
 
-    @auto_docstring
     def get_image_features(
         self,
         pixel_values: torch.FloatTensor,
@@ -2867,41 +2650,33 @@ class Glm5NextForConditionalGeneration(Glm5NextPreTrainedModel, GenerationMixin)
 
     @staticmethod
     def overwrite_transformer_config(transformer_config, model_args, feature_args):
-        # chunkloss
         transformer_config.text_config.enable_chunk_loss = getattr(feature_args, "enable_chunk_loss", False)
         transformer_config.text_config.enable_dynamic_chunk_loss = getattr(
             feature_args, "enable_dynamic_chunk_loss", False
         )
-        # kda impl
         kda_implementation = getattr(model_args, "kda_implementation", "eager").lower().strip()
         if kda_implementation not in IMPL_FOR_KDA:
             raise ValueError(f"Invalid kda_implementation='{kda_implementation}'. Must be one of: {IMPL_FOR_KDA}.")
         transformer_config.text_config.kda_implementation = kda_implementation
-        # conv1d impl
         causal_conv1d_implementation = getattr(model_args, "causal_conv1d_implementation", IMPL_EAGER).lower().strip()
         if causal_conv1d_implementation not in IMPL_FOR_CAUSAL_CONV:
             raise ValueError(
                 f"Invalid causal_conv1d_implementation='{causal_conv1d_implementation}'. Must be one of: {IMPL_FOR_CAUSAL_CONV}."
             )
         transformer_config.text_config.causal_conv1d_implementation = causal_conv1d_implementation
-        # dsa impl
         dsa_implementation = getattr(model_args, "dsa_implementation", IMPL_DENSE).lower().strip()
         if dsa_implementation not in IMPL_FOR_DSA:
             raise ValueError(f"Invalid dsa_implementation='{dsa_implementation}'. Must be one of: {IMPL_FOR_DSA}.")
         transformer_config.text_config.dsa_implementation = dsa_implementation
-        # indexer impl
         indexer_implementation = getattr(model_args, "indexer_implementation", IMPL_EAGER).lower().strip()
         if indexer_implementation not in IMPL_FOR_INDEXER:
             raise ValueError(
                 f"Invalid indexer_implementation='{indexer_implementation}'. Must be one of: {IMPL_FOR_INDEXER}."
             )
         transformer_config.text_config.indexer_implementation = indexer_implementation
-        # transformer_config.vision_config._attn_implementation = "flash_attention_2"
-        # transformer_config.text_config._attn_implementation = getattr(model_args, "attn_implementation", "sdpa")
         return transformer_config
 
     @can_return_tuple
-    @auto_docstring
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
@@ -2974,12 +2749,8 @@ class Glm5NextForConditionalGeneration(Glm5NextPreTrainedModel, GenerationMixin)
         hidden_states = outputs.last_hidden_state
         slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
         if getattr(self, "enable_chunk_loss", False):
-            # Chunked lm_head loss (avoids materializing [B, S, vocab] logits),
-            # following the Kimi K3 chunk-loss adaptation. Requires
-            # logits_to_keep == 0 (training). Works with Ulysses CP too: the
-            # combined path below is mathematically equal to the CP loss
-            # patches (context_parallel/loss.py), with the per-token CE
-            # computed in chunks through lm_head.
+            # Chunked lm_head loss (no [B, S, vocab] logits); requires logits_to_keep == 0.
+            # Works with CP too: equal to the CP loss patches with per-chunk CE through lm_head.
             if labels is None:
                 raise ValueError("labels must be provided when chunk loss is enabled")
             cp_group = None
@@ -2995,12 +2766,8 @@ class Glm5NextForConditionalGeneration(Glm5NextPreTrainedModel, GenerationMixin)
             chunk_size = int(getattr(self, "chunk_size", 1024))
             chunk_hidden = hidden_states[:, slice_indices, :]
             if cp_group is not None:
-                # Chunk loss + CP: labels are shifted globally, padded with
-                # ignore_index and split to the local hidden shard (same
-                # alignment as cp_compute_lm_loss); per-chunk CE sums
-                # accumulate to the local sum; the CP all-reduce carries the
-                # backward world-size compensation; the all-reduced global
-                # token count normalizes to the global mean.
+                # Chunk loss + CP: labels shifted globally and split like cp_compute_lm_loss;
+                # per-chunk CE sums accumulate locally, then the CP all-reduce and global token count normalize.
                 from fsdp_turbo.distributed.context_parallel.batch import (
                     pad_tensor_to_group,
                     split_tensor_to_group,
@@ -3047,9 +2814,7 @@ class Glm5NextForConditionalGeneration(Glm5NextPreTrainedModel, GenerationMixin)
                 torch.distributed.all_reduce(global_count, group=cp_group)
                 loss = total_loss_sum / global_count.clamp_min(1)
             else:
-                # Full-sequence path: shift externally, normalize every chunk
-                # by the global valid-token count so the accumulated loss
-                # equals the regular mean cross-entropy.
+                # Full-sequence path: shift externally; the global valid-token count keeps the mean CE.
                 shift_hidden_states = chunk_hidden[..., :-1, :].contiguous()
                 shift_labels = labels[..., 1:].contiguous()
                 if attention_mask is not None:
@@ -3093,9 +2858,8 @@ class Glm5NextForConditionalGeneration(Glm5NextPreTrainedModel, GenerationMixin)
             if labels is not None:
                 loss += self.router_aux_loss_coef * aux_loss.to(loss.device)  # make sure to reside in the same device
 
-        # NOTE: context-parallel loss synchronisation is handled by fsdp_turbo's
-        # cp_plan loss_function_patches mechanism instead of an in-forward
-        # gather (no local gather_forward_split_backward equivalent).
+        # NOTE: CP loss sync goes through cp_plan loss_function_patches, not an
+        # in-forward gather.
 
         return MoeCausalLMOutputWithPast(
             loss=loss,
@@ -3112,17 +2876,11 @@ class Glm5NextForConditionalGeneration(Glm5NextPreTrainedModel, GenerationMixin)
         input_ids: torch.LongTensor | None,
         inputs_embeds: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """
-        Get the number of images and videos for each sample to calculate the separation length of the sample tensor.
-        These parameters are not passed through the processor to avoid unpredictable impacts from interface modifications.
+        """Count images and videos per sample to split the visual tensors.
 
-        Args:
-            input_ids (`torch.LongTensor` of shape `(batch_size, sequence_length)`):
-                Indices of input sequence tokens in the vocabulary.
-
-        Returns:
-            image_nums (`torch.LongTensor` of shape `(batch_size, num_images_sample)`)
-            video_nums (`torch.LongTensor` of shape `(batch_size, num_videos_sample)`)
+        Kept out of the processor interface to avoid unpredictable changes; returns
+        `image_nums` / `video_nums` of shape `(batch_size, num_images_sample)` /
+        `(batch_size, num_videos_sample)`.
         """
 
         if inputs_embeds is not None:
@@ -3149,15 +2907,12 @@ class Glm5NextForConditionalGeneration(Glm5NextPreTrainedModel, GenerationMixin)
             is_video_start = input_ids == self.config.video_start_token_id
             is_video_end = input_ids == self.config.video_end_token_id
 
-        # Cumulative sum to track if we're inside a video span
-        # We'll assume well-formed video tags (i.e. matching starts and ends)
+        # Assume well-formed video tags; cumsum tracks whether we are inside a video span
         video_level = torch.cumsum(is_video_start.int() - is_video_end.int(), dim=1)
         inside_video = video_level > 0  # shape (batch_size, seq_length)
 
-        # Mask out image tokens that are inside video spans
         standalone_images = is_image & (~inside_video)
 
-        # Count per batch
         image_counts = standalone_images.sum(dim=1)
         video_counts = is_video_start.sum(dim=1)
 
@@ -3170,10 +2925,8 @@ class Glm5NextForConditionalGeneration(Glm5NextPreTrainedModel, GenerationMixin)
         input_ids: torch.LongTensor | None = None,
         **model_kwargs,
     ) -> tuple[torch.LongTensor, dict[str, Any]]:
-        # Overwritten -- Support for expanding tensors without a batch size dimension
-        # e.g., pixel_values, image_grid_thw, pixel_values_videos, video_grid_thw, second_per_grid_t
-        # pixel_values.shape[0] is sum(seqlen_images for samples)
-        # image_grid_thw.shape[0] is sum(num_images for samples)
+        # Overwritten: visual tensors have no batch dim -- pixel_values.shape[0] is
+        # sum(seqlen_images) and image_grid_thw.shape[0] is sum(num_images) over samples.
 
         if expand_size == 1:
             return input_ids, model_kwargs
@@ -3195,15 +2948,12 @@ class Glm5NextForConditionalGeneration(Glm5NextPreTrainedModel, GenerationMixin)
 
             for key in dict_to_expand:
                 if key == "pixel_values":
-                    # split images into samples
                     samples = torch.split(image_grid_thw, list(image_nums))
-                    # compute the sequence length of images for each sample
                     lengths = [torch.prod(sample, dim=1).sum() for sample in samples]
                     dict_to_expand[key] = _repeat_interleave_samples(
                         dict_to_expand[key], lengths=lengths, repeat_times=expand_size
                     )
                 elif key == "image_grid_thw":
-                    # get the num of images for each sample
                     lengths = list(image_nums)
                     dict_to_expand[key] = _repeat_interleave_samples(
                         dict_to_expand[key], lengths=lengths, repeat_times=expand_size
@@ -3253,10 +3003,8 @@ class Glm5NextForConditionalGeneration(Glm5NextPreTrainedModel, GenerationMixin)
 
     @staticmethod
     def create_masks_for_generate(config, inputs_embeds, attention_mask, past_key_values, **_):
-        # We only use the base 2D mask as the indexer is reliant on the padding, not the expanded masks.
-        # I.e. 4D masks are built afterwards after subsets have been selected in the indexer.
-        # Linear attention can reuse the mask as is, making the layer type difference only
-        # necessary for the cache.
+        # Only the base 2D mask: the indexer needs padding, not expanded masks; 4D
+        # masks are built after the indexer selects subsets. Linear attention reuses it.
         attention_mask = create_recurrent_attention_mask(
             config=config.get_text_config(),
             inputs_embeds=inputs_embeds,

@@ -1,6 +1,6 @@
 # 上下文并行
 
-FSDPTurbo支持Ulysses、KV AllGather等上下文并行（Context Parallel，CP），将序列维切分到多个设备，支持超长序列训练。Kimi K3还支持KCP与Hybrid P2P。
+FSDPTurbo支持Ulysses、KV AllGather等上下文并行（Context Parallel，CP），将序列维切分到多个设备，支持超长序列训练。Kimi K3还支持KCP与Hybrid P2P；对带有线性注意力（KDA）层的混合模型（如GLM-5.3-Flash），KDA层可走KCP，两类注意力共用同一个CP域。
 
 ## 配置方法
 
@@ -30,12 +30,13 @@ distributed:
 | 参数 | 说明 |
 |---|---|
 | `ulysses_parallel_size` | Ulysses上下文并行度 |
+| `kcp_parallel_size` | KCP状态并行度；大于1时KDA层走KCP，MLA/DSA层在该CP组上走KV-AllGather + 矩阵吸收。与`ulysses_parallel_size`描述同一个CP域，但二者互斥，不能同时大于1 |
 | `kv_allgather_parallel_size` | KV AllGather上下文并行度 |
-| `kcp_parallel_size` | KCP状态并行度，默认1 |
 | `kda_p2p_parallel_size` | Hybrid P2P的KDA P2P并行度（K），默认1 |
 | `kda_backend` | Kimi K3的KDA后端：`kcp`（默认）或`hybrid_p2p` |
 | `mla_backend` | Hybrid P2P的MLA后端：`ulysses`（默认）或`kv_allgather` |
-| `ulysses_function_patches` | 注意力函数替换列表：`target_functions`指定被替换函数（全限定名），`type`指定替换类型（`full_attention`、`gated_delta_net`等，也支持Callable自定义注意力）。模型已内置Ulysses forward时显式设为`[]`（如GLM-5.3-Flash）；其他模型在`ulysses_parallel_size > 1`时须配置对应替换 |
+| `ulysses_function_patches` | 注意力函数替换列表：`target_functions`指定被替换函数（全限定名），`type`指定替换类型（`full_attention`、`gated_delta_net`等，也支持Callable自定义注意力）。显式设为`[]`表示模型自管理Ulysses forward（如GLM-5.3-Flash，无需替换）；模型已内置Ulysses forward时同样显式设为`[]`，其他模型在`ulysses_parallel_size > 1`时须配置对应替换，未设置该键时配置校验报错 |
+| `kcp_function_patches` | KCP场景的替换列表，`type`额外支持`kda`（状态并行KDA forward）。显式设为`[]`表示模型自管理KCP forward；未设置该键且`kcp_parallel_size > 1`时配置校验报错 |
 | `kv_allgather_function_patches` | KV AllGather场景的函数替换 |
 | `loss_function_patches` | 损失函数替换（如`causal_lm_loss`），保证CP切分后loss正确同步 |
 | `qsa_cp_query_chunk_size` | Qwen3.8 QSA在CP下的query分块大小；`null`使用模型默认值128 |
@@ -53,6 +54,18 @@ module_patches:
 ```
 
 FSDPTurbo已为部分主流模型提供替换实现（见`fsdp_turbo/models/`）。
+
+## KCP与Ulysses的关系
+
+二者描述同一个CP域，序列仍沿一条轴切分，由不同类型的层各自选择分解方式；互斥，同时大于1时配置校验报错。
+
+- **MLA/DSA走KCP**：KV-AllGather + 矩阵吸收。序列保持连续分片，每层只all-gather压缩KV latent（`kv_lora_rank`），把`W_UK`/`W_UV`折进query后只对本rank的因果前缀做一次稀疏注意力，query与输出不通信；要求`dsa_implementation: "sfa"`，dense路径无法吸收，回退Ulysses。
+- **KDA走KCP**：每rank保留全部head与本地分片，短卷积halo与delta-rule递推状态由kernel跨rank传递，不做head/sequence交换。
+- **仅Ulysses**：两类层都走head/sequence all-to-all，KDA每rank持有完整序列；AscendC融合反向上限为1024个64-token chunk（约64k token），超出回退Triton反向。
+
+混合模型（如GLM-5.3-Flash）只需设置`kcp_parallel_size`，MLA与KDA在同一CP组上各走各的分解，无需额外patch；forward已内置于模型类时，把`ulysses_function_patches`与`kcp_function_patches`显式设为`[]`。
+
+KV-AllGather路径的额外约束：每个rank的本地序列长度须为`index_kpool`（默认16）的整数倍，切分前把融合序列pad到`cp_size * index_kpool`，标签由`cp_compute_lm_loss`对齐；`data.batch_size`必须为1，不支持cache、左侧padding与`chunk_batch`；连续分片下rank越大因果前缀越长，indexer评分量最坏约为平均值的2倍。
 
 ## Kimi K3
 
@@ -157,14 +170,13 @@ A5的BSND CP还可开启`use_fused_compressor`、`use_fused_mhc`、`use_fused_cl
 
 ## 注意事项
 
-- **序列长度对齐**：`max_seq_length`应能被`ulysses_parallel_size`整除，避免序列切分时出现不等长片段。
+- **序列长度对齐**：`max_seq_length`应能被CP度整除（`ulysses_parallel_size`与`kcp_parallel_size`中大于1的那个），避免序列切分时出现不等长片段。
 - **DeepSeek-V4 compressor CP 单轴限制**：使用`compressor_full_attention`或`compressor_full_attention_transposed`时，`kv_allgather_parallel_size`和`ulysses_parallel_size`仅允许一个大于1，另一个必须为1；双轴同时启用会在配置阶段报错。DeepSeek-V4 attention 的 mask/compressor/attention 语义位于 `fsdp_turbo/models/deepseek/deepseek_v4/context_parallel.py`；CP 通信侧通过 `fsdp_turbo/distributed/context_parallel/patch.py` 中的通用 capability installer 接入，通用 CP attention wrapper 不直接承载模型实现。若启用了该计划但模型中没有 Transformers `DeepseekV4Attention`，初始化会显式报错。KCP 暂不支持该 DeepSeek-V4 compressor attention 适配，配置阶段会拒绝该组合。
 - **数据加载**：CP不改变数据加载方式，仍由各DP rank加载完整样本，序列切分在模型forward内完成。
-- **Qwen3.8 CP及Kimi K3 Ulysses/KCP支持Chunk Loss**：CP下可同时设置`memory.chunk_loss: true`，此时损失走`cp_chunk_lm_loss`分块路径，不物化`[local_seq, vocab]`全量logits（1M序列、CP=8、vocab≈160k时约200 GiB/rank，分块后降至~2 GiB），详见[分块损失计算](./chunk_loss.md)。
+- **Qwen3.8和Kimi K3的Chunk Loss均支持CP**：CP下可同时设置`memory.chunk_loss: true`，Kimi K3此时损失走`cp_chunk_lm_loss`分块路径，不物化`[local_seq, vocab]`全量logits（1M序列、CP=8、vocab≈160k时约200 GiB/rank，分块后降至~2 GiB）。模型forward自带CP chunk loss路径的模型（如GLM-5.3-Flash）无需额外开关，该能力由模型代码决定，详见[分块损失计算](./chunk_loss.md)。
 - **与微批次切分互斥**：开启CP后不能同时配置`memory.chunk_batch`，启动时会显式报错拒绝该组合，详见[微批次切分](./chunk_batch.md)。
 - **典型长序列配置**：对于32k+ 长序列训练，建议`ulysses_parallel_size=2~4`，配合重计算与FSDP2使用。
-- **KCP**：`kcp_parallel_size>1`启用（与Ulysses互斥）；MLA走Ulysses all-to-all，KDA跨rank传递递推状态，详见Kimi K3示例README。
-- **KCP**：`kcp_parallel_size>1`启用（与Ulysses互斥）；MLA走Ulysses all-to-all，KDA跨rank传递递推状态，详见Kimi K3示例README。
+- **KCP**：`kcp_parallel_size>1`启用（与Ulysses互斥）；KDA跨rank传递递推状态，MLA/DSA在支持吸收的模型上走KV-AllGather（需`dsa_implementation: "sfa"`），dense等无法吸收时回退Ulysses，详见上文与Kimi K3示例README。
 
 ## DeepSeek-V4.1 packed-TND上下文并行
 
