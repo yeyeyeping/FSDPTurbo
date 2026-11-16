@@ -1,4 +1,30 @@
+# Copyright (c) 2023 DeepSeek
 # Copyright (c) 2026, Huawei Technologies Co., Ltd. All rights reserved.
+# FSDPTurbo modifications are covered by the repository's Apache-2.0 license.
+#
+# Adapted from DeepSeek-V4.1-Flash inference/model.py, revision
+# dba1be0a40aa45a94ad051997016db3960a90277. The upstream portions retain
+# the following license:
+#
+# MIT License
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
 """Configuration fields for the DeepSeek-V4.1 reference architecture."""
 
 from dataclasses import dataclass, field
@@ -83,8 +109,8 @@ class ModelArgs:
     use_tnd_vision_flash_attn: bool = False
     # Use CANN InplacePartialRotaryMul/Grad for the large per-layer q/o RoPE.
     use_fused_partial_rotary: bool = False
-    # Run the Engram wkv gating through the fused PyPTO-Pro kernels (NPU).
-    use_fused_engram: bool = False
+    # Select reference, PyPTO-Pro or TileKernels Engram gating.
+    engram_gate_impl: Literal["eager", "pypto", "tilekernels"] = "eager"
     lightning_indexer_page_size: int = 128
     # candidate pre-filtering: candidate_source_layer < 0 turns it off and the other two are unused
     candidate_source_layer: int = -1

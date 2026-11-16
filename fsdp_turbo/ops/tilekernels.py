@@ -18,3 +18,26 @@ def tilekernels_mhc_post(
     Unsupported NPU inputs or missing dependencies fail explicitly.
     """
     return dispatch_op("tilekernels_mhc_post", x, residual, post, comb, device_type=residual.device.type)
+
+
+def tilekernels_engram_gate(
+    hidden: torch.Tensor,
+    kv: torch.Tensor,
+    query_weight: torch.Tensor,
+    key_weight: torch.Tensor,
+    eps: float,
+    clamp_value: float,
+    token_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Run TileKernels Engram residual gating over precomputed packed KV."""
+    return dispatch_op(
+        "tilekernels_engram_gate",
+        hidden,
+        kv,
+        query_weight,
+        key_weight,
+        eps,
+        clamp_value,
+        token_mask,
+        device_type=hidden.device.type,
+    )

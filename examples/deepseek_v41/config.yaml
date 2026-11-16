@@ -2,11 +2,6 @@
 # Paths are relative to the launch directory; adjust them for your environment.
 
 model:
-  # Enable TileKernels mHC post without shape routing.
-  tilekernels:
-    tilekernels_mhc_post: false
-    # Future operator switches belong here, after separate validation.
-
   model_name_or_path: "./DSV41/models/DeepSeek-V4.1-Flash"
   config_path: "./model_config/config_8p_A5.json"
   tokenizer_name_or_path: "./DSV41/models/DeepSeek-V4.1-Flash"
@@ -20,7 +15,11 @@ model:
   use_fused_mhc: true
   use_triton_inplace_rope: true
   use_fused_vision_flash_attn: true
-  use_fused_engram: false
+  engram_gate_impl: eager  # eager, pypto, tilekernels
+  # Enable TileKernels mHC post without shape routing.
+  tilekernels:
+    tilekernels_mhc_post: false
+    # Future operator switches belong here, after separate validation.
 
 optimizer:
   optimizer_type: "AdamW"

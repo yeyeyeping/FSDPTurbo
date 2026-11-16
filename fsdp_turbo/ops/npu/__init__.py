@@ -3,6 +3,7 @@ import logging
 
 # Register the lazy adapter before imports of optional native libraries.
 from fsdp_turbo.ops.npu.tilekernels_mhc import tilekernels_mhc_post_npu
+from fsdp_turbo.ops.npu.tilekernels_engram import tilekernels_engram_gate_npu
 from fsdp_turbo.ops.npu.cce_loss import cce_loss_npu
 from fsdp_turbo.ops.npu.payload_quant import (
     dequant_fp8_blockwise_npu,
@@ -160,4 +161,5 @@ __all__ = [
     'flash_attention_npu',
     'rotary_mul_npu',
     'tilekernels_mhc_post_npu',
+    'tilekernels_engram_gate_npu',
 ]

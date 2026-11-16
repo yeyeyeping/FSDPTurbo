@@ -63,8 +63,8 @@ class ModelConfig:
     use_fused_vision_flash_attn: bool = False
     # Use CANN InplacePartialRotaryMul/Grad for the large per-layer q/o RoPE.
     use_fused_partial_rotary: bool = False
-    # Fuse the Engram n-gram memory gating via the PyPTO-Pro kernels on Ascend950DT.
-    use_fused_engram: bool = False
+    # Select the Engram gate backend; eager keeps the reference implementation.
+    engram_gate_impl: Literal["eager", "pypto", "tilekernels"] = "eager"
     # DeepSeek-V4.1 head projection precision; cross entropy remains FP32.
     head_compute_dtype: Literal["fp32", "bf16"] = "fp32"
     attn_implementation: str = 'eager'
@@ -74,7 +74,11 @@ class ModelConfig:
     mtp_loss_scaling_factor: float = 0.1
     use_fused_causal_conv1d: bool = False
     use_fused_gdn: bool = False
-    tilekernels: Dict[str, bool] = field(default_factory=lambda: {"tilekernels_mhc_post": False})
+    tilekernels: Dict[str, bool] = field(
+        default_factory=lambda: {
+            "tilekernels_mhc_post": False,
+        }
+    )
     # Perf-test switch: skip checkpoint reading, build the network on the
     # meta device and zero-fill per-rank shards after FSDP sharding. Values
     # are meaningless; keep False whenever real weights are needed.
@@ -674,13 +678,15 @@ class FSDPTurboConfig:
         ):
             raise ValueError("memory.mm_merge_chunk_tokens must be a non-negative integer.")
 
-    def validate_model_config(self):
+    def validate_model_config(self) -> None:
         """Validate model loading configuration."""
         if not isinstance(self.model.tilekernels, dict):
             raise ValueError("model.tilekernels must be a dict / YAML mapping.")
+        supported_tilekernels = {"tilekernels_mhc_post"}
         for name, enabled in self.model.tilekernels.items():
-            if name != "tilekernels_mhc_post":
-                raise ValueError(f"Unknown model.tilekernels key '{name}'; use tilekernels_mhc_post: true/false.")
+            if name not in supported_tilekernels:
+                supported = ", ".join(sorted(supported_tilekernels))
+                raise ValueError(f"Unknown model.tilekernels key '{name}'; supported keys: {supported}.")
             if not isinstance(enabled, bool):
                 raise ValueError(f"model.tilekernels.{name} must be a boolean.")
         if self.model.config_path is not None and (
@@ -697,6 +703,8 @@ class FSDPTurboConfig:
             raise ValueError("model.use_deepgemm_wo_a must be a boolean.")
         if not isinstance(self.model.use_fused_partial_rotary, bool):
             raise ValueError("model.use_fused_partial_rotary must be a boolean.")
+        if self.model.engram_gate_impl not in ("eager", "pypto", "tilekernels"):
+            raise ValueError("model.engram_gate_impl must be 'eager', 'pypto' or 'tilekernels'.")
         if self.model.head_compute_dtype not in ("fp32", "bf16"):
             raise ValueError("model.head_compute_dtype must be 'fp32' or 'bf16'.")
         if not isinstance(self.model.attn_implementation, str) or not self.model.attn_implementation:
@@ -1023,6 +1031,8 @@ class FSDPTurboConfig:
             and not qwen_embedded_cp
             and not self.distributed.cp_plan.tnd_enabled
         ):
+            if self.model.engram_gate_impl != "eager":
+                raise ValueError("Native KV-AllGather CP requires eager Engram gating.")
             if any(
                 (
                     self.distributed.cp_plan.ulysses_function_patches,
@@ -1056,7 +1066,8 @@ class FSDPTurboConfig:
                     self.model.use_fused_lightning_indexer,
                     self.model.use_fused_compressor,
                     self.model.use_fused_mhc,
-                    self.model.tilekernels.get("tilekernels_mhc_post", False),
+                    any(self.model.tilekernels.values()),
+                    self.model.engram_gate_impl != "eager",
                     self.model.use_fused_clipped_swiglu,
                     self.model.use_triton_inplace_rope,
                     self.model.use_deepgemm_wo_a,

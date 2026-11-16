@@ -438,7 +438,7 @@ def build_deepseek_v41_model(
     use_fused_vision_flash_attn: bool = False,
     use_tnd_vision_flash_attn: bool = False,
     use_fused_partial_rotary: bool = False,
-    use_fused_engram: bool = False,
+    engram_gate_impl: Literal["eager", "pypto", "tilekernels"] = "eager",
     head_compute_dtype: Literal["fp32", "bf16"] = "fp32",
     chunk_loss: bool = False,
     chunk_loss_size: int = 512,
@@ -453,6 +453,7 @@ def build_deepseek_v41_model(
     its DeepGEMM dependency is loaded on the first projection call.
     ``use_tnd_vision_flash_attn`` packs isolated images into one fused call.
     ``tilekernels`` supplies per-operator switches; None preserves model_args.
+    ``engram_gate_impl`` selects reference, PyPTO-Pro or TileKernels gating.
     """
     if model_args is None:
         model_args = build_deepseek_v41_model_args(config_path=config_path, model_name_or_path=model_name_or_path)
@@ -478,7 +479,7 @@ def build_deepseek_v41_model(
         use_fused_vision_flash_attn=use_fused_vision_flash_attn,
         use_tnd_vision_flash_attn=use_tnd_vision_flash_attn,
         use_fused_partial_rotary=use_fused_partial_rotary,
-        use_fused_engram=use_fused_engram,
+        engram_gate_impl=engram_gate_impl,
     )
     return _build_deepseek_v41_model(
         model_args,

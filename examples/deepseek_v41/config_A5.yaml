@@ -5,11 +5,6 @@
 
 # --- Model Configuration ---
 model:
-  # --- Optional TileKernels backend (independent from model fused operators) ---
-  tilekernels:
-    tilekernels_mhc_post: false
-    # Add future operator switches here after separate validation.
-
   model_name_or_path: "./DSV41/models/DeepSeek-V4.1-Flash"
   # Optional architecture JSON override; otherwise read model_name_or_path/config.json.
   config_path: "./model_config/config_8p_A5.json"
@@ -43,9 +38,13 @@ model:
   # cos/sin become bf16 (the operator needs the input dtype), ~0.6% relative
   # change against the fp32 complex path -- A/B the loss curve before enabling.
   use_fused_partial_rotary: false
-  # Fuse the Engram n-gram memory gating via the PyPTO-Pro kernels (Ascend950DT);
-  # falls back to eager torch when pypto_pro is unavailable.
-  use_fused_engram: false
+  # Select reference, PyPTO-Pro or TileKernels Engram gating.
+  # The pypto backend retains its eager fallback when pypto_pro is unavailable.
+  engram_gate_impl: eager  # eager, pypto, tilekernels
+  # --- Optional TileKernels backend (independent from model fused operators) ---
+  tilekernels:
+    tilekernels_mhc_post: false
+    # Add future operator switches here after separate validation.
 
 # --- Optimizer Configuration ---
 optimizer:

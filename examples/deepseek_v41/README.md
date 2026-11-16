@@ -17,6 +17,11 @@ Transformers `deepseek_v41` 建模模块。所需参考源码已固定复制到
 动态下载或加载模型 Python 文件。模型结构优先读取 `model.config_path`，未设置时读取
 `model.model_name_or_path/config.json`；tokenizer 从 `model.tokenizer_name_or_path` 读取。
 
+`model_args.py` 中的参考架构字段从上述官方 `inference/model.py` 拆分而来。
+该固定版本的[上游许可证](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/dba1be0a40aa45a94ad051997016db3960a90277/LICENSE)
+为 MIT，版权声明为 `Copyright (c) 2023 DeepSeek`；文件头保留上游版权及完整 MIT 许可文本。
+FSDPTurbo 新增的训练配置和后端选择等修改遵循本仓库的 Apache-2.0 许可证。
+
 语言模型适配代码按职责拆分在同一模型目录内：
 
 | 文件 | 职责 |
@@ -203,6 +208,7 @@ SparseFlashMla 路径时，设置 `FSDP_TURBO_CMP_MASK_MODE_WITHOUT_KV=3`；A5
 | LightningIndexerKLLoss 融合算子 | 设置 `model.track_indexer_kl_loss: true` 且 `model.indexer_loss_coeff > 0`，在日志步记录 `Indexer KL`。`model.use_fused_indexer_kl_loss` 控制 KL 标量计算：默认 `true`，优先使用融合算子，不支持时回退；设为 `false` 时使用输入设备上的 PyTorch 实现。指标按有效 query 取平均、跨层求和并乘以 `indexer_loss_coeff`，不参与梯度计算。 |
 | MhcPreSinkhornPremix/MhcPost 融合算子 | 可选；设置 `model.use_fused_mhc: true` |
 | TileKernels MhcPost | Ascend 950 可选；设置 `model.tilekernels.tilekernels_mhc_post: true`，仅替换 post；默认关闭 |
+| Engram Gate 后端 | `model.engram_gate_impl` 取 `eager`（默认）、`pypto` 或 `tilekernels`；TileKernels 在 Ascend 950 上保留查表与 WKV、仅替换 gate |
 | Clipped SwiGLU 前反向融合 | 可选；设置 `model.use_fused_clipped_swiglu: true`，模型的 `swiglu_limit` 必须大于 0 |
 | Inplace-RoPE Triton算子 | 可选；设置 `model.use_triton_inplace_rope: true` |
 | DeepGEMM attention 输出投影 | 可选；设置 `model.use_deepgemm_wo_a: true`，仅优化 BF16 NPU 的 `wo_a` |

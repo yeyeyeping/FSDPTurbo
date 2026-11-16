@@ -146,7 +146,7 @@ class DeepseekV41Trainer(BaseTrainer):
             use_deepgemm_wo_a=self.config.model.use_deepgemm_wo_a,
             use_fused_vision_flash_attn=(self.config.model.use_fused_vision_flash_attn),
             use_fused_partial_rotary=self.config.model.use_fused_partial_rotary,
-            use_fused_engram=self.config.model.use_fused_engram,
+            engram_gate_impl=self.config.model.engram_gate_impl,
             head_compute_dtype=self.config.model.head_compute_dtype,
             chunk_loss=self.config.memory.chunk_loss,
             chunk_loss_size=self.config.memory.chunk_loss_size,

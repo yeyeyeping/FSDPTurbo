@@ -66,6 +66,12 @@ EP 通信方式通过 `distributed.ep_plan.dispatcher` 选择（默认 `all2all`
 `use_fused_ops` 控制（默认 `true`）。
 无效 dispatcher 在配置初始化时直接报错，详细用法见 [专家并行](../features/expert_parallel.md)。
 
+DeepSeek-V4.1的Engram后端通过 `model.engram_gate_impl` 选择：`eager`（默认）、
+`pypto` 或 `tilekernels`，配置初始化时拒绝其他取值。该参数替代
+`model.use_fused_engram` 和 `model.tilekernels.engram_gate`，三种实现互斥。
+原生KV-AllGather CP要求使用 `eager`。迁移方式和TileKernels输入约束见
+[TileKernels Engram Gate](../features/tilekernels.md#engram-gate)。
+
 Kimi K3的Hybrid P2P通过`distributed.cp_plan.kda_backend: hybrid_p2p`开启，
 `distributed.ulysses_parallel_size`与`distributed.kda_p2p_parallel_size`分别设置Ulysses和P2P并行度，完整CP大小为两者之积。
 `kda_p2p_parallel_size`默认为1，Hybrid P2P的`kcp_parallel_size`保持1。

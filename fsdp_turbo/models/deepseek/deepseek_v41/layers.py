@@ -306,7 +306,11 @@ class Block(nn.Module):
     batch_chunk_context = staticmethod(shared_attn.chunk_window)
 
     def __init__(
-        self, layer_id: int, args: ModelArgs, engram_layout: EngramLayout | None = None, attention_cls=None
+        self,
+        layer_id: int,
+        args: ModelArgs,
+        engram_layout: EngramLayout | None = None,
+        attention_cls: type[nn.Module] | None = None,
     ) -> None:
         super().__init__()
         self.layer_id = layer_id
@@ -321,7 +325,15 @@ class Block(nn.Module):
         self.ffn = moe_cls(layer_id, args)
         self.engram = None
         if engram_layout is not None and layer_id in engram_layout.layer_ids:
-            if args.use_fused_engram:
+            if args.engram_gate_impl == "tilekernels":
+                if args.hc_mult != 4:
+                    raise ValueError("TileKernels Engram requires hc_mult=4.")
+                if args.dim % 256 != 0:
+                    raise ValueError("TileKernels Engram requires dim to be divisible by 256.")
+                from .tilekernels_engram import TileKernelsEngram
+
+                self.engram = TileKernelsEngram(args, layer_id, engram_layout)
+            elif args.engram_gate_impl == "pypto":
                 embedding_dim = (engram_layout.max_ngram_size - 1) * engram_layout.n_heads * engram_layout.head_dim
                 if args.hc_mult != 4:
                     raise ValueError("Fused Engram requires hc_mult=4.")

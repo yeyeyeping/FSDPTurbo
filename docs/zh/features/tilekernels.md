@@ -4,7 +4,10 @@
 
 TileKernels是DeepSeek开源的高性能算子库，使用TileLang等技术实现计算内核，并提供Python调用接口。FSDPTurbo将其作为可选算子后端，用于替换模型中对应的计算，同时保留原有实现。
 
-FSDPTurbo使用 `model` 下的 `tilekernels` 配置组，组内直接放算子布尔开关，当前只有 `tilekernels_mhc_post`，默认关闭。没有额外总开关，不依赖量化配置，也不自动修改未接入的模型。
+FSDPTurbo使用 `model` 下的 `tilekernels` 配置组，组内直接放算子布尔开关。目前支持
+`tilekernels_mhc_post`，默认关闭。Engram Gate通过 `model.engram_gate_impl` 在
+`eager`（默认）、`pypto` 和 `tilekernels` 中选择后端。没有额外总开关，不依赖量化配置，
+也不自动修改未接入的模型。
 
 <br />
 
@@ -13,14 +16,17 @@ FSDPTurbo使用 `model` 下的 `tilekernels` 配置组，组内直接放算子�
 使用TileKernels需要额外安装TileKernels和tilelang：
 
 - 安装tilelang
-  ```
+
+  ```bash
   git clone --recursive https://github.com/tile-ai/tilelang.git
   cd tilelang
   USE_CUDA=OFF USE_ROCM=OFF USE_ASCEND=ON python -m pip install -v .
   ```
+
 - 安装tilekernels
-  ```
-  git clone --recursive https://github.com/tile-ai/tilekernels.git
+
+  ```bash
+  git clone --recursive https://github.com/deepseek-ai/TileKernels.git
   cd tilekernels
   # python>=3.12
   python -m pip install -v -e .
@@ -31,7 +37,8 @@ FSDPTurbo使用 `model` 下的 `tilekernels` 配置组，组内直接放算子�
 
 ## 通用接入规范
 
-新增算子按下表接入。`<算子名>` 仅为命名示意，不提前添加尚未实现的开关。
+新增算子按下表接入。已有多个实现的Engram Gate使用统一的 `engram_gate_impl` 后端选择参数，
+不在 `model.tilekernels` 中重复声明开关。`<算子名>` 仅为命名示意，不提前添加尚未实现的开关。
 
 | 步骤      | 修改位置                                                                                   | 要求                                                                                                                                                |
 | ------- | -------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -46,7 +53,7 @@ FSDPTurbo使用 `model` 下的 `tilekernels` 配置组，组内直接放算子�
 
 后端选择只依据开关，不将历史测试shape写成分流规则。设备和输入合法性检查可以报错，但不得把新后端的失败静默换成原实现。拷贝、精度转换、保存状态和反向都应计入对应测量范围；单算子通过不等于整模型训练已验收。
 
-各算子独立控制，组件构造时保存布尔值，执行期间保持不变。不使用进程级可变开关或临时forward上下文；修改配置后重新构造模型，使forward、backward和重计算使用同一选择。
+各算子独立控制，组件构造时确定后端，执行期间保持不变。不使用进程级可变开关或临时forward上下文；修改配置后重新构造模型，使forward、backward和重计算使用同一选择。
 
 ## 算子使用指导
 
@@ -98,3 +105,34 @@ NPU路径要求Ascend 950，输入如下：
 | 1     | 1024      | 4096         | 0.899× | 更慢，建议关闭          |
 | 1     | 1024      | 5120         | 0.821× | 更慢，建议关闭          |
 | 1     | 4096      | 4096 / 5120  | 1.6x   | 建议开启             |
+
+### Engram Gate
+
+在DeepSeek-V4.1配置中开启：
+
+```yaml
+model:
+  engram_gate_impl: tilekernels
+```
+
+`model.engram_gate_impl` 统一选择Engram实现，默认 `eager`：
+
+| 取值 | 实现 |
+| --- | --- |
+| `eager` | 原生 `Engram` |
+| `pypto` | 现有 `FusedEngram`，使用PyPTO-Pro融合路径 |
+| `tilekernels` | `TileKernelsEngram`，保留原查表和WKV投影，只替换归一化、相关性、signed-sqrt、sigmoid、mask和残差更新组成的gate子图 |
+
+`pypto` 保留现有行为：缺少PyPTO-Pro依赖时告警并使用torch参考实现。
+`tilekernels` 缺少依赖时明确报错，不自动切换后端。
+
+取值在 `FSDPTurboConfig.__post_init__` 中校验，通过示例train.py和builder传入ModelArgs，
+Block构造时选择对应类。原生KV-AllGather CP要求 `engram_gate_impl: eager`。
+
+旧的 `model.use_fused_engram` 和 `model.tilekernels.engram_gate` 已移除，请迁移为此参数：
+旧TileKernels开关为true时选 `tilekernels`；否则旧fused开关为true时选 `pypto`；
+两个旧开关均关闭时选 `eager`。
+
+NPU路径要求Ascend 950、BF16 hidden/KV、4路Hyper-Connection，且hidden size为256的
+倍数。adapter将TileKernels返回的融合权重梯度归约并拆分为query/key参数梯度，仅支持
+一阶；CPU注册项提供等价torch参考。
