@@ -33,6 +33,7 @@ from fsdp_turbo.memory.chunk_loss.chunk_loss import calculate_lm_loss, chunk_los
 from fsdp_turbo.memory.recompute.recompute import register_replay_context
 from fsdp_turbo.ops.indexer_kl_metric import current_indexer_kl_metrics
 from fsdp_turbo.ops.sparse_indexer_loss import collect_indexer_gradients
+from fsdp_turbo.ops.registry import Backend, validate_op_backends
 
 from .engram.host_offload_engram import HostOffloadEngram
 
@@ -485,8 +486,7 @@ def build_deepseek_v41_model(
     use_fused_lightning_indexer_loss: bool = False,
     indexer_loss_coeff: float = 0.0,
     use_fused_compressor: bool = False,
-    use_fused_mhc: bool = False,
-    tilekernels: dict[str, bool] | None = None,
+    ops: dict[str, Backend | None] | None = None,
     use_fused_clipped_swiglu: bool = False,
     use_triton_inplace_rope: bool = False,
     use_deepgemm_wo_a: bool = False,
@@ -507,8 +507,9 @@ def build_deepseek_v41_model(
     ``use_deepgemm_wo_a`` selects the optional BF16 NPU output projection;
     its DeepGEMM dependency is loaded on the first projection call.
     ``use_tnd_vision_flash_attn`` packs isolated images into one fused call.
-    ``tilekernels`` supplies per-operator switches; None preserves model_args.
     ``engram_gate_impl`` selects reference, PyPTO-Pro or TileKernels gating.
+    ``ops`` selects implementation backends per operator. None preserves
+    model_args.ops; an empty dict selects backends by default priority.
     """
     if model_args is None:
         model_args = build_deepseek_v41_model_args(config_path=config_path, model_name_or_path=model_name_or_path)
@@ -518,6 +519,8 @@ def build_deepseek_v41_model(
         # Engram off: drop the layers; the module rejects a None backend.
         model_args = replace(model_args, engram_layer_ids=(), engram_num_embeddings=())
         engram_storage_backend = "host_offload"
+    selected_ops = model_args.ops if ops is None else ops
+    validate_op_backends(selected_ops)
     model_args = replace(
         model_args,
         engram_storage_backend=engram_storage_backend,
@@ -526,8 +529,7 @@ def build_deepseek_v41_model(
         use_fused_lightning_indexer_loss=use_fused_lightning_indexer_loss,
         indexer_loss_coeff=indexer_loss_coeff,
         use_fused_compressor=use_fused_compressor,
-        use_fused_mhc=use_fused_mhc,
-        tilekernels=dict(model_args.tilekernels if tilekernels is None else tilekernels),
+        ops=dict(selected_ops),
         use_fused_clipped_swiglu=use_fused_clipped_swiglu,
         use_triton_inplace_rope=use_triton_inplace_rope,
         use_deepgemm_wo_a=use_deepgemm_wo_a,

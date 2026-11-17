@@ -166,7 +166,7 @@ DeepSeek-V4.1的KV AllGather CP将序列切成连续等长分片，Q保持本地
 
 Turbo示例从`model.config_path`指向的模型JSON读取长序列分块参数，FSDPTraining则可在YAML的`model`段配置。做整层重计算时，在`recompute_plan`中指定`model.layers.{*}`或具体层，设置`flatten_inputs: true`、`early_stop: false`，以便重放跨层KV和CP/EP通信。[分块参数定义](../../../fsdp_turbo/models/deepseek/deepseek_v41/model_args.py)
 
-A5的BSND CP还可开启`use_fused_compressor`、`use_fused_mhc`、`use_fused_clipped_swiglu`和`use_fused_vision_flash_attn`。
+Ascend 950PR&950DT系列产品的BSND CP还可开启`use_fused_compressor`、`use_fused_clipped_swiglu`和`use_fused_vision_flash_attn`。mHC通过顶层`ops.mhc_pre_sinkhorn_premix: Ascend C`和`ops.mhc_post: ascendc`选择Ascend C实现。
 
 ## 注意事项
 

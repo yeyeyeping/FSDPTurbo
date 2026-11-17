@@ -28,13 +28,9 @@ from torch import nn
 from fsdp_turbo.ops.compressor import fused_compressor as fused_compressor
 from fsdp_turbo.ops.hf32_linear import hf32_linear as hf32_linear
 from fsdp_turbo.ops.lightning_indexer import fused_lightning_indexer as fused_lightning_indexer
-from fsdp_turbo.ops.mhc import (
-    fused_mhc_post as fused_mhc_post,
-    fused_mhc_pre_sinkhorn_premix as fused_mhc_pre_sinkhorn_premix,
-)
 from fsdp_turbo.ops.rms_norm import rms_norm as rms_norm
 from fsdp_turbo.ops.rope import rope as rope
-from fsdp_turbo.ops.sinkhorn import hc_split_sinkhorn as hc_split_sinkhorn
+from fsdp_turbo.ops.registry import set_ops_backend_config
 from fsdp_turbo.ops.sparse_attention import indexed_sparse_attention as indexed_sparse_attention
 
 from .activation import limited_swiglu as limited_swiglu, silu_mul as silu_mul
@@ -106,6 +102,7 @@ class Transformer(nn.Module):
         if args.dtype != "bf16" or args.expert_dtype is not None:
             raise ValueError("DeepSeek-V4.1 training requires dtype='bf16' and expert_dtype=None.")
         super().__init__()
+        set_ops_backend_config(args.ops)
         self.max_seq_len = args.max_seq_len
         self.temperature = args.temperature
         self.norm_eps = args.norm_eps

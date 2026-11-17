@@ -12,109 +12,250 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import importlib
+"""Implementation-backend dispatch, with an isolated legacy device registry."""
+
+from collections.abc import Callable, Mapping
+from functools import partial
+from itertools import chain
 import logging
+from typing import Literal, TypeVar
 
 import torch
 
+from fsdp_turbo.ops import legacy_registry
+from fsdp_turbo.ops.legacy_registry import _OPERATOR_REGISTRY, get_device_ops_module
 from fsdp_turbo.utils.log import log_warning_once
 
-_OPERATOR_REGISTRY = {}
-logger = logging.getLogger(__name__)
+Backend = Literal["ascendc", "tilelang", "tilekernels", "triton", "eager"]
+BACKEND_PRIORITY: tuple[Backend, ...] = ("ascendc", "tilelang", "tilekernels", "triton", "eager")
+# _BACKEND_REGISTRY Structure: op_name -> backend -> device_type -> callable.
+# Example: {op_name: {backend: {device_type: impl_func, "*": portable_func}}}.
+# "*" denotes a device-independent implementation.
+_BACKEND_REGISTRY: dict[str, dict[str, dict[str, Callable]]] = {}
+_OPS_BACKEND_CONFIG: dict[str, Backend] = {}
+# Cache callables only, never tensors or autograd results.
+_CALLABLE_CACHE: dict[str, dict[str, Callable]] = {}
+_Function = TypeVar("_Function", bound=Callable)
+_logger = logging.getLogger(__name__)
 
 
-def register_op(op_name: str, device_type: str):
-    """
-    Decorator for registering operator implementations for specific device types.
+def register_op(
+    op_name: str, backend: str, *, devices: tuple[str, ...] | None = None
+) -> Callable[[_Function], _Function]:
+    """Decorator for registering operator implementations for specific backends.
 
     Args:
-        op_name: Name of the operator (e.g., 'grouped_matmul')
-        device_type: Device type (e.g., 'cpu', 'npu', 'cuda')
+        op_name: Name of the operator (e.g., 'my_op').
+        backend: Implementation backend: 'ascendc', 'tilelang', 'tilekernels',
+            'triton' or 'eager'. Legacy 'cpu', 'npu' and 'cuda' registrations
+            are forwarded to the separate device registry.
+        devices: Supported device types (e.g., ('npu',) or ('cuda',)).
+            If None, the implementation is device-independent. Device types
+            limit applicability without changing backend priority.
 
     Returns:
-        Decorator function that registers the operator implementation
+        Decorator function that registers and returns the implementation.
 
     Example:
-        @register_op('grouped_matmul', 'cpu')
-        def grouped_matmul_cpu(inputs, m_split, weights):
-            # CPU implementation
-            pass
+        @register_op('my_op', 'eager')
+        def my_op_eager(x):
+            return x + 1
+
+        @register_op('my_op', 'triton', devices=('npu',))
+        def my_op_triton_npu(x):
+            # NPU-specific Triton implementation
+            ...
     """
+    if backend in ("cpu", "npu", "cuda"):
+        return legacy_registry.register_op(op_name, backend)
+    if backend not in BACKEND_PRIORITY:
+        raise ValueError(f"Unknown backend {backend!r}; expected one of {BACKEND_PRIORITY}")
 
-    def decorator(func):
-        if op_name not in _OPERATOR_REGISTRY:
-            _OPERATOR_REGISTRY[op_name] = {}
-
-        _OPERATOR_REGISTRY[op_name][device_type] = func
-
+    def decorator(func: _Function) -> _Function:
+        implementations = _BACKEND_REGISTRY.setdefault(op_name, {}).setdefault(backend, {})
+        for device in devices if devices is not None else ("*",):
+            implementations[device] = func
+        _CALLABLE_CACHE.clear()
         return func
 
     return decorator
 
 
-def get_op(op_name: str, device_type: str = None):
+def validate_op_backends(ops: Mapping[str, Backend | None]) -> None:
+    """Validate per-op selections without importing or executing native kernels.
+
+    None uses automatic priority. Known backends without an implementation
+    are allowed here and fall back when the operator is called.
     """
-    Get operator implementation for a specific device type.
-
-    Args:
-        op_name: Name of the operator
-        device_type: Device type. If None, uses current accelerator type.
-
-    Returns:
-        Operator implementation function
-
-    Raises:
-        KeyError: If operator not found for the device type
-    """
-    if device_type is None:
-        accelerator = torch.accelerator.current_accelerator()
-        device_type = accelerator.type if accelerator is not None else "cpu"
-
-    if op_name not in _OPERATOR_REGISTRY:
-        raise KeyError(f"Operator '{op_name}' is not registered")
-
-    if device_type in _OPERATOR_REGISTRY[op_name]:
-        return _OPERATOR_REGISTRY[op_name][device_type]
-
-    if 'cpu' in _OPERATOR_REGISTRY[op_name]:
-        log_warning_once(
-            logger,
-            f"Operator '{op_name}' not available for device '{device_type}', falling back to CPU implementation",
-        )
-        return _OPERATOR_REGISTRY[op_name]['cpu']
-
-    raise KeyError(f"Operator '{op_name}' not available for device '{device_type}' and no CPU fallback exists")
+    if not isinstance(ops, dict):
+        raise ValueError("ops must be a dict / YAML mapping.")
+    for name, backend in ops.items():
+        if name not in _BACKEND_REGISTRY:
+            raise ValueError(f"Unknown ops operator {name!r}; available: {tuple(_BACKEND_REGISTRY)}")
+        if backend is None:
+            continue
+        if not isinstance(backend, str) or backend not in BACKEND_PRIORITY:
+            raise ValueError(f"ops.{name} must be one of {BACKEND_PRIORITY} or null.")
 
 
-def dispatch_op(op_name: str, *args, device_type: str = None, **kwargs):
-    """
-    Dispatch operator call to the appropriate implementation based on device type.
-
-    Args:
-        op_name: Name of the operator
-        device_type: Device type. If None, uses current accelerator type.
-        *args, **kwargs: Arguments to pass to the operator
-
-    Returns:
-        Result of the operator call
-    """
-    op_func = get_op(op_name, device_type)
-    return op_func(*args, **kwargs)
-
-
-def get_device_ops_module():
-    """Get the appropriate ops module for the current device."""
+def _current_device() -> str:
     accelerator = torch.accelerator.current_accelerator()
-    device_type = accelerator.type if accelerator is not None else "cpu"
-    try:
-        if device_type == 'npu':
-            return importlib.import_module("fsdp_turbo.ops.npu")
-        if device_type == "cuda":
-            return importlib.import_module("fsdp_turbo.ops.cuda")
-        raise ImportError
-    except ImportError:
-        log_warning_once(
-            logger,
-            f"[] Could not import fsdp_turbo.ops.{device_type} fallback to cpu ops!",
+    return accelerator.type if accelerator is not None else "cpu"
+
+
+def _resolve_impl_func(
+    device_impls: Mapping[str, Callable],
+    args: tuple[object, ...],
+    kwargs: dict[str, object],
+    device: str | None = None,
+) -> tuple[Callable | None, str | None]:
+    """Resolve an implementation and reuse device metadata within one call.
+
+    device_impls maps device types to callables, e.g. {device_type: impl_func}
+    or {"*": portable_func}. A sole "*" needs no device lookup.
+    """
+    if not device_impls:
+        return None, device
+    if len(device_impls) == 1 and "*" in device_impls:
+        return device_impls["*"], device
+    if device is None:
+        tensor = (
+            args[0]
+            if args and isinstance(args[0], torch.Tensor)
+            else next((value for value in chain(args, kwargs.values()) if isinstance(value, torch.Tensor)), None)
         )
-        return None
+        device = tensor.device.type if tensor is not None else _current_device()
+    return device_impls.get(device, device_impls.get("*")), device
+
+
+def set_ops_backend_config(ops: dict[str, Backend | None]) -> None:
+    """Copy args.ops into process-wide backend selections.
+
+    Missing or None entries use BACKEND_PRIORITY.
+    Each call replaces the previous configuration, without retaining old keys.
+    Call during model initialization, not between forward, backward or replay.
+    Models in the same process share this configuration; the last call wins.
+    Each call also clears resolved implementations, even for unchanged ops.
+    """
+    validate_op_backends(ops)
+    global _OPS_BACKEND_CONFIG
+    _OPS_BACKEND_CONFIG = {name: backend for name, backend in ops.items() if backend is not None}
+    _CALLABLE_CACHE.clear()
+
+
+def get_op(op_name: str, device_type: str | None = None) -> Callable:
+    """Get an operator callable using backend or legacy device dispatch.
+
+    Args:
+        op_name: Name of the registered operator (e.g., 'my_op').
+        device_type: Device type for unmigrated operators ('cpu', 'npu' or
+            'cuda'). If None, legacy dispatch uses the current accelerator
+            type, or 'cpu' when no accelerator is available. Must be None for
+            migrated operators; select their backend via set_ops_backend_config.
+
+    Returns:
+        Callable accepting the operator's arguments. For migrated operators,
+        backend selection and fallback occur on invocation through dispatch_op,
+        using the current backend configuration and actual input device.
+        For unmigrated operators, returns the resolved implementation function.
+
+    """
+    if op_name not in _BACKEND_REGISTRY:
+        return legacy_registry.get_op(op_name, device_type)
+    if device_type is not None:
+        raise TypeError(f"{op_name} uses set_ops_backend_config(), not device_type=.")
+    return partial(dispatch_op, op_name)
+
+
+def _dispatch_with_fallback(
+    op_name: str,
+    args: tuple[object, ...],
+    kwargs: dict[str, object],
+    device: str | None,
+    failed_func: Callable | None = None,
+    failed_error: ModuleNotFoundError | None = None,
+) -> object:
+    selected = _OPS_BACKEND_CONFIG.get(op_name)
+    candidates = (
+        BACKEND_PRIORITY
+        if selected is None
+        else (selected, *(backend for backend in BACKEND_PRIORITY if backend != selected))
+    )
+    implementations = _BACKEND_REGISTRY[op_name]
+    last_error = None
+    for backend in candidates:
+        device_impls = implementations.get(backend, {})
+        try:
+            func, device = _resolve_impl_func(device_impls, args, kwargs, device)
+            if func is None:
+                device_detail = f" for device {device!r}" if device_impls else ""
+                last_error = ModuleNotFoundError(
+                    f"Operator {op_name!r} has no {backend!r} implementation{device_detail}."
+                )
+            elif func is failed_func:
+                last_error = failed_error
+            else:
+                result = func(*args, **kwargs)
+                _CALLABLE_CACHE.setdefault(op_name, {})[device or "*"] = func
+                return result
+        except ModuleNotFoundError as error:
+            last_error = error
+        if backend == selected:
+            log_warning_once(
+                _logger,
+                f"Configured ops.{op_name}={selected!r} is unavailable: {last_error} "
+                f"Falling back in priority order {BACKEND_PRIORITY}.",
+            )
+    raise ModuleNotFoundError(f"Operator {op_name!r} has no available backend; attempted {candidates}.") from last_error
+
+
+def dispatch_op(op_name: str, *args: object, device_type: str | None = None, **kwargs: object) -> object:
+    """Dispatch an operator call to an available implementation.
+
+    Migrated operators try the configured backend first, then BACKEND_PRIORITY.
+    Successful implementations are cached per operator and input device.
+    ModuleNotFoundError invalidates a cached choice and triggers fallback;
+    other implementation errors propagate. Only unavailable configured backends
+    warn. Configuration and registration changes clear the cache.
+
+    Args:
+        op_name: Name of the registered operator (e.g., 'my_op').
+        *args: Positional arguments passed to the operator implementation.
+        device_type: Device type for unmigrated operators ('cpu', 'npu' or
+            'cuda'). If None, legacy dispatch uses the current accelerator
+            type, or 'cpu' when no accelerator is available. Must be None for
+            migrated operators, which infer the device from the first tensor
+            in args or kwargs, falling back to the current accelerator or CPU.
+        **kwargs: Keyword arguments passed to the operator implementation.
+
+    Returns:
+        Result of the operator call, as returned by the selected implementation.
+
+    """
+    if op_name not in _BACKEND_REGISTRY:
+        return legacy_registry.dispatch_op(op_name, *args, device_type=device_type, **kwargs)
+    if device_type is not None:
+        raise TypeError(f"{op_name} uses set_ops_backend_config(), not device_type=.")
+    func, device = _resolve_impl_func(_CALLABLE_CACHE.get(op_name, {}), args, kwargs)
+    if func is None:
+        # Resolve on the first call per op/device or after cache invalidation;
+        # subsequent calls reuse the cached callable below.
+        return _dispatch_with_fallback(op_name, args, kwargs, device)
+    try:
+        return func(*args, **kwargs)
+    except ModuleNotFoundError as error:
+        _CALLABLE_CACHE.pop(op_name, None)
+        return _dispatch_with_fallback(op_name, args, kwargs, device, func, error)
+
+
+__all__ = [
+    "Backend",
+    "BACKEND_PRIORITY",
+    "register_op",
+    "get_op",
+    "dispatch_op",
+    "validate_op_backends",
+    "set_ops_backend_config",
+    "get_device_ops_module",
+    "_OPERATOR_REGISTRY",
+]

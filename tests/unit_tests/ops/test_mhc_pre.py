@@ -1,30 +1,20 @@
 # Copyright (c) 2026, Huawei Technologies Co., Ltd. All rights reserved.
-"""CPU regression tests for the fused MHC h_pre gradient (GitCode PR 173).
+"""CPU regression tests for the mHC pre AscendC adapter (GitCode PR 173).
 
 The fused operator backward owns ``grad_h_pre`` and turns it into x/phi/alpha/bias
 gradients. ``Block.forward`` feeds h_pre back as the next sublayer's ``pre_mix``,
 so both a plain h_pre-only backward and the normal fused training path are covered.
-These tests pin the fused function to the unfused (``use_fused_mhc=False``)
-reference path on CPU, replacing the CANN operators with an equivalent torch
-implementation.
+These tests call the AscendC adapter directly on CPU, replacing the CANN
+operators with an equivalent torch reference implementation.
 """
-
-import importlib.util
-from pathlib import Path
 
 import pytest
 import torch
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
-from fsdp_turbo.ops.cpu.sinkhorn import hc_split_sinkhorn_cpu
-
-_REPOSITORY_ROOT = Path(__file__).parents[2]
-_MHC_MODULE_PATH = _REPOSITORY_ROOT / "fsdp_turbo" / "ops" / "npu" / "mhc.py"
-_SPEC = importlib.util.spec_from_file_location("test_mhc_pre_gradient_impl", _MHC_MODULE_PATH)
-assert _SPEC is not None and _SPEC.loader is not None
-mhc_npu = importlib.util.module_from_spec(_SPEC)
-_SPEC.loader.exec_module(mhc_npu)
+from fsdp_turbo.ops.mhc import mhc_ascendc
+from fsdp_turbo.ops.mhc.mhc_eager import _hc_split_sinkhorn
 
 _HC_MULT = 4
 _NUM_ITERS = 20
@@ -33,11 +23,11 @@ _NORM_EPS = 1e-6
 
 
 def _reference_pre(x, phi, alpha, bias):
-    """`Block.hc_mixes` on CPU: the unfused `pre` coefficient, i.e. the reference h_pre."""
+    """Unfused projection on CPU: the reference h_pre coefficient."""
     flat_x = x.flatten(2).float()
     inv_rms = torch.rsqrt(flat_x.square().mean(dim=-1, keepdim=True) + _NORM_EPS)
     mixes = F.linear(flat_x, phi.float()) * inv_rms
-    pre, _, _ = hc_split_sinkhorn_cpu(
+    pre, _, _ = _hc_split_sinkhorn(
         mixes,
         alpha.float(),
         bias.float(),
@@ -123,8 +113,8 @@ class _CpuMhcOps:
 def fixture_cpu_mhc_ops(monkeypatch):
     """Swap the CANN operators and the NPU-only input validation for CPU stand-ins."""
     ops = _CpuMhcOps()
-    monkeypatch.setattr(mhc_npu, "_get_mhc_ops", lambda: ops)
-    monkeypatch.setattr(mhc_npu, "_validate_pre_inputs", lambda *args, **kwargs: None)
+    monkeypatch.setattr(mhc_ascendc, "_get_mhc_ops", lambda: ops)
+    monkeypatch.setattr(mhc_ascendc, "_validate_pre_inputs", lambda *args, **kwargs: None)
     return ops
 
 
@@ -145,7 +135,7 @@ def _clone_with_grad(tensors):
 
 
 def _fused_pre(inputs, tile_size=2048):
-    return mhc_npu.fused_mhc_pre_sinkhorn_premix(
+    return mhc_ascendc.mhc_pre_sinkhorn_premix(
         *inputs,
         sequence_tile_size=tile_size,
         hc_mult=_HC_MULT,
@@ -166,7 +156,7 @@ def _assert_gradient_matches_reference(name, fused_grad, reference_grad):
     )
 
 
-def test_h_pre_gradient_is_not_counted_twice(cpu_mhc_ops):
+def test_mhc_pre_ascendc_h_pre_gradient_is_not_counted_twice(cpu_mhc_ops):
     x, phi, alpha, bias, premix = _make_inputs(seed=0)
 
     fused_inputs = _clone_with_grad((x, phi, alpha, bias, premix))
@@ -184,7 +174,7 @@ def test_h_pre_gradient_is_not_counted_twice(cpu_mhc_ops):
         _assert_gradient_matches_reference(name, fused_tensor.grad, reference_tensor.grad)
 
 
-def test_no_grad_forward_matches_grad_forward(cpu_mhc_ops):
+def test_mhc_pre_ascendc_no_grad_matches_grad_forward(cpu_mhc_ops):
     x, phi, alpha, bias, premix = _make_inputs(seed=1)
 
     with torch.no_grad():
@@ -197,7 +187,7 @@ def test_no_grad_forward_matches_grad_forward(cpu_mhc_ops):
     torch.testing.assert_close(h_pre_no_grad, _reference_pre(x, phi, alpha, bias), rtol=1e-6, atol=1e-7)
 
 
-def test_h_pre_cross_layer_gradient_is_not_counted_twice(cpu_mhc_ops):
+def test_mhc_pre_ascendc_cross_layer_gradient_is_not_counted_twice(cpu_mhc_ops):
     """`Block.forward` hands this sublayer's h_pre to the next one as its `pre_mix`."""
     fused_first = _clone_with_grad(_make_inputs(seed=2))
     second_phi, second_alpha, second_bias = _clone_with_grad(_make_inputs(seed=3)[1:4])
@@ -219,7 +209,7 @@ def test_h_pre_cross_layer_gradient_is_not_counted_twice(cpu_mhc_ops):
         _assert_gradient_matches_reference(name, fused_tensor.grad, reference_tensor.grad)
 
 
-def test_tiled_mhc_pre_matches_full_forward_and_backward(cpu_mhc_ops):
+def test_mhc_pre_ascendc_tiled_matches_full_forward_and_backward(cpu_mhc_ops):
     inputs = _make_inputs(seed=4, batch=2, seq=5)
     full_inputs = _clone_with_grad(inputs)
     full_outputs = _fused_pre(full_inputs, tile_size=0)
@@ -236,7 +226,7 @@ def test_tiled_mhc_pre_matches_full_forward_and_backward(cpu_mhc_ops):
         torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
 
 
-def test_tiled_mhc_pre_supports_outer_recompute(cpu_mhc_ops):
+def test_mhc_pre_ascendc_tiled_supports_outer_recompute(cpu_mhc_ops):
     inputs = _clone_with_grad(_make_inputs(seed=5, batch=1, seq=5))
     h_pre = checkpoint(lambda *tensors: _fused_pre(tensors, tile_size=2)[-1], *inputs, use_reentrant=False)
     h_pre.sum().backward()

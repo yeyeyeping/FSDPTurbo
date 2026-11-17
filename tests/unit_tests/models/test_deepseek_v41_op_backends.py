@@ -1,4 +1,4 @@
-"""Model wiring tests for the DeepSeek-V4.1 TileKernels backends."""
+"""Model wiring tests for DeepSeek-V4.1 mHC and Engram backends."""
 
 import importlib.util
 import sys
@@ -10,6 +10,10 @@ from unittest.mock import Mock
 import pytest
 import torch.nn.functional as F
 from torch import nn
+
+from fsdp_turbo.models.deepseek.deepseek_v41 import mhc
+from fsdp_turbo.models.deepseek.deepseek_v41.model_args import ModelArgs
+from fsdp_turbo.ops import registry
 
 
 def _module(name, **attributes):
@@ -67,11 +71,13 @@ def fixture_layers_module(monkeypatch):
         f"{package_name}.experts": _module(
             f"{package_name}.experts",
             DeepSeekV41Experts=PlaceholderModule,
+            DispatchOverlapExperts=PlaceholderModule,
         ),
         f"{package_name}.model_args": _module(
             f"{package_name}.model_args",
-            ModelArgs=object,
+            ModelArgs=ModelArgs,
         ),
+        f"{package_name}.mhc": mhc,
         f"{package_name}.runtime": _module(
             f"{package_name}.runtime",
             ContextParallelAttentionState=object,
@@ -94,7 +100,7 @@ def fixture_layers_module(monkeypatch):
         monkeypatch.setitem(sys.modules, name, module)
 
     path = package_paths[package_name] / "layers.py"
-    spec = importlib.util.spec_from_file_location(f"{package_name}.layers_tilekernels_test", path)
+    spec = importlib.util.spec_from_file_location(f"{package_name}.layers_backends_test", path)
     assert spec is not None and spec.loader is not None
     layers = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(layers)
@@ -112,20 +118,7 @@ def test_block_selects_engram_implementation(layers_module, monkeypatch, impleme
     monkeypatch.setattr(layers.Block, "attention_cls", PlaceholderModule)
     monkeypatch.setattr(layers, "MoE", PlaceholderModule)
     layout = SimpleNamespace(layer_ids=[3], max_ngram_size=2, n_heads=1, head_dim=128)
-    common_args = {
-        "norm_eps": 1e-6,
-        "dim": 1024,
-        "hc_mult": 4,
-        "hc_sinkhorn_iters": 20,
-        "hc_eps": 1e-6,
-        "use_fused_mhc": False,
-    }
-
-    args = SimpleNamespace(
-        **common_args,
-        tilekernels={"tilekernels_mhc_post": False},
-        engram_gate_impl=implementation,
-    )
+    args = ModelArgs(dim=1024, engram_gate_impl=implementation)
     assert isinstance(layers.Block(3, args, layout).engram, backends[implementation])
     assert layers.Block(2, args, layout).engram is None
     assert layers.Block(3, args).engram is None
@@ -147,16 +140,21 @@ def test_block_validates_tilekernels_engram_shape(layers_module, monkeypatch, hc
 
     monkeypatch.setattr(layers.Block, "attention_cls", PlaceholderModule)
     monkeypatch.setattr(layers, "MoE", PlaceholderModule)
-    args = SimpleNamespace(
-        norm_eps=1e-6,
-        dim=dim,
-        hc_mult=hc_mult,
-        hc_sinkhorn_iters=20,
-        hc_eps=1e-6,
-        use_fused_mhc=False,
-        tilekernels={"tilekernels_mhc_post": False},
-        engram_gate_impl="tilekernels",
-    )
+    args = ModelArgs(dim=dim, hc_mult=hc_mult, engram_gate_impl="tilekernels")
 
     with pytest.raises(ValueError, match=message):
         layers.Block(3, args, SimpleNamespace(layer_ids=[3]))
+
+
+def test_block_mhc_post_preserves_arguments_and_parameter_ownership(layers_module, monkeypatch):
+    layers, _ = layers_module
+    implementation = Mock(return_value=object())
+    monkeypatch.setitem(registry._BACKEND_REGISTRY, "mhc_post", {"eager": {"*": implementation}})
+    monkeypatch.setattr(registry, "_OPS_BACKEND_CONFIG", {})
+    monkeypatch.setattr(registry, "_CALLABLE_CACHE", {})
+    registry.set_ops_backend_config({"mhc_post": "eager"})
+    block = SimpleNamespace(mhc_post=mhc.MHCPost())
+    inputs = tuple(object() for _ in range(4))
+    assert layers.Block.hc_post(block, *inputs) is implementation.return_value
+    implementation.assert_called_once_with(*inputs)
+    assert block.mhc_post.state_dict() == {}

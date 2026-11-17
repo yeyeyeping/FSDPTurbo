@@ -79,7 +79,6 @@ def test_tilekernels_engram_gate_cpu_forward_and_all_gradients():
 def test_engram_config_defaults_to_eager():
     config = FSDPTurboConfig()
     assert config.model.engram_gate_impl == "eager"
-    assert config.model.tilekernels == {"tilekernels_mhc_post": False}
 
 
 @pytest.mark.parametrize("implementation", ["eager", "pypto", "tilekernels"])
@@ -93,12 +92,6 @@ def test_engram_config_accepts_backends_from_yaml(tmp_path, implementation):
 def test_engram_config_rejects_invalid_backends(implementation):
     with pytest.raises(ValueError, match="model.engram_gate_impl"):
         FSDPTurboConfig(model=ModelConfig(engram_gate_impl=implementation))
-
-
-@pytest.mark.parametrize("key", ["engram_gate", "unknown"])
-def test_tilekernels_config_rejects_removed_and_unknown_keys(key):
-    with pytest.raises(ValueError, match="Unknown model.tilekernels key"):
-        FSDPTurboConfig(model=ModelConfig(tilekernels={key: True}))
 
 
 @pytest.mark.parametrize("implementation", ["eager", "pypto", "tilekernels"])

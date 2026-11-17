@@ -19,10 +19,12 @@ model:
   use_fused_lightning_indexer: true
   # Use CANN Compressor/CompressorGrad for compressed-KV pooling.
   use_fused_compressor: false
-  # Use CANN MhcPreSinkhornPremix/MhcPost training kernels.
-  use_fused_mhc: true
   # Use CANN FlashAttentionScore/FlashAttentionScoreGrad for vision attention.
   use_fused_vision_flash_attn: true
+
+ops:
+  mhc_pre_sinkhorn_premix: ascendc
+  mhc_post: ascendc
 
 # --- Optimizer Configuration ---
 optimizer:

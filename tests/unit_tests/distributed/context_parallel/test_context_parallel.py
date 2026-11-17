@@ -70,12 +70,16 @@ class ContextParallelConfigTests(unittest.TestCase):
     def test_cp_patch_requirements_match_axis_interface(self):
         with self.assertRaisesRegex(ValueError, "ulysses_function_patches"):
             FSDPTurboConfig(distributed=DistributedConfig(ulysses_parallel_size=2))
-        config = FSDPTurboConfig(distributed=DistributedConfig(kv_allgather_parallel_size=2))
+        config = FSDPTurboConfig(
+            distributed=DistributedConfig(kv_allgather_parallel_size=2),
+            ops={"mhc_pre_sinkhorn_premix": "eager", "mhc_post": "eager"},
+        )
         # validate_cp_config normalizes the unset Ulysses plan to an empty list;
         # the None/[] distinction only matters while checking Ulysses sizes.
         self.assertEqual(config.distributed.cp_plan, CPPlanConfig(ulysses_function_patches=[], mla_backend="ulysses"))
         checkpointed = FSDPTurboConfig(
             distributed=DistributedConfig(kv_allgather_parallel_size=2),
+            ops={"mhc_pre_sinkhorn_premix": "eager", "mhc_post": "eager"},
             memory=MemoryConfig(recompute=True, recompute_plan=["model.layers.{*}"]),
         )
         self.assertTrue(checkpointed.memory.recompute)

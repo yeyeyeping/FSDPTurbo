@@ -17,8 +17,10 @@ from fsdp_turbo.ops.registry import (
     dispatch_op,
     get_op,
     register_op,
+    set_ops_backend_config,
 )
 import fsdp_turbo.ops.cpu
+from fsdp_turbo.ops import mhc
 
 try:
     import fsdp_turbo.ops.npu  # noqa: F401
@@ -29,4 +31,4 @@ try:
 except ImportError:
     pass
 
-__all__ = ['register_op', 'get_op', 'dispatch_op', '_OPERATOR_REGISTRY']
+__all__ = ['register_op', 'get_op', 'dispatch_op', 'set_ops_backend_config', '_OPERATOR_REGISTRY', 'mhc']

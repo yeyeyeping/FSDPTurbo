@@ -20,6 +20,8 @@
 from dataclasses import dataclass, field
 from typing import Literal
 
+from fsdp_turbo.ops.registry import Backend
+
 
 @dataclass(frozen=True)
 class LongSequenceChunkingPlan:
@@ -121,10 +123,8 @@ class ModelArgs:
     indexer_loss_coeff: float = 0.0
     # Use the training-capable CANN Compressor/CompressorGrad operators.
     use_fused_compressor: bool = False
-    # Fuse MHC projection/Sinkhorn/premix and post residual mixing on NPU.
-    use_fused_mhc: bool = False
-    # Optional per-operator TileKernels backends; missing switches are disabled.
-    tilekernels: dict[str, bool] = field(default_factory=dict)
+    # Per-operator selections; omitted or None entries use backend priority.
+    ops: dict[str, Backend | None] = field(default_factory=dict)
     use_fused_clipped_swiglu: bool = False
     use_triton_inplace_rope: bool = False
     use_deepgemm_wo_a: bool = False

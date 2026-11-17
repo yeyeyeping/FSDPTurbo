@@ -24,7 +24,6 @@ from torch.utils.checkpoint import checkpoint
 
 from fsdp_turbo.ops.rms_norm import rms_norm
 from fsdp_turbo.ops.rope import inplace_rope
-from fsdp_turbo.ops.sinkhorn import hc_split_sinkhorn
 
 from .activation import limited_swiglu, silu_mul
 from .engram import Engram, EngramLayout
@@ -401,9 +400,6 @@ class Block(nn.Module):
         self.hc_mult = hc_mult = args.hc_mult
         self.hc_sinkhorn_iters = args.hc_sinkhorn_iters
         self.hc_eps = args.hc_eps
-        self.use_fused_mhc = args.use_fused_mhc
-        if self.use_fused_mhc and (self.hc_mult != 4 or self.hc_sinkhorn_iters != 20):
-            raise ValueError("Fused MHC requires hc_mult=4 and hc_sinkhorn_iters=20")
         mix_hc = (2 + hc_mult) * hc_mult
         hc_dim = hc_mult * args.dim
         with set_dtype(torch.float32):
@@ -415,25 +411,7 @@ class Block(nn.Module):
             self.hc_ffn_scale = nn.Parameter(torch.empty(3))
         # Stateless computation boundaries: hc_* parameters stay on this Block.
         self.mhc_pre = MHCPre(args)
-        self.mhc_post = MHCPost(args)
-
-    def hc_mixes(self, x: torch.Tensor, hc_fn: torch.Tensor, hc_scale: torch.Tensor, hc_base: torch.Tensor):
-        """x: [b,s,hc,d], hc_fn: [mix_hc, hc*d], hc_scale: [3], hc_base: [mix_hc]. Returns the
-        pre / post / comb coefficients, split out of one projection of the flattened stream.
-        """
-        # normalized over the whole flattened hc*d stream, one statistic per token
-        x = x.flatten(2).float()
-        rsqrt = torch.rsqrt(x.square().mean(-1, keepdim=True) + self.norm_eps)
-        mixes = F.linear(x, hc_fn.float()) * rsqrt
-        return hc_split_sinkhorn(
-            mixes,
-            hc_scale,
-            hc_base,
-            hc_mult=self.hc_mult,
-            sinkhorn_iters=self.hc_sinkhorn_iters,
-            eps=self.hc_eps,
-            use_eager=True,
-        )
+        self.mhc_post = MHCPost()
 
     def hc_pre(self, x: torch.Tensor, pre_mix: torch.Tensor):
         """Collapse the hc copies into one, weighted by pre_mix. [b,s,hc,d] x [b,s,hc] -> [b,s,d]"""

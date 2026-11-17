@@ -35,34 +35,33 @@ class _TileKernelsMhcPostFunction(torch.autograd.Function):
     def forward(ctx, x, residual, post, comb):
         # The raw forward kernel does not register its backward with autograd.
         try:
-            from tile_kernels.mhc import mhc_post_fwd
+            from tile_kernels.mhc import mhc_post_bwd, mhc_post_fwd
         except ImportError as error:
-            raise RuntimeError(
+            raise ModuleNotFoundError(
                 "TileKernels mHC post requires matching tile-kernels and TileLang "
-                "packages for Ascend 950. Disable model.tilekernels.tilekernels_mhc_post "
-                "to restore the original backend."
+                "packages for Ascend 950. Set ops.mhc_post to eager to use PyTorch."
             ) from error
+        # Resolve both kernels before forward so missing backward can fall back.
+        ctx.backward_kernel = mhc_post_bwd
         ctx.save_for_backward(x, residual, post, comb)
         return mhc_post_fwd(x, residual, post.unsqueeze(-1), comb)
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_output):
-        from tile_kernels.mhc import mhc_post_bwd
-
         x, residual, post, comb = ctx.saved_tensors
-        grad_x, grad_residual, grad_post, grad_comb = mhc_post_bwd(
+        grad_x, grad_residual, grad_post, grad_comb = ctx.backward_kernel(
             x, residual, post.unsqueeze(-1), comb, grad_output.contiguous()
         )
         return grad_x, grad_residual, grad_post.squeeze(-1), grad_comb
 
 
-@register_op("tilekernels_mhc_post", "npu")
-def tilekernels_mhc_post_npu(
-    x: torch.Tensor,
+@register_op("mhc_post", "tilekernels", devices=("npu",))
+def mhc_post(
+    h_out: torch.Tensor,
     residual: torch.Tensor,
-    post: torch.Tensor,
-    comb: torch.Tensor,
+    h_post: torch.Tensor,
+    h_res: torch.Tensor,
 ) -> torch.Tensor:
     """Run BF16 streams and FP32 mixes, adapting strides without shape routing.
 
@@ -72,5 +71,5 @@ def tilekernels_mhc_post_npu(
     """
     _validate_device(residual.device)
     return _TileKernelsMhcPostFunction.apply(
-        x.contiguous(), residual.contiguous(), post.float().contiguous(), comb.float().contiguous()
+        h_out.contiguous(), residual.contiguous(), h_post.float().contiguous(), h_res.float().contiguous()
     )

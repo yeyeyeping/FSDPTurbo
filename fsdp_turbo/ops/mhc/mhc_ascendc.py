@@ -79,8 +79,8 @@ def _get_mhc_ops() -> _MhcOps:
             namespace.mhc_post_backward.default,
         )
     except AttributeError as error:
-        raise RuntimeError(
-            "use_fused_mhc=True requires mhc_pre_sinkhorn_premix, "
+        raise ModuleNotFoundError(
+            "The mHC ascendc backend requires mhc_pre_sinkhorn_premix, "
             "mhc_pre_sinkhorn_premix_backward, mhc_post and mhc_post_backward from "
             "matching cann_ops_transformer packages, including experimental premix "
             "forward/backward operators (Ascend 950 requires PR #13280). " + "; ".join(errors)
@@ -239,8 +239,8 @@ def _validate_pre_inputs(
         raise ValueError("Fused MHC operators currently require hc_mult=4 and num_iters=20")
 
 
-@register_op("fused_mhc_pre_sinkhorn_premix", "npu")
-def fused_mhc_pre_sinkhorn_premix(
+@register_op("mhc_pre_sinkhorn_premix", "ascendc", devices=("npu",))
+def mhc_pre_sinkhorn_premix(
     x: torch.Tensor,
     phi: torch.Tensor,
     alpha: torch.Tensor,
@@ -311,8 +311,8 @@ def fused_mhc_pre_sinkhorn_premix(
     return h_in, h_post, h_res.unflatten(-1, (hc_mult, hc_mult)), h_pre
 
 
-@register_op("fused_mhc_post", "npu")
-def fused_mhc_post(
+@register_op("mhc_post", "ascendc", devices=("npu",))
+def mhc_post(
     h_out: torch.Tensor,
     residual: torch.Tensor,
     h_post: torch.Tensor,
@@ -335,4 +335,4 @@ def fused_mhc_post(
     )
 
 
-__all__ = ["fused_mhc_post", "fused_mhc_pre_sinkhorn_premix"]
+__all__ = ["mhc_post", "mhc_pre_sinkhorn_premix"]

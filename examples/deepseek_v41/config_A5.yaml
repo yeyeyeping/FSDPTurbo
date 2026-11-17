@@ -27,8 +27,6 @@ model:
   use_fused_lightning_indexer: true
   # Use CANN Compressor/CompressorGrad for compressed-KV pooling.
   use_fused_compressor: true
-  # Use CANN MhcPreSinkhornPremix/MhcPost training kernels.
-  use_fused_mhc: true
   # Use the triton in-place RoPE kernel (mindspeed_ops.api.triton.inplace_rope)
   # over the trailing rotary block on NPU.
   use_triton_inplace_rope: true
@@ -41,10 +39,9 @@ model:
   # Select reference, PyPTO-Pro or TileKernels Engram gating.
   # The pypto backend retains its eager fallback when pypto_pro is unavailable.
   engram_gate_impl: eager  # eager, pypto, tilekernels
-  # --- Optional TileKernels backend (independent from model fused operators) ---
-  tilekernels:
-    tilekernels_mhc_post: false
-    # Add future operator switches here after separate validation.
+ops:
+  mhc_pre_sinkhorn_premix: ascendc
+  mhc_post: ascendc
 
 # --- Optimizer Configuration ---
 optimizer:

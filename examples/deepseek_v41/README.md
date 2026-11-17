@@ -206,9 +206,9 @@ SparseFlashMla 路径时，设置 `FSDP_TURBO_CMP_MASK_MODE_WITHOUT_KV=3`；A5
 | Lightning Indexer 融合算子 | 可选；支持 Atlas A3（Ascend 910_93）、Ascend 910B/910C 和 Ascend950DT |
 | SparseLightningIndexerKLLossGrad 融合算子 | `model.indexer_loss_coeff` 默认为 `0.0`，设为正值时启用辅助梯度。`model.use_fused_lightning_indexer_loss` 默认为 `false`，使用 PyTorch；设为 `true` 时优先使用融合 SLIG，缺少算子或输入形状不受支持时回退到 PyTorch。 |
 | LightningIndexerKLLoss 融合算子 | 设置 `model.track_indexer_kl_loss: true` 且 `model.indexer_loss_coeff > 0`，在日志步记录 `Indexer KL`。`model.use_fused_indexer_kl_loss` 控制 KL 标量计算：默认 `true`，优先使用融合算子，不支持时回退；设为 `false` 时使用输入设备上的 PyTorch 实现。指标按有效 query 取平均、跨层求和并乘以 `indexer_loss_coeff`，不参与梯度计算。 |
-| MhcPreSinkhornPremix/MhcPost 融合算子 | 可选；设置 `model.use_fused_mhc: true` |
-| TileKernels MhcPost | Ascend 950 可选；设置 `model.tilekernels.tilekernels_mhc_post: true`，仅替换 post；默认关闭 |
-| Engram Gate 后端 | `model.engram_gate_impl` 取 `eager`（默认）、`pypto` 或 `tilekernels`；TileKernels 在 Ascend 950 上保留查表与 WKV、仅替换 gate |
+| MhcPreSinkhornPremix/MhcPost融合算子 | 顶层`ops.mhc_pre_sinkhorn_premix`和`ops.mhc_post`设为`ascendc`；设为`eager`使用PyTorch实现 |
+| TileKernels MhcPost | Ascend 950PR&950DT系列产品可选；设置顶层`ops.mhc_post: tilekernels`，仅替换post |
+| Engram Gate后端 | `model.engram_gate_impl`取`eager`（默认）、`pypto`或`tilekernels`；TileKernels在Ascend 950PR&950DT系列产品上保留查表与WKV、仅替换gate |
 | Clipped SwiGLU 前反向融合 | 可选；设置 `model.use_fused_clipped_swiglu: true`，模型的 `swiglu_limit` 必须大于 0 |
 | Inplace-RoPE Triton算子 | 可选；设置 `model.use_triton_inplace_rope: true` |
 | DeepGEMM attention 输出投影 | 可选；设置 `model.use_deepgemm_wo_a: true`，仅优化 BF16 NPU 的 `wo_a` |
@@ -229,13 +229,8 @@ Ascend 910B/910C 使用 `LightningIndexerV2/SparseLightningIndexer`，Ascend950D
 `index_topk=512`，并支持64/128的PA page size。关闭融合索引器时使用PyTorch实现。当前融合路径仅接入训练/整段prefill，尚未接入逐token
 decode 的累计序列元数据。
 
-MHC 融合开关同时替换每个 Attention/FFN 前的 projection、Sinkhorn、premix，以及
-子层输出后的 residual/post 混合。训练反向分别调用
-`MhcPreSinkhornBackward` 和 `MhcPostBackward`；跨子层传递的 `h_pre` 梯度通过等价的
-小型 pre projection 保留。该路径要求算子包包含 experimental
-`MhcPreSinkhornPremix` 以及正式的 MHC backward/post 算子，并要求
-`hc_mult=4`、`hc_sinkhorn_iters=20`。当前 master 版本在 Ascend 950 上仅接受隐藏维
-4096 或 7168，因此默认的 5120 配置需等待配套算子扩展规格后才能在该平台开启。
+mHC通过顶层`ops`分别选择pre/post后端。`mhc_pre_sinkhorn_premix: ascendc`融合每个Attention/FFN前的projection、Sinkhorn和premix，`mhc_post: ascendc`融合子层输出后的残差混合。训练反向由配套CANN算子处理，包括跨子层传递的`h_pre`梯度。
+AscendC路径要求配套算子包包含premix前向、反向及post前向、反向算子，pre要求`hc_mult=4`、`hc_sinkhorn_iters=20`；可用隐藏维规格由安装的算子包决定。`MHCPre`、`MHCPost`保留独立模块边界，参数仍归属于Block。旧mHC开关已移除，完整配置见[多算子后端](../../docs/zh/features/op_backends.md)。
 
 融合压缩开关开启后，压缩率大于 1 的 KV source 层调用训练版 CANN
 `Compressor`，反向调用配套的 `CompressorGrad`；压缩率 1 仍保留普通线性投影。
@@ -246,13 +241,16 @@ MHC 融合开关同时替换每个 Attention/FFN 前的 projection、Sinkhorn、
 BSND训练使用模型原生的KV-AllGather CP。以下示例同时开启分块loss。
 
 ```yaml
+ops:
+  mhc_pre_sinkhorn_premix: eager
+  mhc_post: eager
 distributed:
   kv_allgather_parallel_size: 2
 ```
 
 TP、Ulysses和KCP均设为1，关闭`memory.chunk_batch`。示例Trainer按CP大小和各层压缩比向右补齐序列，补齐后长度须在`data.max_seq_length`以内。各rank传入完整、未移位的`labels`。
 
-允许开启`model.use_sparse_flash_attn`、`use_fused_lightning_indexer`、`use_fused_compressor`、`use_fused_mhc`、`use_fused_clipped_swiglu`和`use_fused_vision_flash_attn`。
+允许开启`model.use_sparse_flash_attn`、`use_fused_lightning_indexer`、`use_fused_compressor`、`use_fused_clipped_swiglu`和`use_fused_vision_flash_attn`。mHC通过顶层`ops.mhc_pre_sinkhorn_premix: ascendc`和`ops.mhc_post: ascendc`选择AscendC实现。
 
 按Block开启重计算时，显式传入跨层KV和索引状态，并完整重放CP/EP通信。
 

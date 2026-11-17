@@ -33,6 +33,7 @@ from fsdp_turbo.memory.op_replay.op_replay import OpReplayScopeConfig
 from fsdp_turbo.memory.swap.swap_manager import SwapPlanConfig
 from fsdp_turbo.memory.swap.quantizer import QUANTIZERS, Fp8BlockwiseQuantizer
 from fsdp_turbo.ops.quantize import fp8_payload_quant_supported
+from fsdp_turbo.ops.registry import Backend, validate_op_backends
 
 logger = logging.getLogger(__name__)
 
@@ -66,7 +67,6 @@ class ModelConfig:
     # npu_fusion_attention; 0 keeps the bit-exact eager path.
     npu_fused_attention: bool = True
     use_fused_compressor: bool = False
-    use_fused_mhc: bool = False
     use_fused_clipped_swiglu: bool = False
     # Use the triton in-place RoPE kernel (mindspeed_ops.api.triton.inplace_rope)
     # over the trailing rotary block on NPU.
@@ -86,11 +86,6 @@ class ModelConfig:
     mtp_loss_scaling_factor: float = 0.1
     use_fused_causal_conv1d: bool = False
     use_fused_gdn: bool = False
-    tilekernels: Dict[str, bool] = field(
-        default_factory=lambda: {
-            "tilekernels_mhc_post": False,
-        }
-    )
     # Perf-test switch: skip checkpoint reading, build the network on the
     # meta device and zero-fill per-rank shards after FSDP sharding. Values
     # are meaningless; keep False whenever real weights are needed.
@@ -593,10 +588,12 @@ class FSDPTurboConfig:
     # Shared remote-memory-pool (ralloc) connection detail used when any
     # feature's ``backend`` switch is 'bigmemory'.
     dram_pool: DramPoolConfig = field(default_factory=DramPoolConfig)
+    ops: Dict[str, Backend | None] = field(default_factory=dict)
 
     def __post_init__(self):
         if not isinstance(self.distributed.split_com_groups, bool):
             raise ValueError("distributed.split_com_groups must be a boolean.")
+        self.validate_ops_config()
         self.validate_model_config()
         self.validate_indexer_loss_config()
         self.validate_data_config()
@@ -690,17 +687,12 @@ class FSDPTurboConfig:
         ):
             raise ValueError("memory.mm_merge_chunk_tokens must be a non-negative integer.")
 
+    def validate_ops_config(self) -> None:
+        """Validate top-level per-operator backend selections."""
+        validate_op_backends(self.ops)
+
     def validate_model_config(self) -> None:
         """Validate model loading configuration."""
-        if not isinstance(self.model.tilekernels, dict):
-            raise ValueError("model.tilekernels must be a dict / YAML mapping.")
-        supported_tilekernels = {"tilekernels_mhc_post"}
-        for name, enabled in self.model.tilekernels.items():
-            if name not in supported_tilekernels:
-                supported = ", ".join(sorted(supported_tilekernels))
-                raise ValueError(f"Unknown model.tilekernels key '{name}'; supported keys: {supported}.")
-            if not isinstance(enabled, bool):
-                raise ValueError(f"model.tilekernels.{name} must be a boolean.")
         if self.model.config_path is not None and (
             not isinstance(self.model.config_path, str) or not self.model.config_path.strip()
         ):
@@ -1075,14 +1067,14 @@ class FSDPTurboConfig:
                 raise ValueError("DeepSeek-V4.1 CP currently supports BSND input only.")
             if any(
                 (
-                    any(self.model.tilekernels.values()),
+                    self.ops.get("mhc_post") == "tilekernels",
                     self.model.use_triton_inplace_rope,
                     self.model.use_deepgemm_wo_a,
                     self.model.use_fused_partial_rotary,
                 )
             ):
                 raise ValueError(
-                    "DeepSeek-V4.1 BSND CP requires tilekernels.tilekernels_mhc_post, use_triton_inplace_rope, "
+                    "DeepSeek-V4.1 BSND CP requires the tilekernels mhc_post backend, use_triton_inplace_rope, "
                     "use_deepgemm_wo_a and use_fused_partial_rotary to be disabled."
                 )
 
@@ -1774,6 +1766,13 @@ def load_config_from_yaml(yaml_path):
 
     # Extract top-level sub-configs (promoted from old TrainConfig)
     model_raw = raw.pop("model", None)
+    if isinstance(model_raw, dict) and "ops" in model_raw:
+        raise ValueError("ops must be a top-level YAML mapping alongside model, not model.ops.")
+    if isinstance(model_raw, dict) and {"use_fused_mhc", "tilekernels"} & model_raw.keys():
+        raise ValueError(
+            "model.use_fused_mhc and model.tilekernels have been removed; "
+            "configure mhc_pre_sinkhorn_premix and mhc_post in top-level ops."
+        )
     optimizer_raw = raw.pop("optimizer", None)
     data_raw = raw.pop("data", None)
     run_raw = raw.pop("run", None)

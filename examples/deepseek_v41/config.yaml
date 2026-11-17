@@ -11,15 +11,12 @@ model:
   use_sparse_flash_attn: true
   use_fused_lightning_indexer: true
   use_fused_compressor: true
-  # Keeps CANN pre, and CANN post whenever TileKernels is not selected.
-  use_fused_mhc: true
   use_triton_inplace_rope: true
   use_fused_vision_flash_attn: true
   engram_gate_impl: eager  # eager, pypto, tilekernels
-  # Enable TileKernels mHC post without shape routing.
-  tilekernels:
-    tilekernels_mhc_post: false
-    # Future operator switches belong here, after separate validation.
+ops:
+  mhc_pre_sinkhorn_premix: ascendc
+  mhc_post: ascendc
 
 optimizer:
   optimizer_type: "AdamW"

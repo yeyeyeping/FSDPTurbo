@@ -14,7 +14,6 @@
 import logging
 
 # Register the lazy adapter before imports of optional native libraries.
-from fsdp_turbo.ops.npu.tilekernels_mhc import tilekernels_mhc_post_npu
 from fsdp_turbo.ops.npu.tilekernels_engram import tilekernels_engram_gate_npu
 from fsdp_turbo.ops.npu.cce_loss import cce_loss_npu
 from fsdp_turbo.ops.npu.payload_quant import (
@@ -65,7 +64,6 @@ from fsdp_turbo.ops.npu.sparse_attention import (
 )
 from fsdp_turbo.ops.npu.compressor import fused_compressor
 from fsdp_turbo.ops.npu.lightning_indexer import fused_lightning_indexer
-from fsdp_turbo.ops.npu.mhc import fused_mhc_post, fused_mhc_pre_sinkhorn_premix
 from fsdp_turbo.ops.npu.vision_flash_attention import fused_vision_flash_attention
 from fsdp_turbo.ops.npu.hf32_linear import hf32_linear_npu
 from fsdp_turbo.ops.npu.flash_attn import flash_attention_npu
@@ -166,12 +164,9 @@ __all__ = [
     'npu_sparse_flash_mla',
     'fused_compressor',
     'fused_lightning_indexer',
-    'fused_mhc_post',
-    'fused_mhc_pre_sinkhorn_premix',
     'fused_vision_flash_attention',
     'hf32_linear_npu',
     'flash_attention_npu',
     'rotary_mul_npu',
-    'tilekernels_mhc_post_npu',
     'tilekernels_engram_gate_npu',
 ]
