@@ -1,17 +1,6 @@
 # coding=utf-8
-# Copyright (c) 2026, Huawei Technologies Co., Ltd. All rights reserved.
-# Copyright 2025-2026 The Moonshot AI Team and HuggingFace Inc. team. All rights reserved.
-# Copyright c) 2026 Tenstorrent AI
-# 2025-2026 The Moonshot AI Team DeepSeek-AI and HuggingFace Inc. team. All rights reserved
-# 2026 Tenstorrent AI ULC
+# Copyright 2026 Huawei Technologies Co., Ltd.
 #
-# The code is based on llava (llava/modeling_llava.py), but modified for Kimi-K3.
-#
-# Licensing Information:
-# - Code derived from llava (llava/modeling_llava.py) is licensed under the Apache License, Version 2.0.
-# - Other parts of the code are licensed under the MIT License.
-#
-# Apache License, Version 2.0:
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
@@ -23,6 +12,15 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# Copyright 2025-2026 The Moonshot AI Team and HuggingFace Inc. team. All rights reserved.
+# Copyright c) 2026 Tenstorrent AI
+# 2025-2026 The Moonshot AI Team DeepSeek-AI and HuggingFace Inc. team. All rights reserved
+# 2026 Tenstorrent AI ULC
+# The code is based on llava (llava/modeling_llava.py), but modified for Kimi-K3.
+#
+# Licensing Information:
+# - Code derived from llava (llava/modeling_llava.py) is licensed under the Apache License, Version 2.0.
+# - Other parts of the code are licensed under the MIT License.
 #
 # MIT License:
 # Permission is hereby granted, free of charge, to any person obtaining a copy

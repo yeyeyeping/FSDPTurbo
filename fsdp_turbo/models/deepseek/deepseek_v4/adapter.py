@@ -1,19 +1,23 @@
-# Copyright 2026 The HuggingFace Inc. team. All rights reserved.
-# Copyright (c) 2026, Huawei Technologies Co., Ltd. All rights reserved.
-#
-# This file is adapted from the DeepSeek-V4 reference model implementation
-# (DeepSeek-AI official release) for FSDPTurbo training: dense-attention and
-# FSDPTurbo adaptations (expert-parallel dispatch, reduced config, hash-MoE
-# buffers).
+# Copyright 2026 Huawei Technologies Co., Ltd.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at LICENSE (Apache-2.0) in the repo root.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# Copyright 2026 The HuggingFace Inc. team. All rights reserved.
+#
+# This file is adapted from the DeepSeek-V4 reference model implementation
+# (DeepSeek-AI official release) for FSDPTurbo training: dense-attention and
+# FSDPTurbo adaptations (expert-parallel dispatch, reduced config, hash-MoE
+# buffers).
+# You may obtain a copy of the License at LICENSE (Apache-2.0) in the repo root.
 """Trainable causal-LM adapter over the stock transformers DeepSeek-V4 model.
 
 The model itself is ``transformers >= 5.8.1``'s

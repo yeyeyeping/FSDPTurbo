@@ -1,0 +1,137 @@
+project: Ascend/FSDPTurbo
+directories:
+  - path: "./fsdp_turbo/"
+    type: source
+files:
+  - path: "./examples/deepseek_v41/data_process/generate_mock_data_for_vlmodel.py"
+    type: upstream
+  - path: "./examples/deepseekv4/load_weights.py"
+    type: upstream
+  - path: "./examples/deepseekv4/run.sh"
+    type: upstream
+  - path: "./examples/deepseekv4/train.py"
+    type: upstream
+  - path: "./fsdp_turbo/distributed/dist_ops.py"
+    type: upstream
+  - path: "./fsdp_turbo/distributed/expert_parallel/dispatcher.py"
+    type: upstream
+  - path: "./fsdp_turbo/distributed/expert_parallel/domino_dispatcher.py"
+    type: upstream
+  - path: "./fsdp_turbo/distributed/expert_parallel/moonep/__init__.py"
+    type: upstream
+  - path: "./fsdp_turbo/distributed/expert_parallel/utils.py"
+    type: upstream
+  - path: "./fsdp_turbo/distributed/fine_grained_fully_shard/fully_shard.py"
+    type: upstream
+  - path: "./fsdp_turbo/distributed/fine_grained_fully_shard/utils.py"
+    type: upstream
+  - path: "./fsdp_turbo/distributed/fully_shard_parallel/fully_shard_parallel.py"
+    type: upstream
+  - path: "./fsdp_turbo/memory/chunk_batch/chunk_batch.py"
+    type: upstream
+  - path: "./fsdp_turbo/models/deepseek/deepseek_v4/adapter.py"
+    type: upstream
+  - path: "./fsdp_turbo/models/deepseek/deepseek_v4/modeling.py"
+    type: upstream
+  - path: "./fsdp_turbo/models/deepseek/deepseek_v41/experts.py"
+    type: upstream
+  - path: "./fsdp_turbo/models/deepseek/deepseek_v41/model_args.py"
+    type: upstream
+  - path: "./fsdp_turbo/models/deepseek/deepseek_v41/state_dict_adapter.py"
+    type: upstream
+  - path: "./fsdp_turbo/models/glm/glm53/modeling_glm53.py"
+    type: upstream
+  - path: "./fsdp_turbo/models/glm5_next/configuration_glm5_next.py"
+    type: upstream
+  - path: "./fsdp_turbo/models/glm5_next/modeling_glm5_next.py"
+    type: upstream
+  - path: "./fsdp_turbo/models/kimi/kimi_k3/configuration_kimi_k3.py"
+    type: upstream
+  - path: "./fsdp_turbo/models/kimi/kimi_k3/kimi_k3_cp.py"
+    type: upstream
+  - path: "./fsdp_turbo/models/kimi/kimi_k3/modeling_kimi_k3.py"
+    type: upstream
+  - path: "./fsdp_turbo/models/kimi/kimi_k3/modeling_kimi_linear.py"
+    type: upstream
+  - path: "./fsdp_turbo/models/kimi/kimi_k31/modeling_kimi_k31.py"
+    type: upstream
+  - path: "./fsdp_turbo/models/kimi/kimi_k31/modeling_kimi_linear.py"
+    type: upstream
+  - path: "./fsdp_turbo/models/minimax/minimax_h3/constants.py"
+    type: upstream
+  - path: "./fsdp_turbo/models/minimax/minimax_h3/flow_match.py"
+    type: upstream
+  - path: "./fsdp_turbo/models/minimax/minimax_h3/modeling_minimax_h3.py"
+    type: upstream
+  - path: "./fsdp_turbo/models/qwen/modeling_qwen4_exp.py"
+    type: upstream
+  - path: "./fsdp_turbo/models/qwen/qwen3_5/modeling_qwen3_5.py"
+    type: upstream
+  - path: "./fsdp_turbo/models/qwen/qwen3_5_moe/modeling_qwen3_5_moe.py"
+    type: upstream
+  - path: "./fsdp_turbo/models/qwen/qwen3_5_moe/qwen3_5.py"
+    type: upstream
+  - path: "./fsdp_turbo/models/qwen/qwen3_5_moe/qwen3_5_moe_cp.py"
+    type: upstream
+  - path: "./fsdp_turbo/modules/gated_delta_net.py"
+    type: upstream
+  - path: "./fsdp_turbo/modules/hyper_connection.py"
+    type: upstream
+  - path: "./fsdp_turbo/modules/mtp.py"
+    type: upstream
+  - path: "./fsdp_turbo/modules/short_conv.py"
+    type: upstream
+  - path: "./fsdp_turbo/ops/causal_conv1d.py"
+    type: upstream
+  - path: "./fsdp_turbo/ops/cpu/grouped_matmul.py"
+    type: upstream
+  - path: "./fsdp_turbo/ops/cpu/mx_quant.py"
+    type: upstream
+  - path: "./fsdp_turbo/ops/cpu/permute.py"
+    type: upstream
+  - path: "./fsdp_turbo/ops/cpu/sinkhorn.py"
+    type: upstream
+  - path: "./fsdp_turbo/ops/cpu/situ_glu.py"
+    type: upstream
+  - path: "./fsdp_turbo/ops/cuda/permute.py"
+    type: upstream
+  - path: "./fsdp_turbo/ops/npu/chunk_gdn_ascendc.py"
+    type: upstream
+  - path: "./fsdp_turbo/ops/npu/chunk_kda_ascendc.py"
+    type: upstream
+  - path: "./fsdp_turbo/ops/npu/engram_pypto/__init__.py"
+    type: upstream
+  - path: "./fsdp_turbo/ops/npu/engram_pypto/engram_backward_impl.py"
+    type: upstream
+  - path: "./fsdp_turbo/ops/npu/engram_pypto/engram_forward_impl.py"
+    type: upstream
+  - path: "./fsdp_turbo/ops/npu/kda_p2p.py"
+    type: upstream
+  - path: "./fsdp_turbo/ops/npu/mx_post_quant_weight.py"
+    type: upstream
+  - path: "./fsdp_turbo/ops/npu/permute.py"
+    type: upstream
+  - path: "./fsdp_turbo/ops/npu/situ_glu.py"
+    type: upstream
+  - path: "./fsdp_turbo/ops/triton/causal_conv1d.py"
+    type: upstream
+  - path: "./fsdp_turbo/ops/triton/causal_conv1d_kernel.py"
+    type: upstream
+  - path: "./fsdp_turbo/ops/triton/chunkloss_cce_kernels.py"
+    type: upstream
+  - path: "./fsdp_turbo/ops/triton/utils.py"
+    type: upstream
+  - path: "./fsdp_turbo/optimizer/muon.py"
+    type: upstream
+  - path: "./fsdp_turbo/quantization/__init__.py"
+    type: upstream
+  - path: "./fsdp_turbo/utils/device.py"
+    type: upstream
+  - path: "./tests/system_tests/model/deepseekv4/modeling_deepseek_v4.py"
+    type: upstream
+  - path: "./tests/system_tests/model/glm5.3_flash/run_test_glm5_3_flash.sh"
+    type: upstream
+  - path: "./tests/system_tests/model/qwen3.8_flash_next/test_qwen3_8_flash_next.py"
+    type: upstream
+  - path: "./tests/unit_tests/distributed/expert_parallel/moonep/test_settings.py"
+    type: upstream

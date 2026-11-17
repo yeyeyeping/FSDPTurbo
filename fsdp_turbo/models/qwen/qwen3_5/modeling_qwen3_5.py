@@ -1,5 +1,4 @@
-# Copyright (c) 2026, Huawei Technologies Co., Ltd. All rights reserved.
-# Copyright 2025 The Qwen Team and The HuggingFace Inc. team. All rights reserved.
+# Copyright 2026 Huawei Technologies Co., Ltd.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -12,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# Copyright 2025 The Qwen Team and The HuggingFace Inc. team. All rights reserved.
 """Qwen3.5 model with portable core operators and the Turbo forward and loss."""
 
 from collections.abc import Callable
