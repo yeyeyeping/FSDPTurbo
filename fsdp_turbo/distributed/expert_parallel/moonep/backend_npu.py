@@ -294,6 +294,41 @@ class _NpuProjectionPool(ProjectionPoolResources):
         self.owner_grad.tensor.zero_()
         self.reduce_slots.tensor.zero_()
 
+        # One pooled full-home per matrix shape. Every layer refills it from
+        # the FSDP2 parameter; there is no per-layer VMM home.
+        self.gathered_home = None
+        self.gathered_full_weight = None
+        self.gathered_mapping = None
+        self.gathered_gemm_weight = None
+        if runtime.fsdp_owned_weights:
+            self.gathered_home = _NpuChunk(
+                imports, [epn, out_features, in_features], torch.bfloat16, device, "gathered home"
+            )
+            self.gathered_home.tensor.zero_()
+            self.gathered_full_weight = imports.buffer_c.create_full_projection_tensor(
+                self.gathered_home.tensor,
+                self.slot_weight.tensor,
+                runtime.num_experts,
+                slots,
+                runtime.rank,
+                device,
+            )
+            imports.buffer_c.attach_local_source_vas(
+                self.gathered_full_weight, self.gathered_home.source_va, self.slot_weight.source_va
+            )
+            self.gathered_mapping = _NpuSegmentedMapping(
+                imports,
+                [self.gathered_home.mem_handle, self.slot_weight.mem_handle],
+                [self.gathered_home.exact_bytes, self.slot_weight.exact_bytes],
+                device,
+            )
+            self.gathered_gemm_weight = imports.buffer_c.create_sym_tensor_from_ptr(
+                self.gathered_mapping.base,
+                [epn + slots, out_features, in_features],
+                torch.bfloat16,
+                torch.device(get_accelerator_name(), device),
+            )
+
         # FP32 [E+B] descriptor for reduce_projection_grads. Only the home and
         # slot segments are mapped; the library reads the attached source VAs.
         self.full_grad = imports.buffer_c.create_full_projection_tensor(
@@ -319,6 +354,16 @@ class _NpuProjectionPool(ProjectionPoolResources):
             # .destroy() unmaps; dropping the reference alone would leak it.
             self.full_grad._projection.destroy()
             self.full_grad = None
+        self.gathered_gemm_weight = None
+        if self.gathered_full_weight is not None:
+            self.gathered_full_weight._projection.destroy()
+            self.gathered_full_weight = None
+        if self.gathered_mapping is not None:
+            self.gathered_mapping.destroy()
+            self.gathered_mapping = None
+        if self.gathered_home is not None:
+            self.gathered_home.close()
+            self.gathered_home = None
         self.reduce_slots.close()
         self.owner_grad.close()
         self.slot_weight.close()
@@ -338,6 +383,18 @@ class _NpuProjection(ProjectionResources):
         epn = runtime.experts_per_rank
         slots = runtime.prefetch_slots
         self.pool = pool
+        self._owns_home = True
+        self.mapping = None
+        if runtime.fsdp_owned_weights:
+            if pool.gathered_home is None:
+                raise RuntimeError("MoonEP fsdp_owned_weights requires a pooled full-home buffer.")
+            # Alias the single pooled home. close() must not free it.
+            self._owns_home = False
+            self.home = None
+            self.home_weight = pool.gathered_home.tensor
+            self.full_weight = pool.gathered_full_weight
+            self.gemm_weight = pool.gathered_gemm_weight
+            return
         self.home = _NpuChunk(imports, [epn, out_features, in_features], torch.bfloat16, device, "home weight")
         self.home_weight = self.home.tensor
 
@@ -369,17 +426,19 @@ class _NpuProjection(ProjectionResources):
 
     def close(self) -> None:
         self.gemm_weight = None
-        if self.full_weight is not None:
+        if self._owns_home and self.full_weight is not None:
             # Reserved-VA descriptor from create_full_projection_tensor;
             # destroy() only unmaps the view, physical memory stays with the
             # home/slot chunks' own allocations.
             self.full_weight._projection.destroy()
-            self.full_weight = None
+        self.full_weight = None
         self.home_weight = None
         if self.mapping is not None:
             self.mapping.destroy()
             self.mapping = None
-        self.home.close()
+        if self.home is not None:
+            self.home.close()
+            self.home = None
 
 
 class NpuMoonEPBackend(MoonEPBackend):

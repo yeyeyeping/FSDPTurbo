@@ -5,9 +5,10 @@
 # Chains the per-tensor and absolute-reference checks that already ship in this
 # directory, pinned to the three 8-card expert layouts worth looking at:
 #
-#   A) EP=8              per-tensor vs a replicated reference  (test_moonep.py)
+#   A) EP=8              per-tensor vs a replicated reference  (test_moonep.py, efsdp=1)
 #   B) EDP=2 x EP=4      absolute world-summed reference       (test_moonep_edp_ref.py)
 #   C) EDP=4 x EP=2      absolute world-summed reference       (test_moonep_edp_ref.py)
+#   D) EFSDP=4 x EP=2    per-tensor vs replicated reference    (test_moonep.py, efsdp>1)
 #
 # A proves dispatch/prefetch/GEMM/combine and the home-rank reduction are
 # bit-close to a naive MoE. B and C additionally exercise the cross-replica
@@ -65,9 +66,10 @@ echo ""
 echo "============================================================"
 echo ">>> A) EP=8 per-tensor vs replicated reference"
 echo "============================================================"
-NUM_NPUS_PER_NODE=8 MOONEP_EXPERTS_PER_RANK="${MOONEP_EXPERTS_PER_RANK:-4}" \
+NUM_NPUS_PER_NODE=8 MOONEP_EFSDP=1 MOONEP_EXPERTS_PER_RANK="${MOONEP_EXPERTS_PER_RANK:-4}" \
     bash "${SCRIPT_DIR}/run_test_moonep.sh"
-NAMES+=("A: EP=8 per-tensor"); CODES+=("$?")
+CODES+=("$?")
+NAMES+=("A: EP=8 per-tensor")
 
 # B) EDP=2 x EP=4 absolute reference. E pinned so both EDP arms are the same model.
 echo ""
@@ -76,7 +78,8 @@ echo ">>> B) EDP=2 x EP=4 absolute reference"
 echo "============================================================"
 MOONEP_EDP=2 MOONEP_EP=4 MOONEP_NUM_EXPERTS="${MOONEP_NUM_EXPERTS:-16}" \
     bash "${SCRIPT_DIR}/run_test_moonep_edp_ref.sh"
-NAMES+=("B: EDP=2xEP=4 abs-ref"); CODES+=("$?")
+CODES+=("$?")
+NAMES+=("B: EDP=2xEP=4 abs-ref")
 
 # C) EDP=4 x EP=2 absolute reference, same E.
 echo ""
@@ -85,7 +88,18 @@ echo ">>> C) EDP=4 x EP=2 absolute reference"
 echo "============================================================"
 MOONEP_EDP=4 MOONEP_EP=2 MOONEP_NUM_EXPERTS="${MOONEP_NUM_EXPERTS:-16}" \
     bash "${SCRIPT_DIR}/run_test_moonep_edp_ref.sh"
-NAMES+=("C: EDP=4xEP=2 abs-ref"); CODES+=("$?")
+CODES+=("$?")
+NAMES+=("C: EDP=4xEP=2 abs-ref")
+
+# D) EFSDP=4 x EP=2. E/R stays 4 so the 512x512 block stays 2 MiB aligned.
+echo ""
+echo "============================================================"
+echo ">>> D) EFSDP=4 x EP=2 per-tensor vs replicated reference"
+echo "============================================================"
+MOONEP_EP=2 MOONEP_EFSDP=4 MOONEP_EXPERTS_PER_RANK=4 \
+    bash "${SCRIPT_DIR}/run_test_moonep.sh"
+CODES+=("$?")
+NAMES+=("D: EFSDP=4xEP=2 per-tensor")
 
 echo ""
 echo "============================================================"
@@ -102,7 +116,7 @@ for i in "${!NAMES[@]}"; do
 done
 echo ""
 if [[ "${status}" -eq 0 ]]; then
-    echo "ALL PASS: MoonEP matches the reference on all three 8-card layouts."
+    echo "ALL PASS: MoonEP matches the reference on all four 8-card layouts."
 else
     echo "FAILURES above; see each arm's log under ./logs."
 fi

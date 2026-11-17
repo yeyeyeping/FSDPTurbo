@@ -15,6 +15,7 @@
 | A | EP=8（4 专家/卡，E=32） | `test_moonep.py` | dispatch / 预取 / 专家 GEMM / combine / home-rank 归约，逐张量对「每卡持全部专家的朴素 MoE」 |
 | B | EDP=2 × EP=4 | `test_moonep_edp_ref.py` | 在 A 的基础上额外验证 EDP>1 的跨副本梯度 SUM，对世界求和的绝对参考 |
 | C | EDP=4 × EP=2 | `test_moonep_edp_ref.py` | 同 B，另一种 EDP/EP 切分 |
+| D | EFSDP=4 × EP=2 | `test_moonep.py`（`MOONEP_EFSDP=4`） | 两阶段挂接：先 EP 切分，再专家 FSDP2，最后镜像到池化 VMM；逐张量对复制参考 |
 
 ```bash
 source /usr/local/Ascend/ascend-toolkit/set_env.sh

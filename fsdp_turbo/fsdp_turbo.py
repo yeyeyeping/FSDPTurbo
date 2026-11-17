@@ -173,6 +173,8 @@ class FSDPTurbo(torch.nn.Module):
                 enabled=plan.reuse_dispatch_splits,
                 cache_cap=plan.dispatch_split_cache_cap,
             )
+            efsdp = self.parallel_state.expert_fully_shard_parallel_size
+            moonep_efsdp = plan.dispatcher == "moonep" and efsdp > 1
             from fsdp_turbo.quantization.cache import cached_weight_quant
 
             quant_plan = self.config.quantization.quantization_plan
@@ -189,7 +191,7 @@ class FSDPTurbo(torch.nn.Module):
                     weight_quant_fn=cached_weight_quant,
                 ),
             )
-            if plan.dispatcher != "moonep":
+            if plan.dispatcher != "moonep" or moonep_efsdp:
                 self.model = expert_fully_shard_modules(
                     self.model,
                     self.parallel_state.get_device_mesh("edp_efsdp"),

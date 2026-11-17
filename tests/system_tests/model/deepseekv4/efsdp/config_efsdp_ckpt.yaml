@@ -1,0 +1,101 @@
+# DeepSeek-V4 tiny + MoonEP + DCP smoke via FSDPTurbo Trainer/Checkpointer.
+# Topology (ep, efsdp, edp) is overridden from env in the test runner.
+
+model:
+  model_name_or_path: "deepseek4_tiny"
+  tokenizer_name_or_path: "examples/deepseekv4/tokenizer"
+  torch_dtype: "bf16"
+
+optimizer:
+  optimizer_type: "AdamW"
+  weight_decay: 0.01
+  adam_beta1: 0.9
+  adam_beta2: 0.95
+  adam_epsilon: 1.0e-8
+  lr: 1.0e-5
+  warmup_ratio: 0.0
+  lr_scheduler_type: "ConstantLR"
+  min_lr: 1.0e-6
+  clip_grad: 1.0
+
+run:
+  seed: 42
+  deterministic: true
+  max_steps: 6
+  num_train_epochs: 1
+  gradient_accumulation_steps: 1
+  logging_steps: 1
+
+checkpoint:
+  output_dir: "./output/ckpt_dcp"
+  save_steps: 3
+  strict: true
+  save_optim: true
+  load_optim: true
+  resume_from_checkpoint: null
+
+data:
+  dataset_path: "tests/system_tests/model/deepseekv4/efsdp/data/tiny_pretrain.jsonl"
+  split: "train"
+  batch_size: 1
+  max_seq_length: 1024
+  num_workers: 0
+  pin_memory: false
+  shuffle: false
+
+distributed:
+  data_parallel_size: 1
+  fully_shard_parallel_size: 8
+  tensor_parallel_size: 1
+  kv_allgather_parallel_size: 1
+  ulysses_parallel_size: 1
+  expert_parallel_size: 2
+  expert_fully_shard_parallel_size: 4
+  expert_data_parallel_size: 1
+
+  fsdp_plan:
+    ignored_modules:
+      - model.layers.{*}.attn_hc
+      - model.layers.{*}.ffn_hc
+      - model.hc_head
+    apply_modules:
+      model.embed_tokens:
+        {}
+      model.layers.{*}:
+        {}
+      lm_head:
+        {}
+    param_dtype: "bf16"
+    reduce_dtype: "fp32"
+    output_dtype: "bf16"
+    cast_forward_inputs: true
+    num_to_forward_prefetch: 1
+    num_to_backward_prefetch: 1
+    hook_modules:
+      - model.layers.{*}
+    fsdp_implementation: "native"
+
+  tp_plan:
+    colwise_parallel: []
+    rowwise_parallel: []
+    sequence_parallel: []
+
+  ep_plan:
+    apply_modules:
+      - model.layers.{*}.mlp.experts
+    apply_efsdp_modules:
+      - model.layers.{*}.mlp.experts
+    dispatcher: "moonep"
+    fixed_router: true
+    use_fused_ops: false
+    enable_efsdp_prefetch: true
+    # moonep tokens_per_rank is derived from batch * max_seq_length (1024 here).
+
+  cp_plan:
+    ulysses_function_patches: []
+    kv_allgather_function_patches: []
+    loss_function_patches: []
+
+memory:
+  swap_activation: false
+  recompute: false

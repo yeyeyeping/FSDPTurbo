@@ -1218,7 +1218,13 @@ class FSDPTurboConfig:
             self.distributed.ep_plan.apply_efsdp_modules = []
             # EP=1 never calls expert_fully_shard_modules, so auto-filled
             # selections would put unwrapped units into prefetch lists.
-            if self.distributed.ep_plan.dispatcher != "moonep" and self.distributed.expert_parallel_size > 1:
+            moonep_needs_efsdp = (
+                self.distributed.ep_plan.dispatcher == "moonep"
+                and self.distributed.expert_fully_shard_parallel_size > 1
+            )
+            if self.distributed.expert_parallel_size > 1 and (
+                self.distributed.ep_plan.dispatcher != "moonep" or moonep_needs_efsdp
+            ):
                 self.distributed.ep_plan.apply_efsdp_modules = [
                     ep_module for ep_module in self.distributed.ep_plan.apply_modules if ep_module.endswith(".experts")
                 ]
@@ -1242,15 +1248,19 @@ class FSDPTurboConfig:
             raise ValueError(
                 "MoonEP requires expert_parallel_size > 1; use the model's local expert path when EP is disabled."
             )
-        if self.distributed.expert_fully_shard_parallel_size != 1:
+        efsdp_size = self.distributed.expert_fully_shard_parallel_size
+        if efsdp_size < 1:
+            raise ValueError("expert_fully_shard_parallel_size must be positive.")
+        if efsdp_size == 1 and ep_plan.apply_efsdp_modules:
             raise ValueError(
-                "MoonEP does not support expert FSDP; set expert_fully_shard_parallel_size=1 or use another dispatcher."
+                "MoonEP with expert_fully_shard_parallel_size=1 owns the expert weights, "
+                "so they cannot also be wrapped by expert FSDP. Leave "
+                f"ep_plan.apply_efsdp_modules empty; got {ep_plan.apply_efsdp_modules}."
             )
-        if ep_plan.apply_efsdp_modules:
+        if efsdp_size > 1 and not ep_plan.apply_efsdp_modules:
             raise ValueError(
-                "MoonEP owns the expert weights, so they cannot also be wrapped "
-                "by expert FSDP. Leave ep_plan.apply_efsdp_modules empty or use "
-                f"another dispatcher; got {ep_plan.apply_efsdp_modules}."
+                "MoonEP expert FSDP requires ep_plan.apply_efsdp_modules so the "
+                "sharded parameters can be mirrored into the pooled VMM home."
             )
         moon_cfg = ep_plan.moonep_config
         if moon_cfg is None:

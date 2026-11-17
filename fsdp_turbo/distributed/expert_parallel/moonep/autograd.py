@@ -210,10 +210,13 @@ class _MoonEPDownAndCombine(torch.autograd.Function):
         config = state.runtime.config
         async_finish = config.async_finish and state.runtime.backend.supports_async_comm
         activated, route_weights_nvs = ctx.saved_tensors
+        # Refill this layer's pooled VMM home before the backward reads it.
+        # The next layer overwrote the single shared home during the forward.
+        trace(state.runtime, "combine.backward enter")
+        state.runtime.begin_expert_layer(ctx.peer_projection, ctx.projection)
         weight = ctx.projection.gemm_weight
 
         # Queued early so the gate_up copy overlaps this GEMM.
-        trace(state.runtime, "combine.backward enter")
         state.start_prefetch(ctx.projection)
         state.start_prefetch(ctx.peer_projection)
         state.await_prefetch(ctx.projection)

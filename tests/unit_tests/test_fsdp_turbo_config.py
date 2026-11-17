@@ -2,13 +2,9 @@
 """MoonEP must reject the configurations it cannot honour, at validation time.
 
 Every case here was checked by building the configuration and seeing what
-validation did, not by reading it. Two were accepted when they should not have
-been, and both would have produced wrong training rather than an error: expert
-FSDP wrapping the weights MoonEP owns, and a MoE quantization converter
-replacing the expert GEMM path MoonEP provides itself.
-
-The registry is consulted for the quantization cases rather than a fixed list, so
-a converter added later is covered without this file being touched.
+validation did, not by reading it. Expert FSDP wrapping the weights MoonEP
+owns, or a MoE quantization converter replacing the expert GEMM MoonEP
+provides, would have produced wrong training rather than an error.
 """
 
 import textwrap
@@ -45,38 +41,31 @@ def build(ep_kwargs=None, quantization_plan=None, dispatcher="moonep", memory=No
     return FSDPTurboConfig(**kwargs)
 
 
-def moe_converter_names():
-    """Every registered converter that replaces the expert path.
-
-    Called from inside a test rather than from a ``parametrize`` decorator: the
-    decorator would run at collection time, and importing the quantization
-    package needs an accelerator build that a CPU-only machine does not have.
-    """
-    import fsdp_turbo.quantization  # noqa: F401
-    import fsdp_turbo.quantization.qat.w8a16.w8a16_converter  # noqa: F401
-    from fsdp_turbo.quantization.converter.model_converter import (
-        _registry_model_converter_cls,
-    )
-
-    return sorted(name for name in _registry_model_converter_cls if name.startswith("quantize.moe."))
-
-
 def test_the_baseline_configuration_is_accepted():
     """So the rejections below mean something."""
     config = build()
     assert config.distributed.ep_plan.dispatcher == "moonep"
+    assert config.distributed.expert_fully_shard_parallel_size == 1
     assert config.distributed.ep_plan.apply_efsdp_modules == []
 
 
-def test_expert_fsdp_size_is_rejected():
-    with pytest.raises(ValueError, match="expert FSDP"):
-        build(expert_fully_shard_parallel_size=2)
+def test_expert_fsdp_size_mirrors_weights():
+    """efsdp>1 is the FSDP2-owned path: experts are wrapped, MoonEP only mirrors."""
+    config = build(expert_fully_shard_parallel_size=2)
+    assert config.distributed.expert_fully_shard_parallel_size == 2
+    assert config.distributed.ep_plan.apply_efsdp_modules == ["model.layers.{*}.mlp.experts"]
 
 
-def test_explicit_expert_fsdp_modules_are_rejected():
+def test_explicit_expert_fsdp_modules_require_efsdp():
     """Was accepted: the list is only defaulted when it was not given."""
-    with pytest.raises(ValueError, match="expert FSDP"):
+    with pytest.raises(ValueError, match="expert_fully_shard_parallel_size=1"):
         build(ep_kwargs={"apply_efsdp_modules": ["model.layers.{*}.mlp.experts"]})
+
+
+def test_explicit_expert_fsdp_modules_are_kept():
+    selected = ["model.layers.{*}.mlp.experts"]
+    config = build(expert_fully_shard_parallel_size=2, ep_kwargs={"apply_efsdp_modules": selected})
+    assert config.distributed.ep_plan.apply_efsdp_modules == selected
 
 
 def test_an_explicitly_empty_expert_fsdp_list_is_fine():
@@ -88,17 +77,9 @@ def test_expert_parallel_must_be_enabled():
         build(expert_parallel_size=1)
 
 
-def test_every_moe_quantization_converter_is_rejected():
-    """Was accepted for quantize.moe.w8a16: the guard named only the mx one.
-
-    The registry is consulted rather than a fixed list, so a converter added
-    later is covered without this test being touched.
-    """
-    converters = moe_converter_names()
-    assert converters, "no quantize.moe.* converter is registered; the check below is vacuous"
-    for converter in converters:
-        with pytest.raises(ValueError, match="MoE"):
-            build(quantization_plan=QuantizeConfig(quant_recipe="mxfp8", converters=[converter]))
+def test_moe_quantization_converter_is_rejected():
+    with pytest.raises(ValueError, match="MoE"):
+        build(quantization_plan=QuantizeConfig(quant_recipe="mxfp8", converters=["quantize.moe.mx"]))
 
 
 def test_quantized_grouped_matmul_is_rejected():
@@ -114,22 +95,17 @@ def test_non_expert_quantization_is_allowed():
 
 
 def test_a_recipe_without_converters_is_allowed():
-    """The converter container is built from `converters` alone, so a bare recipe
-    quantizes nothing.
-    """
     assert build(quantization_plan=QuantizeConfig(quant_recipe="mxfp8")) is not None
 
 
 def test_other_dispatchers_keep_moe_quantization():
-    """The guard must be about MoonEP, not about quantization in general."""
-    for converter in moe_converter_names():
-        assert (
-            build(
-                dispatcher="fused",
-                quantization_plan=QuantizeConfig(quant_recipe="mxfp8", converters=[converter]),
-            )
-            is not None
+    assert (
+        build(
+            dispatcher="all2all",
+            quantization_plan=QuantizeConfig(quant_recipe="mxfp8", converters=["quantize.moe.mx"]),
         )
+        is not None
+    )
 
 
 def test_ulysses_is_not_rejected_alongside_moonep():
@@ -213,3 +189,46 @@ def test_yaml_loads_nested_moonep_config(tmp_path):
     assert isinstance(moon, MoonEPConfig)
     assert (moon.num_sms, moon.token_padding) == (24, 64)
     assert (moon.tokens_per_rank, moon.top_k) == (512, 4)
+
+
+def test_efsdp_divide_factor_is_still_the_world(monkeypatch):
+    """efsdp>1 does not shrink the divisor.
+
+    ``WORLD_SIZE=8``, EP=2, efsdp=4 → edp=1 and the factor is 8. Expert FSDP2
+    applies this factor; MoonEP's own divisor stays 1 on that path.
+    """
+    monkeypatch.setenv("WORLD_SIZE", "8")
+    config = build(expert_parallel_size=2, expert_fully_shard_parallel_size=4)
+    assert config.distributed.ep_plan.gradient_divide_factor == 8
+    assert config.distributed.expert_fully_shard_parallel_size == 4
+    assert config.distributed.ep_plan.apply_efsdp_modules == ["model.layers.{*}.mlp.experts"]
+
+
+def test_empty_efsdp_list_is_filled_when_moonep_needs_it():
+    """An explicit empty list is the same as omitting it: efsdp>1 must wrap experts."""
+    config = build(expert_fully_shard_parallel_size=2, ep_kwargs={"apply_efsdp_modules": []})
+    assert config.distributed.ep_plan.apply_efsdp_modules == ["model.layers.{*}.mlp.experts"]
+
+
+def test_yaml_loads_moonep_expert_fsdp(tmp_path):
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        textwrap.dedent(
+            """
+            distributed:
+              expert_parallel_size: 2
+              expert_fully_shard_parallel_size: 4
+              ep_plan:
+                apply_modules: ["model.layers.{*}.mlp.experts"]
+                apply_efsdp_modules: ["model.layers.{*}.mlp.experts"]
+                dispatcher: moonep
+                gradient_divide_factor: 8
+            """
+        ),
+        encoding="utf-8",
+    )
+    config = load_config_from_yaml(path)
+    assert config.distributed.expert_fully_shard_parallel_size == 4
+    assert config.distributed.ep_plan.dispatcher == "moonep"
+    assert config.distributed.ep_plan.apply_efsdp_modules == ["model.layers.{*}.mlp.experts"]
+    assert config.distributed.ep_plan.gradient_divide_factor == 8

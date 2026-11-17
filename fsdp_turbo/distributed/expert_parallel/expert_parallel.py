@@ -88,7 +88,15 @@ def expert_parallelize_modules(
     if plan.dispatcher == "moonep":
         from fsdp_turbo.distributed.expert_parallel.moonep import parallelize_moonep_model
 
-        parallelize_moonep_model(modules, ep_modules, ep_mesh, plan, edp_mesh=edp_mesh)
+        for module in ep_modules:
+            distribute_experts_module(module, ep_mesh)
+        parallelize_moonep_model(
+            modules,
+            ep_modules,
+            ep_mesh,
+            plan,
+            edp_mesh=edp_mesh,
+        )
         return modules
 
     for module in ep_modules:

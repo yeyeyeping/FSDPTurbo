@@ -122,14 +122,21 @@ def _activate_expert_hidden(module, gate_up: torch.Tensor) -> torch.Tensor:
 
 
 def parallelize_moonep_module(module, runtime: MoonEPRuntime, ep_mesh, fixed_router=False):
-    """Replace the expert weights with symmetric views and bind the forward."""
+    """Replace the expert weights with symmetric views and bind the forward.
+
+    When ``runtime.fsdp_owned_weights`` is set, the module parameters stay under
+    EP + expert FSDP2 and MoonEP only attaches a pooled VMM mirror.
+    """
     transposed = _validate_expert_module(module)
     runtime.register_hidden_size(module.hidden_dim)
     gate_up = runtime.distribute_projection("gate_up", module.gate_up_proj, ep_mesh, transposed)
     down = runtime.distribute_projection("down", module.down_proj, ep_mesh, transposed)
-
-    module.register_parameter("gate_up_proj", gate_up.parameter)
-    module.register_parameter("down_proj", down.parameter)
+    if runtime.fsdp_owned_weights:
+        gate_up.bind_module_parameter(module, "gate_up_proj")
+        down.bind_module_parameter(module, "down_proj")
+    else:
+        module.register_parameter("gate_up_proj", gate_up.parameter)
+        module.register_parameter("down_proj", down.parameter)
     # Resource holders are deliberately neither modules nor buffers, so they do
     # not alter state_dict content or optimizer parameter discovery.
     object.__setattr__(module, "_moonep_runtime", runtime)
@@ -228,6 +235,8 @@ def get_moonep_experts_forward_fn(runtime: MoonEPRuntime, fixed_router=False):
         )
         # Both prefetches are queued behind the dispatch on the communication
         # stream; only the gate_up copy is waited on before the first GEMM.
+        # efsdp>1 refills the pooled VMM home from the unsharded FSDP parameter.
+        runtime.begin_expert_layer(self._moonep_gate_up, self._moonep_down)
         call.start_prefetch(self._moonep_gate_up)
         call.start_prefetch(self._moonep_down)
 
@@ -255,26 +264,39 @@ def parallelize_moonep_model(modules, ep_modules, ep_mesh, plan, edp_mesh=None):
 
     The runtime is created on the first module, reused for the rest, attached to
     the model root, and finalized once every symmetric allocation is registered.
-    ``ep_modules`` must already carry ``num_global_experts``.
+    ``ep_modules`` must already carry ``num_global_experts``, and their expert
+    weights are already the local EP shard. ``expert_fully_shard_parallel_size > 1``
+    keeps those parameters and refills a pooled mirror; expert FSDP2 wraps them afterwards.
     """
+    import torch.distributed as dist
     from fsdp_turbo.distributed.expert_parallel.moonep.gate_debug import attach_gate_debug
 
+    ep_size = dist.get_world_size(ep_mesh.get_group())
+    edp_size = dist.get_world_size(edp_mesh.get_group()) if edp_mesh is not None else 1
+    fsdp_owned_weights = dist.get_world_size() // (ep_size * edp_size) > 1
     attach_gate_debug(modules, ep_modules, ep_mesh.get_group(), plan)
     runtime = None
     for module in ep_modules:
         if runtime is None:
+            if fsdp_owned_weights:
+                divide = 1.0
+                edp_group = None
+            else:
+                # The other dispatchers get this from expert FSDP's reduce-scatter,
+                # which MoonEP replaces, so it has to be applied to the home-rank
+                # reduction instead.
+                divide = plan.gradient_divide_factor
+                # Candidate (C-3): 1-D ``edp`` mesh, the replicate axis of fused
+                # HSDP's ``edp_efsdp``. None keeps the verified EP==world path.
+                edp_group = edp_mesh.get_group() if edp_mesh is not None else None
             runtime = MoonEPRuntime(
                 ep_mesh.get_group(),
                 ep_mesh,
                 module.num_global_experts,
                 plan.moonep_config,
-                # The other dispatchers get this from expert FSDP's reduce-scatter,
-                # which MoonEP replaces, so it has to be applied to the home-rank
-                # reduction instead.
-                gradient_divide_factor=plan.gradient_divide_factor,
-                # Candidate (C-3): 1-D ``edp`` mesh, the replicate axis of fused
-                # HSDP's ``edp_efsdp``. None keeps the verified EP==world path.
-                edp_group=edp_mesh.get_group() if edp_mesh is not None else None,
+                gradient_divide_factor=divide,
+                edp_group=edp_group,
+                fsdp_owned_weights=fsdp_owned_weights,
             )
             object.__setattr__(modules, "_moonep_runtime", runtime)
         elif runtime.num_experts != module.num_global_experts:

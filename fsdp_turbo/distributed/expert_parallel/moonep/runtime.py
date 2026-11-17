@@ -45,6 +45,61 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def to_empty_keeping_vmm_home(module: torch.nn.Module, *, device, recurse: bool = True):
+    """``to_empty`` that leaves efsdp=1 MoonEP expert storage on the VMM home.
+
+    ``Module.to_empty`` rewrites every parameter via ``empty_like``. These two
+    parameters already alias the symmetric home, so they are detached for the
+    call and put back. Every other parameter and buffer is unchanged.
+    """
+    saved = []
+    for submodule in module.modules():
+        if getattr(submodule, "_moonep_gate_up", None) is None:
+            continue
+        for name in ("gate_up_proj", "down_proj"):
+            param = submodule._parameters.get(name)
+            if param is None:
+                continue
+            saved.append((submodule, name, param))
+            submodule._parameters[name] = None
+    original = getattr(torch.nn.Module.to_empty, "_moonep_original_to_empty", torch.nn.Module.to_empty)
+    result = original(module, device=device, recurse=recurse)
+    for submodule, name, param in saved:
+        submodule._parameters[name] = param
+    return result
+
+
+def _module_owns_vmm_home(module: torch.nn.Module) -> bool:
+    for submodule in module.modules():
+        runtime = getattr(submodule, "_moonep_runtime", None)
+        if runtime is not None and not runtime.fsdp_owned_weights:
+            return True
+    return False
+
+
+def _install_vmm_home_to_empty_hook() -> None:
+    """Route ``Module.to_empty`` through the VMM-home guard.
+
+    Installed from an efsdp=1 ``MoonEPRuntime``. Callers still invoke
+    ``to_empty`` on the outer module; this is the only place that sees that
+    call, because ``to_empty`` does not dispatch to submodules. Modules whose
+    tree has no efsdp=1 runtime keep the original implementation. The previous
+    ``to_empty`` is kept on the replacement itself.
+    """
+    current = torch.nn.Module.to_empty
+    if getattr(current, "_moonep_vmm_home_hook", False):
+        return
+
+    def to_empty(module, *, device, recurse=True):
+        if _module_owns_vmm_home(module):
+            return to_empty_keeping_vmm_home(module, device=device, recurse=recurse)
+        return current(module, device=device, recurse=recurse)
+
+    to_empty._moonep_vmm_home_hook = True
+    to_empty._moonep_original_to_empty = current
+    torch.nn.Module.to_empty = to_empty
+
+
 class MoonEPSymmetricProjection:
     """One layer's expert projection backed by MoonEP symmetric memory.
 
@@ -76,15 +131,54 @@ class MoonEPSymmetricProjection:
         self.pool = runtime.get_projection_pool(role, self.out_features, self.in_features)
         self.resources = runtime.backend.create_projection(runtime, self.pool, self.out_features, self.in_features)
         self._staged_dtype = torch.bfloat16
+        # Refill must getattr the module each step. FSDP2 unshard can swap the
+        # attribute for a full tensor while the attach-time handle stays sharded.
+        self._param_module: torch.nn.Module | None = None
+        self._param_name: str | None = None
+
+        if runtime.fsdp_owned_weights:
+            # FSDP2 owns the shards. ``source`` stays the attach-time parameter.
+            # The pooled VMM home is refilled from the live attribute recorded
+            # by ``bind_module_parameter``.
+            self.parameter = source
+            return
 
         epn = runtime.experts_per_rank
         start = runtime.rank * epn
         local_source = source.to_local() if isinstance(source, DTensor) else source[start : start + epn]
-        self.resources.home_weight.copy_(local_source.detach())
-        dist.barrier(group=runtime.group)
+        if local_source.device.type != "meta":
+            self.resources.home_weight.copy_(local_source.detach())
+            dist.barrier(group=runtime.group)
 
         local_dtensor = DTensor.from_local(self.resources.home_weight, ep_mesh, (Shard(0),), run_check=False)
         self.parameter = torch.nn.Parameter(local_dtensor, requires_grad=source.requires_grad)
+
+    def bind_module_parameter(self, module: torch.nn.Module, name: str) -> None:
+        """Record the module attribute so refill sees the post-unshard tensor."""
+        self._param_module = module
+        self._param_name = name
+
+    def module_parameter(self) -> torch.nn.Parameter:
+        """Module attribute as of now (full tensor after FSDP2 unshard)."""
+        if self._param_module is not None and self._param_name is not None:
+            return getattr(self._param_module, self._param_name)
+        return self.parameter
+
+    @torch.no_grad()
+    def refill_home_from_parameter(self) -> None:
+        """Copy the FSDP2-unsharded weight into the pooled VMM full-home."""
+        param = self.module_parameter()
+        local = param.to_local() if isinstance(param, DTensor) else param
+        home = self.resources.home_weight
+        if tuple(local.shape) != tuple(home.shape):
+            raise RuntimeError(
+                f"MoonEP {self.role} FSDP local shape {tuple(local.shape)} does not match "
+                f"pooled VMM home {tuple(home.shape)}."
+            )
+        if local.dtype != home.dtype:
+            home.copy_(local.detach().to(dtype=home.dtype))
+        else:
+            home.copy_(local.detach())
 
     @property
     def gemm_weight(self) -> torch.Tensor:
@@ -126,6 +220,18 @@ class MoonEPSymmetricProjection:
         backend = self.runtime.backend
         backend.rendezvous_before_reduce(self.runtime, buffer)
         home_grad = backend.reduce_staged_gradient(self.runtime, self.resources, buffer, plan)
+        if getattr(self.runtime, "fsdp_owned_weights", False):
+            # Expert FSDP2 owns out-dim reduce-scatter, the world-size divide and
+            # the EDP all-reduce. Hand it a private full-home gradient so the
+            # pooled FP32 buffer can be reused by the next layer.
+            param = self.module_parameter()
+            local = param.to_local() if isinstance(param, DTensor) else param
+            if home_grad.dtype != local.dtype:
+                local_grad = home_grad.to(dtype=local.dtype)
+            else:
+                local_grad = torch.empty(home_grad.shape, dtype=home_grad.dtype, device=home_grad.device)
+                local_grad.copy_(home_grad)
+            return local_grad
         # Candidate (C-3, not signed): EP-group home reduction does not touch the
         # other expert replicas when ``edp>1``. fused HSDP all-reduces those on
         # the replicate dim of ``edp_efsdp``; this is the matching SUM. It runs
@@ -278,6 +384,7 @@ class MoonEPRuntime:
         config: "MoonEPConfig",
         gradient_divide_factor: float | None = None,
         edp_group=None,
+        fsdp_owned_weights: bool = False,
     ):
         # ``get_accelerator_name`` is FSDPTurbo's canonical detection and reports
         # "npu" for torch_npu builds, which ``torch.accelerator`` may surface as
@@ -292,6 +399,9 @@ class MoonEPRuntime:
         # Optional process group along the expert-data-parallel (replica) axis.
         # ``None`` or size 1 leaves the already-verified ``edp==1`` path unchanged.
         self.edp_group = edp_group
+        # efsdp>1: FSDP2 owns Parameter shards; MoonEP mirrors one pooled full-home.
+        # efsdp=1: per-layer VMM homes are the parameter payload.
+        self.fsdp_owned_weights = bool(fsdp_owned_weights)
         self.rank = dist.get_rank(group=group)
         self.size = dist.get_world_size(group=group)
         self.num_experts = int(num_experts)
@@ -301,7 +411,8 @@ class MoonEPRuntime:
         # averages it for the other dispatchers. Without this the experts train
         # at ``ep_size`` times the effective learning rate of the dense
         # parameters -- largely hidden by Adam's second moment, but not by weight
-        # decay and not by ``Trainer``'s clip-by-norm.
+        # decay and not by ``Trainer``'s clip-by-norm. With fsdp_owned_weights,
+        # expert FSDP2 applies the same factor via set_gradient_divide_factor.
         self.gradient_divide_factor = float(gradient_divide_factor or 1.0)
         self.config = MoonEPSettings.from_config(config)
         # CUDA keeps its class-level supports_async_comm=True. Only Ascend is
@@ -339,6 +450,14 @@ class MoonEPRuntime:
         # feasible and training uninterruptible.
         self.prefetch_slots = self.experts_per_rank
         self.backend.validate_environment(self)
+        if self.fsdp_owned_weights:
+            logger.info(
+                "MoonEP FSDP2-mirror (efsdp>1): one pooled VMM full-home per matrix shape; "
+                "FSDP2 owns the parameter shards."
+            )
+        else:
+            logger.info("MoonEP efsdp=1: per-layer VMM homes are the parameter payload.")
+            _install_vmm_home_to_empty_hook()
 
     def sync_replica_gradients(self, home_grad: torch.Tensor) -> torch.Tensor:
         """SUM the EP-local home gradient across expert-data-parallel replicas.
@@ -362,6 +481,19 @@ class MoonEPRuntime:
             home_grad = home_grad.contiguous()
         dist.all_reduce(home_grad, op=dist.ReduceOp.SUM, group=group)
         return home_grad
+
+    def begin_expert_layer(self, gate_up: MoonEPSymmetricProjection, down: MoonEPSymmetricProjection) -> None:
+        """Refill this layer's homes before GEMM or SHMEM prefetch.
+
+        efsdp>1 copies the FSDP-unsharded parameter into the pooled home.
+        efsdp=1 does not copy: the parameter storage is the VMM home, and
+        ``to_empty`` is skipped for that storage so ``init_weights`` writes it
+        directly. Forward and backward share this path.
+        """
+        if not self.fsdp_owned_weights:
+            return
+        gate_up.refill_home_from_parameter()
+        down.refill_home_from_parameter()
 
     def register_hidden_size(self, hidden_size: int) -> None:
         hidden_size = int(hidden_size)
@@ -406,11 +538,21 @@ class MoonEPRuntime:
         return pool
 
     def distribute_projection(
-        self, role: str, source: torch.Tensor, ep_mesh: "DeviceMesh", transposed: bool = False
+        self,
+        role: str,
+        source: torch.Tensor,
+        ep_mesh: "DeviceMesh",
+        transposed: bool = False,
     ) -> MoonEPSymmetricProjection:
         if self.finalized:
             raise RuntimeError("MoonEP symmetric weights must be allocated before the runtime is finalized.")
-        _validate_projection_source(role, source, self.size, self.backend.device_type)
+        _validate_projection_source(
+            role,
+            source,
+            self.size,
+            self.backend.device_type,
+            allow_fp32=self.fsdp_owned_weights,
+        )
         projection = MoonEPSymmetricProjection(self, role, source, ep_mesh, transposed)
         self._projections.append(projection)
         return projection
@@ -539,17 +681,30 @@ class MoonEPRuntime:
         self.closed = True
 
 
-def _validate_projection_source(name: str, tensor: torch.Tensor, ep_size: int, device_type: str) -> None:
-    """Reject expert weights MoonEP's kernels cannot consume."""
-    if tensor.device.type not in (device_type, "cpu"):
+def _validate_projection_source(
+    name: str,
+    tensor: torch.Tensor,
+    ep_size: int,
+    device_type: str,
+    allow_fp32: bool = False,
+) -> None:
+    """Reject expert weights MoonEP's kernels cannot consume.
+
+    ``allow_fp32`` is the efsdp>1 path: FSDP may still hold an FP32 master while
+    the BF16 VMM mirror is filled by ``refill_home_from_parameter``.
+    """
+    payload = tensor.to_local() if isinstance(tensor, DTensor) else tensor
+    if payload.device.type == "meta":
+        pass
+    elif payload.device.type not in (device_type, "cpu"):
         raise RuntimeError(
-            f"MoonEP {name} must live on {device_type} or stay on the host, got {tensor.device}. "
+            f"MoonEP {name} must live on {device_type} or stay on the host, got {payload.device}. "
             "The home slice is copied into symmetric memory host-to-device, so a host source is "
             "expected; any other device means the model was moved to the wrong accelerator."
         )
-    if tensor.dtype != torch.bfloat16:
-        raise RuntimeError(f"MoonEP {name} must be BF16, got {tensor.dtype}.")
-    if not tensor.is_contiguous():
+    if payload.dtype != torch.bfloat16 and not (allow_fp32 and payload.dtype == torch.float32):
+        raise RuntimeError(f"MoonEP {name} must be BF16, got {payload.dtype}.")
+    if not payload.is_contiguous():
         raise RuntimeError(f"MoonEP {name} must be contiguous.")
     if tensor.ndim != 3:
         raise RuntimeError(

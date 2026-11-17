@@ -147,7 +147,10 @@ def test_moonep_routes_through_its_own_assembly(monkeypatch):
 
     captured = {}
 
+    import fsdp_turbo.distributed.expert_parallel.expert_parallel as ep_module
     import fsdp_turbo.distributed.expert_parallel.moonep as moonep_pkg
+
+    monkeypatch.setattr(ep_module, "distribute_experts_module", lambda module, mesh: None, raising=True)
 
     def fake_parallelize_moonep_model(modules, ep_modules, ep_mesh, plan, edp_mesh=None):
         captured["modules"] = modules
@@ -181,8 +184,11 @@ def test_moonep_assembly_attaches_the_gate_debug_handles(monkeypatch):
     the layer index, and the plan's router-debug config.
     """
 
+    import fsdp_turbo.distributed.expert_parallel.expert_parallel as ep_module
     import fsdp_turbo.distributed.expert_parallel.moonep as moonep_pkg
     from fsdp_turbo.distributed.expert_parallel.moonep.gate_debug import attach_gate_debug
+
+    monkeypatch.setattr(ep_module, "distribute_experts_module", lambda module, mesh: None, raising=True)
 
     def fake_parallelize_moonep_model(modules, ep_modules, ep_mesh, plan, edp_mesh=None):
         attach_gate_debug(modules, ep_modules, ep_mesh.get_group(), plan)

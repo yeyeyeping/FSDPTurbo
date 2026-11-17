@@ -14,6 +14,7 @@ Three of the five checks saw nothing, so a metric downstream of the output alone
 would not have caught it.
 
 Device agnostic; launch with ``run_test_moonep.sh`` or torchrun.
+``MOONEP_EFSDP>1`` runs the expert-FSDP mirror in this same file.
 """
 
 from __future__ import annotations
@@ -26,8 +27,9 @@ import torch
 import torch.distributed as dist
 from torch.distributed.device_mesh import init_device_mesh
 
+from fsdp_turbo.distributed.expert_parallel.expert_fully_shard_parallel import expert_fully_shard_modules
 from fsdp_turbo.distributed.expert_parallel.expert_parallel import expert_parallelize_modules
-from fsdp_turbo.fsdp_turbo_config import EPPlanConfig, MoonEPConfig
+from fsdp_turbo.fsdp_turbo_config import EPPlanConfig, FSDPPlanConfig, MoonEPConfig
 from fsdp_turbo.utils.device import get_accelerator_name, set_accelerator_compatible
 from fsdp_turbo.utils.log import set_log_level
 
@@ -60,6 +62,11 @@ SEED = int(os.environ.get("SEED", "42"))
 # rather than from accumulation order.
 OUTPUT_TOLERANCE = float(os.environ.get("MOONEP_OUTPUT_TOLERANCE", "4e-3"))
 GRADIENT_TOLERANCE = float(os.environ.get("MOONEP_GRADIENT_TOLERANCE", "2e-2"))
+# Layer 0 of the efsdp>1 stack uses OUTPUT_TOLERANCE. Each later layer consumes
+# the previous MoonEP activation, so its output error is that BF16 residual
+# passed through another grouped GEMM. A measured layer-1 output is about
+# 6.8e-3; the home-rank bug this gate exists to catch was 4.7e-1.
+STACKED_OUTPUT_TOLERANCE = float(os.environ.get("MOONEP_STACKED_OUTPUT_TOLERANCE", "2e-2"))
 
 
 def _flag(name: str, default: str) -> bool:
@@ -303,5 +310,224 @@ def _to_local(tensor):
     return tensor.to_local() if isinstance(tensor, DTensor) else tensor
 
 
+class _ExpertLayer(torch.nn.Module):
+    def __init__(self, experts: FusedExperts):
+        super().__init__()
+        self.experts = experts
+
+    def forward(self, hidden_states, top_k_index, top_k_weights):
+        return self.experts(hidden_states, top_k_index, top_k_weights)
+
+
+class _StackedExperts(torch.nn.Module):
+    """Same-shaped expert layers that share one pooled VMM home when efsdp>1."""
+
+    def __init__(self, num_layers: int, num_experts: int, hidden: int, ffn: int, device):
+        super().__init__()
+        self.layers = torch.nn.ModuleList(
+            [_ExpertLayer(FusedExperts(num_experts, hidden, ffn, device)) for _ in range(num_layers)]
+        )
+
+    def forward(self, hidden_states, top_k_index, top_k_weights):
+        outputs = []
+        current = hidden_states
+        for layer in self.layers:
+            current = layer(current, top_k_index, top_k_weights)
+            outputs.append(current)
+        return outputs
+
+
+def main_efsdp() -> int:
+    """efsdp>1 mirror of the same per-tensor comparison. World size is EP * EFSDP."""
+    for name in ("RANK", "WORLD_SIZE", "LOCAL_RANK"):
+        if name not in os.environ:
+            raise RuntimeError(f"This script must be launched with torchrun; {name} is missing.")
+
+    ep = int(os.environ.get("MOONEP_EP", "2"))
+    efsdp = int(os.environ["MOONEP_EFSDP"])
+    num_layers = int(os.environ.get("MOONEP_LAYERS", "2"))
+    local_rank = int(os.environ["LOCAL_RANK"])
+    torch.accelerator.set_device_index(local_rank)
+    backend = set_accelerator_compatible()
+    if not dist.is_initialized():
+        dist.init_process_group(backend=backend)
+    set_log_level(os.environ.get("LOG_LEVEL", "INFO"))
+
+    rank = dist.get_rank()
+    world_size = dist.get_world_size()
+    if world_size != ep * efsdp:
+        raise RuntimeError(
+            f"MoonEP eFSDP check needs world == EP * EFSDP, got world={world_size} EP={ep} EFSDP={efsdp}."
+        )
+
+    device_type = get_accelerator_name()
+    device = torch.device(device_type, local_rank)
+    num_experts = EXPERTS_PER_RANK * ep
+    torch.manual_seed(SEED)
+
+    mesh = init_device_mesh(device_type, (1, efsdp, ep), mesh_dim_names=("edp", "efsdp", "ep"))
+    ep_mesh = mesh["ep"]
+    efsdp_mesh = mesh["efsdp"]
+    ep_rank = dist.get_rank(group=ep_mesh.get_group())
+    efsdp_rank = dist.get_rank(group=efsdp_mesh.get_group())
+
+    plan = EPPlanConfig(
+        apply_modules=["layers.{*}.experts"],
+        apply_efsdp_modules=["layers.{*}.experts"],
+        dispatcher="moonep",
+        gradient_divide_factor=float(world_size),
+        moonep_config=MoonEPConfig(tokens_per_rank=TOKENS_PER_RANK, top_k=TOP_K, **KNOBS),
+    )
+    fsdp_plan = FSDPPlanConfig(
+        param_dtype="bf16",
+        reduce_dtype="fp32",
+        output_dtype="bf16",
+        num_to_forward_prefetch=0,
+        num_to_backward_prefetch=0,
+    )
+
+    holder = _StackedExperts(num_layers, num_experts, HIDDEN, FFN, device)
+    for parameter in holder.parameters():
+        dist.broadcast(parameter.data, src=0)
+    reference_weights = [
+        (layer.experts.gate_up_proj.detach().clone(), layer.experts.down_proj.detach().clone())
+        for layer in holder.layers
+    ]
+    activation = holder.layers[0].experts.act_fn
+
+    runtime = None
+    failures: list[str] = []
+    try:
+        expert_parallelize_modules(holder, ep_mesh, plan)
+        expert_fully_shard_modules(holder, efsdp_mesh, plan, fsdp_plan)
+        runtime = holder._moonep_runtime
+        if rank == 0:
+            print(
+                f"EFSDP config: world={world_size} edp=1 efsdp={efsdp} ep={ep} "
+                f"E={num_experts} factor={float(world_size):g} "
+                f"moonep_divide={runtime.gradient_divide_factor:g} "
+                f"fsdp_owned={runtime.fsdp_owned_weights} edp_group={runtime.edp_group}",
+                flush=True,
+            )
+        shared_gate = {id(layer.experts._moonep_gate_up.pool) for layer in holder.layers}
+        shared_down = {id(layer.experts._moonep_down.pool) for layer in holder.layers}
+        if len(shared_gate) != 1 or len(shared_down) != 1:
+            raise RuntimeError("same-shaped expert layers must share one pooled VMM home per projection.")
+        if not runtime.fsdp_owned_weights or runtime.gradient_divide_factor != 1.0 or runtime.edp_group is not None:
+            raise RuntimeError(
+                "efsdp>1 must mirror with MoonEP divide 1 and no EDP group; "
+                f"owned={runtime.fsdp_owned_weights} divide={runtime.gradient_divide_factor} "
+                f"edp_group={runtime.edp_group}."
+            )
+
+        generator = torch.Generator(device=device).manual_seed(SEED)
+        expert_slice = slice(ep_rank * EXPERTS_PER_RANK, (ep_rank + 1) * EXPERTS_PER_RANK)
+        for step in range(STEPS):
+            hidden = torch.randn(TOKENS_PER_RANK, HIDDEN, device=device, generator=generator, dtype=torch.float32).to(
+                torch.bfloat16
+            )
+            top_k_index, top_k_weights = build_routing(TOKENS_PER_RANK, num_experts, TOP_K, device, generator)
+            loss_seed = torch.randn(
+                TOKENS_PER_RANK, HIDDEN, device=device, generator=generator, dtype=torch.float32
+            ).to(torch.bfloat16)
+            for tensor in (hidden, top_k_index, top_k_weights, loss_seed):
+                dist.broadcast(tensor, src=0)
+            hidden = hidden.detach().requires_grad_(True)
+            top_k_weights = top_k_weights.detach().requires_grad_(True)
+
+            holder.zero_grad(set_to_none=True)
+            outputs = holder(hidden, top_k_index, top_k_weights)
+            sum((output.float() * loss_seed.float()).sum() for output in outputs).backward()
+            moonep_outputs = [output.detach().clone() for output in outputs]
+            moonep_hidden_grad = hidden.grad.detach().clone()
+            moonep_router_grad = top_k_weights.grad.detach().clone()
+            moonep_grads = [
+                (
+                    _to_local(layer.experts.gate_up_proj.grad).detach().clone(),
+                    _to_local(layer.experts.down_proj.grad).detach().clone(),
+                )
+                for layer in holder.layers
+            ]
+
+            ref_hidden = hidden.detach().clone().requires_grad_(True)
+            ref_router = top_k_weights.detach().clone().requires_grad_(True)
+            ref_params = [
+                (gate_up.clone().requires_grad_(True), down.clone().requires_grad_(True))
+                for gate_up, down in reference_weights
+            ]
+            current = ref_hidden
+            ref_outputs = []
+            for ref_gate_up, ref_down in ref_params:
+                current = reference_moe(current, top_k_index, ref_router, ref_gate_up, ref_down, activation)
+                ref_outputs.append(current)
+            sum((output.float() * loss_seed.float()).sum() for output in ref_outputs).backward()
+
+            def sharded(full_grad, local_grad):
+                start = efsdp_rank * local_grad.shape[1]
+                stop = start + local_grad.shape[1]
+                return full_grad[expert_slice, start:stop]
+
+            checks = [
+                ("grad(hidden)", moonep_hidden_grad, ref_hidden.grad, GRADIENT_TOLERANCE),
+                ("grad(router probs)", moonep_router_grad, ref_router.grad, GRADIENT_TOLERANCE),
+            ]
+            for layer_id, (
+                actual_output,
+                expected_output,
+                (gate_up_grad, down_grad),
+                (ref_gate_up, ref_down),
+            ) in enumerate(zip(moonep_outputs, ref_outputs, moonep_grads, ref_params)):
+                output_tolerance = OUTPUT_TOLERANCE if layer_id == 0 else STACKED_OUTPUT_TOLERANCE
+                checks.append((f"layer {layer_id} output", actual_output, expected_output, output_tolerance))
+                checks.append(
+                    (
+                        f"layer {layer_id} grad(gate_up_proj)",
+                        gate_up_grad,
+                        sharded(ref_gate_up.grad, gate_up_grad),
+                        GRADIENT_TOLERANCE,
+                    )
+                )
+                checks.append(
+                    (
+                        f"layer {layer_id} grad(down_proj)",
+                        down_grad,
+                        sharded(ref_down.grad, down_grad),
+                        GRADIENT_TOLERANCE,
+                    )
+                )
+            for name, actual, expected, tolerance in checks:
+                if tuple(actual.shape) != tuple(expected.shape):
+                    failures.append(
+                        f"step {step}: {name} shape {tuple(actual.shape)} != reference {tuple(expected.shape)}"
+                    )
+                    continue
+                error = relative_error(actual, expected)
+                if math.isnan(error) or error > tolerance:
+                    failures.append(f"step {step}: {name} relative error {error:.4e} > {tolerance:.1e}")
+                elif rank == 0:
+                    print(f"step {step}: {name:<20s} relative error {error:.4e}", flush=True)
+
+        failure_count = torch.tensor([len(failures)], device=device, dtype=torch.int32)
+        dist.all_reduce(failure_count)
+        if int(failure_count) and rank == 0:
+            print(f"FAILED: {int(failure_count)} check(s) across all ranks", flush=True)
+        for failure in failures:
+            print(f"[rank {rank}] {failure}", flush=True)
+        if rank == 0 and not int(failure_count):
+            print(
+                f"OK: MoonEP eFSDP matches the replicated reference over {STEPS} steps "
+                f"(layers={num_layers}, E={num_experts}, EP={ep}, EFSDP={efsdp}, "
+                f"S={TOKENS_PER_RANK}, K={TOP_K}).",
+                flush=True,
+            )
+        return 1 if int(failure_count) else 0
+    finally:
+        if runtime is not None:
+            runtime.close()
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    requested_efsdp = int(os.environ.get("MOONEP_EFSDP", "1"))
+    sys.exit(main_efsdp() if requested_efsdp > 1 else main())

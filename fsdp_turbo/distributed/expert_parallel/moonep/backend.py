@@ -233,6 +233,8 @@ class _CudaProjection(ProjectionResources):
         out_features: int,
         in_features: int,
     ):
+        if runtime.fsdp_owned_weights:
+            raise RuntimeError("MoonEP FSDP2-mirror is implemented for the Ascend backend only.")
         imports = backend.imports
         epn = runtime.experts_per_rank
         chunk_shape = [epn, out_features, in_features]

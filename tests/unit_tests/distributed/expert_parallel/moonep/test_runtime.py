@@ -244,6 +244,7 @@ def _runtime(backend, gradient_divide_factor=1.0):
         prefetch_slots=EXPERTS_PER_RANK,
         config=MoonEPSettings(num_sms=8),
         gradient_divide_factor=gradient_divide_factor,
+        fsdp_owned_weights=False,
         # Trace labels; read whenever trace_enabled is set.
         call_index=0,
         device_module=_device_module(),

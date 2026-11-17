@@ -19,6 +19,9 @@ main 的 CI 在无基线 JSON 时只做功能测试并 PASS，本用例比的是
 | `grad(gate_up_proj)` / `grad(down_proj)` | 本 rank 专家切片；参考梯度先在 EP 组 `all_reduce` 再比，专门验 home-rank 归约 |
 
 默认形状与步数由环境变量给出，见 `run_test_moonep.sh`。
+不设 `MOONEP_EFSDP` 时，同一脚本先跑原来的 `efsdp=1`（EP = world），再跑
+`efsdp>1` 镜像（默认 EP=2，其余 rank 为 efsdp，两层共享一块 VMM home）。
+`MOONEP_EFSDP=1` 只跑原来的路径；`MOONEP_EFSDP>1` 只跑镜像。
 
 ## 为什么不比 loss
 
@@ -40,6 +43,8 @@ Adam 也会吸收专家梯度上的常数缩放（漏 `gradient_divide_factor` �
 当前取值落在两者之间、留约 4× 余量，不是贴着某一次测量定的。
 
 **不要放宽这两个常数。** 放宽到 4.7e-1 一侧就等于把那类静默归约错误放回门禁之外。
+
+`efsdp>1` 把两层串起来时，第 0 层仍用 `4e-3`。后面每一层吃的是上一层 MoonEP 的 BF16 输出，再过一次分组 GEMM，测到的第 1 层输出误差约 `6.8e-3`。这一项用 `STACKED_OUTPUT_TOLERANCE = 2e-2`，和梯度容差同一量级，仍离 `4.7e-1` 很远。
 
 ## 怎么跑
 

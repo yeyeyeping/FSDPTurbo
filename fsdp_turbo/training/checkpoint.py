@@ -17,7 +17,9 @@ try:
     import torch.distributed.checkpoint as dcp
     from torch.distributed.checkpoint.default_planner import DefaultLoadPlanner
     from torch.distributed.checkpoint.state_dict import (
+        get_model_state_dict,
         get_state_dict,
+        set_model_state_dict,
         set_state_dict,
         StateDictOptions,
     )
@@ -85,13 +87,16 @@ if _HAS_DCP:
             # Model + optimizer via get_state_dict (handles FSDP FQNs
             # and sharded state dicts automatically).
             if self.model is not None:
-                custom_state_dict = getattr(self.optimizer, "dcp_state_dict", None)
-                if callable(custom_state_dict):
-                    result.update(custom_state_dict(self.model))
+                if self.optimizer is None:
+                    result["model"] = get_model_state_dict(self.model)
                 else:
-                    model_sd, optim_sd = get_state_dict(self.model, self.optimizer)
-                    result["model"] = model_sd
-                    result["optim"] = optim_sd
+                    custom_state_dict = getattr(self.optimizer, "dcp_state_dict", None)
+                    if callable(custom_state_dict):
+                        result.update(custom_state_dict(self.model))
+                    else:
+                        model_sd, optim_sd = get_state_dict(self.model, self.optimizer)
+                        result["model"] = model_sd
+                        result["optim"] = optim_sd
 
             # Scheduler (plain state dict).
             if self.scheduler is not None:
@@ -120,21 +125,28 @@ if _HAS_DCP:
             # Model + optimizer via set_state_dict (applies in-place,
             # correctly handling FSDP sharded parameters).
             if self.model is not None:
-                custom_load_state_dict = getattr(self.optimizer, "load_dcp_state_dict", None)
-                if callable(custom_load_state_dict):
-                    custom_load_state_dict(
-                        state_dict,
+                if self.optimizer is None:
+                    set_model_state_dict(
                         self.model,
-                        strict=self.strict,
-                    )
-                else:
-                    set_state_dict(
-                        self.model,
-                        self.optimizer,
                         model_state_dict=state_dict.get("model", {}),
-                        optim_state_dict=state_dict.get("optim", {}),
                         options=StateDictOptions(strict=self.strict),
                     )
+                else:
+                    custom_load_state_dict = getattr(self.optimizer, "load_dcp_state_dict", None)
+                    if callable(custom_load_state_dict):
+                        custom_load_state_dict(
+                            state_dict,
+                            self.model,
+                            strict=self.strict,
+                        )
+                    else:
+                        set_state_dict(
+                            self.model,
+                            self.optimizer,
+                            model_state_dict=state_dict.get("model", {}),
+                            optim_state_dict=state_dict.get("optim", {}),
+                            options=StateDictOptions(strict=self.strict),
+                        )
 
             # Scheduler.
             if self.scheduler is not None and state_dict.get("scheduler"):
