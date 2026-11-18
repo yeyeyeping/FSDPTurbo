@@ -154,9 +154,9 @@ git clone https://gitcode.com/cann/ops-transformer.git
 cd ops-transformer
 git checkout a041b05638
 source /usr/local/Ascend/cann/set_env.sh
-# 根据设备选择：A2=ascend910b，A3=ascend910_93，950 系列=ascend950
-soc_version=ascend910_93
-bash build.sh --pkg --soc=${soc_version} \
+# 根据设备选择：A2=ascend910b，A3=ascend910_93，950 系列=Ascend950
+soc_series=ascend910_93
+bash build.sh --pkg --soc=${soc_series} \
   --ops=block_attention_residuals,block_attention_residuals_grad -j16
 bash build/cann-ops-transformer-custom_linux-aarch64.run
 bash build.sh --torch_extension
@@ -164,8 +164,8 @@ pip install torch_extension/dist/*.whl --force-reinstall --no-deps
 export LD_LIBRARY_PATH=${ASCEND_OPP_PATH}/vendors/custom_transformer/op_api/lib/:${LD_LIBRARY_PATH}
 ```
 
-`${soc_version}` 根据设备选择，例如 Atlas A2 使用 `ascend910b`，Atlas A3 使用
-`ascend910_93`，950 系列使用 `ascend950`。缺少扩展时自动回退到 eager 实现。
+`${soc_series}` 根据设备选择，例如 Atlas A2 使用 `ascend910b`，Atlas A3 使用
+`ascend910_93`，950 系列使用 `Ascend950`。缺少扩展时自动回退到 eager 实现。
 
 安装完成后，在训练使用的 Python 环境中验证扩展可以导入：
 
