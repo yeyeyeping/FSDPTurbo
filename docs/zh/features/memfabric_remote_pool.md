@@ -193,7 +193,7 @@ dram_pool:
   backend: "bigmemory"  # supported backends: bigmemory(memfabric)
   store_url: "tcp://127.0.0.1:8587" # ip:port must be consistent with the server
   world_size: 6 # Total world members (training(4) + contributor(2)); must match contributor --world
-  data_op_type: "DEVICE_RDMA"  # DEVICE_RDMA(A2), DEVICE_URMA(A5)
+  data_op_type: "DEVICE_RDMA"  # DEVICE_RDMA(Atlas A2训练系列产品), DEVICE_URMA(Ascend 950PR&950DT系列产品)
   nic: "tcp://127.0.0.1:10005" # ip auto fetch, port must be consistent with the server
   max_dram_size: 214748364800  # DRAM pool size for one contributor (200GB, configurable) && single_rank_max_window
   total_alloc_size: 429496729600 # DRAM pool size for sum of training ranks (400GB, configurable)
@@ -205,7 +205,7 @@ dram_pool:
       size: 107374182400   # 100GB aggregate for the activation business
     optimizer:
       size: 322122547200   # 300GB aggregate for the optimizer business
-  enable_56bits_gva: false  # false(A2, A3), true(A5)
+  enable_56bits_gva: false  # false(Atlas A2训练系列产品, Atlas A3训练系列产品), true(Ascend 950PR&950DT系列产品)
   register_buffers: true  # 仅同步路径：搬运前是否预注册；异步路径始终注册
   batch_copy: true  # 同步路径多块聚合；异步路径始终批量搬运
   async_copy: true  # 异步device_copy_batch；当前仅DEVICE_RDMA可用

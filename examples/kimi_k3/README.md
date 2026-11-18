@@ -96,7 +96,7 @@ CP 路径的内核选择由 CP 状态驱动：`KimiMLAAttention.forward` 检测�
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 python scripts/check_npu_env.py
 
-# A2/910B 使用 ascend910b；A3 使用 ascend910_93
+# Atlas A2训练系列产品/910B使用ascend910b；Atlas A3训练系列产品使用ascend910_93
 FLA_NPU_SOC=ascend910_93 python scripts/build_wheel.py
 python -m pip install --force-reinstall --no-cache-dir --no-deps dist/<本次生成的准确wheel文件名>.whl
 ```
@@ -141,7 +141,7 @@ padding，并通过 `attention_mask` 排除 padding token。
 
 ## 环境依赖
 
-在 A5 服务器上执行 Kimi K3 预训练前，需要先下载并安装 `mindspeed_ops` 库 https://gitcode.com/Ascend/MindSpeed-Ops
+在<term>Ascend 950PR&950DT系列产品</term>上执行Kimi K3预训练前，需要先下载并安装`mindspeed_ops`库 https://gitcode.com/Ascend/MindSpeed-Ops
 
 ### 安装 ops-transformer 以适配 AscendC 版本 attn_res
 
@@ -154,7 +154,7 @@ git clone https://gitcode.com/cann/ops-transformer.git
 cd ops-transformer
 git checkout a041b05638
 source /usr/local/Ascend/cann/set_env.sh
-# 根据设备选择：A2=ascend910b，A3=ascend910_93，950 系列=Ascend950
+# 根据设备选择：Atlas A2训练系列产品=ascend910b，Atlas A3训练系列产品=ascend910_93，Ascend 950PR&950DT系列产品=Ascend950
 soc_series=ascend910_93
 bash build.sh --pkg --soc=${soc_series} \
   --ops=block_attention_residuals,block_attention_residuals_grad -j16
@@ -164,8 +164,8 @@ pip install torch_extension/dist/*.whl --force-reinstall --no-deps
 export LD_LIBRARY_PATH=${ASCEND_OPP_PATH}/vendors/custom_transformer/op_api/lib/:${LD_LIBRARY_PATH}
 ```
 
-`${soc_series}` 根据设备选择，例如 Atlas A2 使用 `ascend910b`，Atlas A3 使用
-`ascend910_93`，950 系列使用 `Ascend950`。缺少扩展时自动回退到 eager 实现。
+`${soc_series}` 根据设备选择，例如<term>Atlas A2训练系列产品</term>使用`ascend910b`，<term>Atlas A3训练系列产品</term>使用
+`ascend910_93`，<term>Ascend 950PR&950DT系列产品</term>使用`Ascend950`。缺少扩展时自动回退到eager实现。
 
 安装完成后，在训练使用的 Python 环境中验证扩展可以导入：
 

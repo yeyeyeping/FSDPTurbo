@@ -86,7 +86,7 @@ pip install triton==3.6.0
 
 KDA 算子实现依赖 `triton-ascend-kernels` 算子库（`modeling_glm5_next.py` 中的 `chunk_kda` 来自该包），安装步骤如下：
 
-Atlas A3 训练产品安装步骤：
+<term>Atlas A3训练系列产品</term>安装步骤：
 
 ```bash
 # 拉取 triton-ascend-kernels 代码仓
@@ -128,7 +128,7 @@ cd flash-linear-attention-npu
 python -m pip install -r requirements.txt
 # 检查编译环境满足要求, 如果不满足需解决
 python scripts/check_npu_env.py
-# FLA_NPU_SOC对应A2/A3/A5分别填ascend910b/ascend910_93/ascend950
+# FLA_NPU_SOC对应Atlas A2训练系列产品/Atlas A3训练系列产品/Ascend 950PR&950DT系列产品分别填ascend910b/ascend910_93/ascend950
 FLA_NPU_BUILD_ARGS="-j256" FLA_NPU_SOC=ascend910_93 python scripts/build_wheel.py
 # 编译成功后安装
 pip install --force-reinstall --no-cache-dir --no-deps ./dist/*.whl

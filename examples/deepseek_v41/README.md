@@ -53,8 +53,8 @@ cd examples/deepseek_v41
 bash run.sh
 ```
 
-训练 head 的计算精度由 YAML 中的 `model.head_compute_dtype` 控制。A3、A5 和
-TND 示例均设为 `bf16`，使用 BF16 head + FP32 CE；未配置该字段时框架默认 `fp32`：
+训练head的计算精度由YAML中的`model.head_compute_dtype`控制。<term>Atlas A3训练系列产品</term>、<term>Ascend 950PR&950DT系列产品</term>和
+TND示例均设为`bf16`，使用BF16 head + FP32 CE；未配置该字段时框架默认`fp32`：
 
 ```yaml
 model:
@@ -184,8 +184,8 @@ CONFIG_FILE=config_tnd.yaml bash examples/deepseek_v41/run.sh \
 `data.sfa_layout: BSND` 和 `model.use_sparse_flash_attn: true`；不要改动原有
 `config.yaml`。若比较 loss 或梯度，两份临时配置还应都关闭 `fixed_router`，
 并保持种子和其余训练参数一致：当前固定路由按展平后的 token 序号分配专家，
-BSND 的 padding 会改变序号。在 A2/A3 上使用没有压缩 KV 的
-SparseFlashMla 路径时，设置 `FSDP_TURBO_CMP_MASK_MODE_WITHOUT_KV=3`；A5
+BSND的padding会改变序号。在<term>Atlas A2训练系列产品</term>/<term>Atlas A3训练系列产品</term>上使用没有压缩KV的
+SparseFlashMla路径时，设置`FSDP_TURBO_CMP_MASK_MODE_WITHOUT_KV=3`；<term>Ascend 950PR&950DT系列产品</term>
 使用默认值。
 
 ## 当前支持范围
@@ -203,7 +203,7 @@ SparseFlashMla 路径时，设置 `FSDP_TURBO_CMP_MASK_MODE_WITHOUT_KV=3`；A5
 | V4.1 BSND KV-AllGather CP | 支持非打包文本、图文及右侧padding，可配合Block重计算和[Chunk Loss](#chunk-loss) |
 | CSA2 跨层压缩状态与稀疏索引结构 | 支持构造与结构验证 |
 | CANN Compressor/CompressorGrad 融合压缩算子 | 可选；设置 `model.use_fused_compressor: true` |
-| Lightning Indexer 融合算子 | 可选；支持 Atlas A3（Ascend 910_93）、Ascend 910B/910C 和 Ascend950DT |
+| Lightning Indexer 融合算子 | 可选；支持<term>Atlas A3训练系列产品</term>（Ascend 910_93）、Ascend 910B/910C和Ascend950DT |
 | SparseLightningIndexerKLLossGrad 融合算子 | `model.indexer_loss_coeff` 默认为 `0.0`，设为正值时启用辅助梯度。`model.use_fused_lightning_indexer_loss` 默认为 `false`，使用 PyTorch；设为 `true` 时优先使用融合 SLIG，缺少算子或输入形状不受支持时回退到 PyTorch。 |
 | LightningIndexerKLLoss 融合算子 | 设置 `model.track_indexer_kl_loss: true` 且 `model.indexer_loss_coeff > 0`，在日志步记录 `Indexer KL`。`model.use_fused_indexer_kl_loss` 控制 KL 标量计算：默认 `true`，优先使用融合算子，不支持时回退；设为 `false` 时使用输入设备上的 PyTorch 实现。指标按有效 query 取平均、跨层求和并乘以 `indexer_loss_coeff`，不参与梯度计算。 |
 | MhcPreSinkhornPremix/MhcPost融合算子 | 顶层`ops.mhc_pre_sinkhorn_premix`和`ops.mhc_post`设为`ascendc`；设为`eager`使用PyTorch实现 |
@@ -220,9 +220,9 @@ SparseFlashMla 路径时，设置 `FSDP_TURBO_CMP_MASK_MODE_WITHOUT_KV=3`；A5
 
 未支持的路径在适配器或配置中会显式拒绝/关闭，避免把旧 V4 的实现误用于 V4.1。
 
-融合索引开关开启后会读取当前 NPU 型号并自动选择实现：Atlas A3（Ascend 910_93）、
-Ascend 910B/910C 使用 `LightningIndexerV2/SparseLightningIndexer`，Ascend950DT
-使用 `QuantLightningIndexer/QuantSparseLightningIndexer`。A3/910B/910C 路径要求
+融合索引开关开启后会读取当前NPU型号并自动选择实现：<term>Atlas A3训练系列产品</term>（Ascend 910_93）、
+Ascend 910B/910C使用`LightningIndexerV2/SparseLightningIndexer`，Ascend950DT
+使用`QuantLightningIndexer/QuantSparseLightningIndexer`。<term>Atlas A3训练系列产品</term>/910B/910C路径要求
 安装提供 candidate source/consumer 算子的 `cann_ops_transformer` 或
 `cann_ops_transformer_custom`；Ascend950DT 路径需要 Python 3.11、`cannbotdsl`、
 `cannbot_arena_net_ops` 和配套 `cann_ops_transformer`，AOT profile 固定
