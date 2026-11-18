@@ -7,6 +7,7 @@ owns, or a MoE quantization converter replacing the expert GEMM MoonEP
 provides, would have produced wrong training rather than an error.
 """
 
+import logging
 import textwrap
 
 import pytest
@@ -232,3 +233,73 @@ def test_yaml_loads_moonep_expert_fsdp(tmp_path):
     assert config.distributed.ep_plan.dispatcher == "moonep"
     assert config.distributed.ep_plan.apply_efsdp_modules == ["model.layers.{*}.mlp.experts"]
     assert config.distributed.ep_plan.gradient_divide_factor == 8
+
+
+def test_custom_model_config_keys_are_kept(tmp_path):
+    """Model-owned keys outside ModelConfig survive YAML loading."""
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        textwrap.dedent(
+            """
+            model:
+              model_name_or_path: "dummy/model"
+              custom_model_switch: true
+              custom_model_list: [1, 2]
+            """
+        ),
+        encoding="utf-8",
+    )
+    config = load_config_from_yaml(path)
+    assert config.model.custom_model_switch is True  # pylint: disable=no-member
+    assert config.model.custom_model_list == [1, 2]  # pylint: disable=no-member
+
+
+def test_unknown_keys_outside_model_section_are_dropped(tmp_path):
+    """Only the model section accepts custom keys."""
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        textwrap.dedent(
+            """
+            run:
+              custom_run_switch: true
+            """
+        ),
+        encoding="utf-8",
+    )
+    config = load_config_from_yaml(path)
+    assert not hasattr(config.run, "custom_run_switch")
+
+
+def test_underscore_custom_model_key_is_not_attached(tmp_path):
+    """Custom keys must not create private attributes."""
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        textwrap.dedent(
+            """
+            model:
+              _custom_private: true
+            """
+        ),
+        encoding="utf-8",
+    )
+    config = load_config_from_yaml(path)
+    assert not hasattr(config.model, "_custom_private")
+
+
+def test_non_string_model_config_key_is_ignored(tmp_path, caplog, monkeypatch):
+    """YAML turns on/off/yes/no and numbers into non-str keys; they must not crash."""
+    monkeypatch.delenv("RANK", raising=False)
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        textwrap.dedent(
+            """
+            model:
+              on: true
+              2048: custom
+            """
+        ),
+        encoding="utf-8",
+    )
+    with caplog.at_level(logging.WARNING):
+        load_config_from_yaml(path)
+    assert "non-string config key" in caplog.text

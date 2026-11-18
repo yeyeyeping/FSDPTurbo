@@ -1692,7 +1692,36 @@ def _coerce_value(value, field_type):
     return value
 
 
-def _dict_to_dataclass(cls, data):
+def _set_custom_config_attr(config, key, value):
+    """Attach a custom (non-field) config entry without shadowing class members."""
+    if not isinstance(key, str):
+        print_rank(
+            logger.warning,
+            f"Ignoring non-string config key {key!r} for {type(config).__name__}",
+        )
+        return
+    if key.startswith("_") or hasattr(type(config), key):
+        print_rank(
+            logger.warning,
+            f"Cannot set custom config key '{key}' on {type(config).__name__}: name already in use",
+        )
+        return
+    setattr(config, key, value)
+
+
+def _dict_to_dataclass(cls, data, *, allow_unknown_config: bool = False):
+    """Convert a mapping into an instance of the dataclass ``cls``.
+
+    Args:
+        cls: Target dataclass type.
+        data: Mapping to convert; ``None`` and non-mapping values are returned as-is.
+        allow_unknown_config: Keep keys that ``cls`` does not declare as instance
+            attributes instead of dropping them, so custom model-owned entries
+            survive loading.
+
+    Returns:
+        An instance of ``cls``, or ``data`` unchanged for ``None`` / non-mapping input.
+    """
     if data is None:
         return None
     if not isinstance(data, dict):
@@ -1701,9 +1730,13 @@ def _dict_to_dataclass(cls, data):
 
     field_types = {field.name: field.type for field in dc.fields(cls)}
     kwargs = {}
+    unknown = {}
     for key, value in data.items():
         if key not in field_types:
-            print_rank(logger.warning, f"Ignoring unknown config key '{key}' for {cls.__name__}")
+            if allow_unknown_config:
+                unknown[key] = value
+            else:
+                print_rank(logger.warning, f"Ignoring unknown config key '{key}' for {cls.__name__}")
             continue
         field_type = field_types[key]
         origin = getattr(field_type, "__origin__", None)
@@ -1718,12 +1751,15 @@ def _dict_to_dataclass(cls, data):
         if cls is MemoryConfig and key == "recompute_plan":
             kwargs[key] = value
         elif dc.is_dataclass(field_type) and isinstance(value, dict):
-            kwargs[key] = _dict_to_dataclass(field_type, value)
+            kwargs[key] = _dict_to_dataclass(field_type, value, allow_unknown_config=allow_unknown_config)
         elif optional_dataclass is not None and isinstance(value, dict):
-            kwargs[key] = _dict_to_dataclass(optional_dataclass, value)
+            kwargs[key] = _dict_to_dataclass(optional_dataclass, value, allow_unknown_config=allow_unknown_config)
         else:
             kwargs[key] = _coerce_value(value, field_type)
-    return cls(**kwargs)
+    config = cls(**kwargs)
+    for key, value in unknown.items():
+        _set_custom_config_attr(config, key, value)
+    return config
 
 
 def _parse_dram_pool_config(data):
@@ -1778,7 +1814,11 @@ def load_config_from_yaml(yaml_path):
     run_raw = raw.pop("run", None)
     checkpoint_raw = raw.pop("checkpoint", None)
 
-    model_cfg = _dict_to_dataclass(ModelConfig, model_raw) if model_raw is not None else ModelConfig()
+    model_cfg = (
+        _dict_to_dataclass(ModelConfig, model_raw, allow_unknown_config=True)
+        if model_raw is not None
+        else ModelConfig()
+    )
     optimizer_cfg = (
         _dict_to_dataclass(OptimizerConfig, optimizer_raw) if optimizer_raw is not None else OptimizerConfig()
     )

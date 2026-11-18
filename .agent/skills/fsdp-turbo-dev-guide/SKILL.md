@@ -73,7 +73,7 @@ device = torch.npu.current_device()  # forbidden: direct torch.npu call
 
 ### 规则 2：`torch_npu` 只允许在算子的 NPU 实现后端内导入
 
-除 `fsdp_turbo/ops/<算子名>/<算子名>_<NPU 实现后端>.py`（如 `*_ascendc.py`、`*_tilekernels.py`、`*_tilelang.py`）之外，任何模块都不得 `import torch_npu`。`torch_npu` 是 NPU 专用依赖，隔离在算子的 NPU 实现后端里，可保证仓库在其他设备上可导入、可运行（`eager` 兜底）。
+除 `fsdp_turbo/ops/<算子名>/<算子名>_<NPU 实现后端>.py`（如 `*_ascendc.py`、`*_tilekernels.py`、`*_tilelang.py`）之外，任何模块都不得 `import torch_npu`。`torch_npu` 是 NPU 专用依赖，隔离在算子的 NPU 实现后端里，可保证仓库在其他设备上可导入、可运行（`eager` 兜底）；前提是接口模块以容错方式导入这些后端（见规则 4）。
 
 注意：`fsdp_turbo/utils/device.py` 中 `import torch_npu` 是该规则的**唯一例外**，因为它负责在启动期建立 `torch.accelerator` 代理；除此之外一律禁止。
 
@@ -121,7 +121,7 @@ def rms_norm_eager(x, weight, eps):
 
 # ops/rms_norm/rms_norm_ascendc.py
 from fsdp_turbo.ops.registry import register_op
-import torch_npu  # allowed: NPU implementation backend
+import torch_npu  # allowed: NPU backend; the interface imports this module tolerantly
 
 @register_op('rms_norm', 'ascendc', devices=('npu',))
 def rms_norm_ascendc(x, weight, eps):
@@ -140,7 +140,7 @@ data_fp8, scale_bytes = dynamic_mx_quant(x, axis=-1, dst_type=torch.float8_e4m3f
 out = grouped_matmul(x, split_list, weights)
 ```
 
-参考已有实现：`fsdp_turbo/ops/mhc/`（算子目录 + 多实现后端）；`fsdp_turbo/ops/__init__.py` 负责导入各算子目录，使实现完成注册。
+参考已有实现：`fsdp_turbo/ops/mhc/`（算子目录 + 多实现后端；`mhc_ascendc.py` 通过 `import_module` 延迟加载原生依赖）；`fsdp_turbo/ops/__init__.py` 负责导入各算子目录，使实现完成注册。
 
 ### 规则 4：算子按目录组织，对外接口与实现后端分离
 
@@ -156,6 +156,7 @@ fsdp_turbo/ops/mhc/
 ```
 
 - `<算子名>.py` 只做语义接口：导入各实现模块（触发注册）并通过 `dispatch_op` 分发，不写具体计算；
+- **接口导入必须容忍后端不可用**：加速后端可能依赖 `torch_npu` 或 AscendC 运行库；接口模块用 `try/except ImportError` 包裹其导入，或要求后端把原生依赖延迟到调用期导入（如 `ops/mhc/mhc_ascendc.py` 的 `import_module`）。**不得**让 `import fsdp_turbo.ops` 在无 `torch_npu` 的环境失败，`eager` 兜底必须始终可用（与规则 2、规则 3 的承诺一致）；
 - `<算子名>_<实现后端>.py` 每个文件对应一种**实现后端**；此处的「后端」指实现方式（`eager` / `ascendc` / `tilekernels` / `tilelang` / `triton`），不是设备类型；
 - 每个实现用 `@register_op("<算子名>", "<实现后端>", devices=(...))` 注册；`eager` 为通用兜底，不限定设备；
 - `__init__.py` 只导出公共接口，不写实现、不产生副作用；
@@ -167,7 +168,13 @@ fsdp_turbo/ops/mhc/
 ```python
 # ops/<op>/<op>.py
 from fsdp_turbo.ops.registry import dispatch_op
-from . import <op>_eager, <op>_ascendc  # noqa: F401  (import triggers registration)
+from . import <op>_eager  # noqa: F401  (import triggers registration)
+
+try:  # NPU backends import torch_npu; skip them where it is unavailable
+    from . import <op>_ascendc  # noqa: F401
+except ImportError:
+    pass
+
 
 def <op>(x, *, scale: float = 1.0):
     return dispatch_op("<op>", x, scale=scale)
