@@ -31,7 +31,7 @@ setup(
         "torch>=2.7.0",
         "torchvision",
         "pyyaml>=6.0",
-        "transformers==5.21.0",
+        "transformers>=5.16.0,<=5.22.2",
         "safetensors>=0.4.0",
         "datasets>=2.14.0",
         "pillow>=9.0.0",
@@ -40,13 +40,12 @@ setup(
         "triton_ascend>=3.2.2",
         "fla-core",
         "flash-linear-attention",
+        "torchao>=0.18.0",
     ],
     extras_require={
         "npu": [
             "torch_npu",
-            "torchao",
-            "fla-core",
-            "flash-linear-attention",
+            "torchao_npu",
         ],
     },
     classifiers=[

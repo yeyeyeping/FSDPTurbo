@@ -36,10 +36,11 @@ dependencies = [
     "triton_ascend>=3.2.2",
     "fla-core",
     "flash-linear-attention",
+    "torchao>=0.18.0",
 ]
 
 [project.optional-dependencies]
-npu = ["torch_npu", "torchao", "fla-core", "flash-linear-attention"]
+npu = ["torch_npu", "torchao_npu"]
 gpu = ["transformer-engine"]
 
 [project.urls]

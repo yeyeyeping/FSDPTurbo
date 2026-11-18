@@ -18,7 +18,7 @@ FROM ${BASE_IMAGE:-swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:${BASE_IMAGE_
 USER root
 SHELL ["/bin/bash", "-c"]
 
-ARG OS_FAMILY=ubuntu
+ARG OS_FAMILY=openeuler
 ARG TORCH_VERSION=2.10
 ARG TORCH_NPU_VERSION=2.10.0.post4
 ARG TORCHVISION_VERSION=0.25.0
