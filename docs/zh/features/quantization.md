@@ -1,30 +1,95 @@
 # 量化训练
 
-FSDPTurbo 的 `fsdp_turbo/quantization/__init__.py::apply_quantization_plan`
-读取配置，调用 torchao 的 `quantize_`。量化配置、模块转换和计算实现在
-torchao_npu 中；FSDPTurbo 负责并行通信和权重缓存。
+FSDPTurbo的`fsdp_turbo/quantization/__init__.py::apply_quantization_plan`
+读取配置，调用torchao的`quantize_`。量化配置、模块转换和计算实现在
+[torchao-ascend](https://gitcode.com/Ascend/torchao-ascend)中；FSDPTurbo负责并行通信和权重缓存。
+torchao-ascend是仓库名，其Python包名仍为`torchao_npu`，下文的导入语句、源码路径和内部标记保留该名称。
 
 ## 初始化与导入顺序
 
-`fsdp_turbo/__init__.py` 先执行 `import torch`，完成设备后端初始化，
-再显式执行 `import torchao_npu`。后者会调用
-`torchao_npu/__init__.py::activate()`，注册量化转换器，并通过
-`_mount_into_torchao()` 将 `mxfp8` 等特性注册到 `torchao` 命名空间。
-因此，FSDPTurbo 子模块可以直接 `from torchao.mxfp8 import MXFP8GMMConfig`。
-导入任意 `fsdp_turbo` 子模块时，Python 都会先执行包的 `__init__.py`。
+`fsdp_turbo/quantization/__init__.py`先导入torch，再尝试通过`import torchao_npu`激活torchao-ascend。
+后者调用`torchao_npu/__init__.py::activate()`，注册量化转换器，并通过
+`_mount_into_torchao()`将`mxfp8`、`distributed`等特性挂到torchao命名空间。
+上层调用方统一从`fsdp_turbo.quantization`导入公共API。权重类型与重计算API通过
+`from torchao.distributed import ...`直接导出原始对象；导入失败时不暴露这些后端API，
+缓存接口和空量化配置仍可使用。
 
-torchao_npu 的自动加载路径是：`import torch` 安装导入 hook，随后
-`import torchao` 触发 hook 并激活扩展。FSDPTurbo 显式导入扩展，
-不依赖该 hook 是否启用或是否已被使用；如果扩展已经激活，
-`activate()` 会直接返回，不会重复注册。运行环境需要安装 torchao_npu
-及其依赖，初始化失败会直接报错。
+单独`import fsdp_turbo`不会显式激活量化扩展。未安装量化依赖时，
+非量化训练仍可导入；实际使用量化或兼容API时需要安装torchao、torchao-ascend及其运行依赖。
+`fsdp_turbo/ops/moe.py::mx_quant_group_gemm()`在调用时延迟导入`torchao_npu`，
+保证独立调用该入口时也会激活扩展；已经激活时不会重复注册。
 
 外部脚本若要使用同样的初始化入口，可以按以下顺序导入：
 
 ```python
-import fsdp_turbo
+import fsdp_turbo.quantization
 from torchao.mxfp8 import MXFP8GMMConfig
 ```
+
+## 上层框架兼容接口
+
+`fsdp_turbo/quantization/__init__.py::build_model_converter`
+保留上层框架的调用方式。返回对象的`convert()`复用
+`apply_quantization_plan()`，按`converters`顺序调用`torchao.quantization.quantize_()`，
+由torchao-ascend注册的处理函数执行转换，不再使用旧的转换器注册表。
+
+```python
+from fsdp_turbo.quantization import build_model_converter
+
+build_model_converter(quantization_plan).convert(model)
+```
+
+`fsdp_turbo.quantization`统一导出以下API，原`converter`和`core`目录已删除：
+
+- 模型转换：`build_model_converter`、`ModelConvertersContainer`。
+- 权重类型：`PreQuantWeight`、`PostQuantWeight`。
+- 重计算：`MXFP8WeightPhase`、`ensure_mxfp8_backward_phase`、`mark_module_for_recompute`、
+  `mxfp8_recompute_context`、`register_recompute_aware_group`、
+  `resolve_live_post_quant_weight`、`select_recompute_aware_phase`。
+- 框架缓存：`cached_weight_quant`、`clear_weight_cache`、`hook_optimizer_step`。
+
+权重类型和重计算API由torchao-ascend提供，公开入口返回原始类、枚举与函数，
+保持`isinstance()`判断和阶段标记一致。缓存API直接导出`cache.py`中的实现，
+与FSDPTurbo内部共享同一份缓存状态。上层项目必须同步迁移导入路径。
+
+分组矩阵乘法入口移动到`fsdp_turbo/ops/moe.py::mx_quant_group_gemm`：
+
+```python
+from fsdp_turbo.ops.moe import mx_quant_group_gemm
+
+output = mx_quant_group_gemm(inputs, weight, group_list, quant_config)
+```
+
+此入口保留输入量化、权重双轴量化、W4A8转换和LP-AG权重复用流程，
+底层算子经`fsdp_turbo.ops.quantize`分发。启用重计算时，调用方可传入
+`weight_owner`和`weight_attr`；使用LP-AG的`PostQuantWeight`时，这两个参数必须提供。
+`fsdp_turbo/ops/npu/mx_grouped_matmul.py::MxGroupedMatmul.backward()`从
+`torchao.distributed`导入`resolve_live_post_quant_weight()`，切换权重阶段后定位当前权重。
+该分组量化计算需要NPU后端。
+优化器仍通过`fsdp_turbo.quantization.hook_optimizer_step()`清理框架持有的缓存。
+
+W4A8分支中，`mx_to_block_mx_quant()`依次返回量化权重、-1轴scale、-2轴scale。
+Linear权重采用`[N,K]`布局，前向使用-1轴scale；GMM权重采用`[E,K,N]`布局，
+前向沿K维（-2轴）归约，因此使用第三个返回值。GMM的输入梯度计算使用转置权重，
+对应第二个返回值（-1轴scale），并对scale执行`transpose(1, 2)`。
+底层封装中的`fwd`、`bwd`变量名沿用Linear语境，不表示GMM中的前向、反向次序。
+
+## 外部训练框架接入权重缓存
+
+`fsdp_turbo.quantization.hook_optimizer_step(model, optimizer)`已支持外部调用，
+无需使用FSDPTurbo内置Trainer。上层框架创建模型和优化器后，在首次量化前向前调用一次：
+
+```python
+from fsdp_turbo.quantization import hook_optimizer_step
+
+hook_optimizer_step(model, optimizer)
+```
+
+该函数包装`optimizer.step()`，在更新权重前调用`clear_weight_cache()`。
+同一步中，`cached_weight_quant()`可以复用量化结果；参数更新后，下一次调用会重新量化。
+调用`optimizer.step()`前必须完成该步的反向传播和重计算，避免使用已释放的缓存。
+内置Trainer的`build_optimizer()`已经安装此hook，使用内置训练流程无需再次调用。
+当前接口使用进程级缓存和安装标记，面向单个训练优化器。
 
 ## 配置方法
 
@@ -57,7 +122,7 @@ W4A8 的 `w4a8_moe_filter` 按完整专家模块名匹配，
 
 ## 转换器与计算入口
 
-| converters 配置 | torchao_npu 配置类 | 文件 |
+| converters配置 | torchao-ascend配置类 | 文件 |
 |---|---|---|
 | `quantize.linear.mx` / `quantize.moe.mx` | `MXFP8LinearConfig` / `MXFP8GMMConfig` | `features/training/mxfp8/config.py` |
 | `quantize.linear.w8a16` / `quantize.moe.w8a16` | `W8A16LinearConfig` / `W8A16GMMConfig` | `features/qat/w8a16/config.py` |
@@ -82,10 +147,10 @@ W4A8 导出步骤，与其他配置通过 `quantize_` 转换模块不是同一�
 3. `all2all`、`allgather`、`chunkmoe` 和 `domino` 路径
    包装已有的 `module.experts_forward`，不再次调用 `quantize_`。
 
-配套的 torchao_npu 必须为所用的 MXFP8、W4A8、W4A16 或 W8A16 模块安装
-`experts_forward`，并接受 `activation_fn`、`gate_up_weight`、`down_weight` 和
-`prepare_down_fn`。只有完整 `forward` 的旧版库不能直接用于此 EP 接口；
-`get_experts_forward_fn` 会在接线阶段报错，避免量化专家意外执行高精计算。
+配套的torchao-ascend必须为所用的MXFP8、W4A8、W4A16或W8A16模块安装
+`experts_forward`，并接受`activation_fn`、`gate_up_weight`、`down_weight`和
+`prepare_down_fn`。只有完整`forward`的旧版库不能直接用于此EP接口；
+`get_experts_forward_fn`会在接线阶段报错，避免量化专家意外执行高精计算。
 
 独立方法的调用方式如下，输入 token 必须已按本地专家分组：
 
@@ -156,6 +221,6 @@ Linear 与 GMM 使用不同的 callable，避免两种重建规则共用结果�
 
 ## 验证范围
 
-NPU 算子和多卡 EP/FSDP 仍需在对应硬件上验证。CPU/mock 测试不能证明训练 loss
-严格一致。本次 W8A16 只接入当前 torchao_npu 实现和独立计算入口，
-未恢复历史 FSDPTurbo 的数值及算子行为；历史 loss 等价性仍待单独处理。
+NPU算子和多卡EP/FSDP仍需在对应硬件上验证。CPU/mock测试不能证明训练loss
+严格一致。本次W8A16只接入当前torchao-ascend实现和独立计算入口，
+未恢复历史FSDPTurbo的数值及算子行为；历史loss等价性仍待单独处理。

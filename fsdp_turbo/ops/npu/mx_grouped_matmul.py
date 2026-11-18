@@ -22,7 +22,6 @@ except ImportError:
     torch_npu = None
 
 from fsdp_turbo.ops.registry import register_op
-from fsdp_turbo.ops.npu.mx_recompute_phase import resolve_live_post_quant_weight
 from fsdp_turbo.utils.gmm_layout import from_gmm_3d, to_gmm_3d
 
 
@@ -92,6 +91,8 @@ class MxGroupedMatmul(torch.autograd.Function):
         x, group_list, weight_bwd, weight_scale_bwd = ctx.saved_tensors
 
         if ctx.post_quant:
+            from torchao.distributed import resolve_live_post_quant_weight
+
             w = resolve_live_post_quant_weight(
                 ctx.weight_ref,
                 ctx.weight_owner_ref,

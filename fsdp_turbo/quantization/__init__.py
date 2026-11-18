@@ -15,18 +15,18 @@
 
 """Framework quantization entry points.
 
-This package is the ONLY module that talks to torchao/torchao_npu: every
-other FSDPTurbo module routes through the names re-exported here, so the
-rest of the tree stays importable when the optional quantization stack is
-absent.
+This package owns framework-level quantization conversion and activates
+torchao-ascend (Python package: torchao_npu) for public quantization APIs. Operator wrappers
+import their quantization dependencies lazily so unrelated operations stay
+importable when the optional quantization stack is absent.
 
-Importing this package activates torchao_npu (idempotent) and mounts the
+Importing this package activates torchao-ascend (idempotent) and mounts the
 framework-owned feature packages (w8a16/w4a16/w4a8/mxfp8) into torchao
-before their config classes are imported. torchao_npu owns quantize_
+before their config classes are imported. torchao-ascend owns quantize_
 handlers and numerical kernels; converted experts provide experts_forward
 and the distributed package wraps them with EP transport.
 
-Non-quantized training works without torchao/torchao_npu installed: every
+Non-quantized training works without torchao/torchao-ascend installed: every
 torchao import below is guarded and the quantization entry points raise a
 clear RuntimeError if a quantized plan is applied without the stack.
 """
@@ -35,6 +35,7 @@ from typing import Callable, Optional
 
 import torch
 from torch import nn
+
 
 try:
     import torchao_npu  # noqa: F401  activates NPU patches + feature mounts
@@ -84,8 +85,40 @@ except ImportError:  # pragma: no cover - exercised only without torchao
     w4a16_moe_filter_fn = None
     AOBaseConfig = None
 
+try:
+    from torchao.distributed import (
+        PreQuantWeight,
+        PostQuantWeight,
+        MXFP8WeightPhase,
+        ensure_mxfp8_backward_phase,
+        mark_module_for_recompute,
+        mxfp8_recompute_context,
+        register_recompute_aware_group,
+        resolve_live_post_quant_weight,
+        select_recompute_aware_phase,
+    )
+except ImportError:
+    # Keep cache and non-quantized entry points available without the backend.
+    pass
+
 from fsdp_turbo.fsdp_turbo_config import QuantizeConfig
-from fsdp_turbo.quantization.cache import cached_weight_quant
+from fsdp_turbo.quantization.cache import cached_weight_quant, clear_weight_cache, hook_optimizer_step
+
+
+class ModelConvertersContainer:
+    """Apply a quantization plan through the registered torchao-ascend handlers."""
+
+    def __init__(self, config: QuantizeConfig) -> None:
+        self.config = config
+
+    def convert(self, model: nn.Module) -> None:
+        """Quantize matching modules in place, in the plan's converter order."""
+        apply_quantization_plan(model, self.config)
+
+
+def build_model_converter(config: QuantizeConfig) -> ModelConvertersContainer:
+    """Keep build_model_converter(plan).convert(model) available to callers."""
+    return ModelConvertersContainer(config)
 
 
 def quant_experts_activation(
@@ -154,6 +187,20 @@ def inject_quant_ep_callbacks(
 
 
 __all__ = [
+    "PreQuantWeight",
+    "PostQuantWeight",
+    "MXFP8WeightPhase",
+    "ensure_mxfp8_backward_phase",
+    "mark_module_for_recompute",
+    "mxfp8_recompute_context",
+    "register_recompute_aware_group",
+    "resolve_live_post_quant_weight",
+    "select_recompute_aware_phase",
+    "ModelConvertersContainer",
+    "build_model_converter",
+    "cached_weight_quant",
+    "clear_weight_cache",
+    "hook_optimizer_step",
     "apply_quantization_plan",
     "get_mxfp8linear_config",
     "AOBaseConfig",
@@ -206,7 +253,7 @@ def apply_quantization_plan(model: nn.Module, plan: QuantizeConfig) -> None:
     if not _TORCHAO_AVAILABLE:
         raise RuntimeError(
             "Quantized training requires the optional torchao/torchao_npu packages. "
-            "Install torchao (PyPI) and torchao_npu (from the Ascend/torchao_npu "
+            "Install torchao (PyPI) and torchao_npu (from the Ascend/torchao-ascend "
             "repository), or remove `quantization.quantization_plan` from the "
             "config for bf16 training."
         )
