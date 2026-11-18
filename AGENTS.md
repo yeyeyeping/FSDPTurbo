@@ -18,22 +18,27 @@ your harness has already loaded it into context, treat the loaded content as
 authoritative; if you cannot confirm that, read the file from disk. Do not rely on
 this file as a substitute — it is only a pointer and a summary.
 
-The guide currently defines 23 rules grouped into 9 categories: device and backend
+The guide currently defines 25 rules grouped into 9 categories: device and backend
 (`torch.accelerator` abstraction, `torch_npu` import isolation, fused-operator
-registration with a CPU fallback), module design (structure-first design, cohesion
-with a small public surface, decoupling so a single folder can be moved out),
-model adaptation (the `fsdp_turbo.models` leaf boundary, no patching of model
-code, structure code only with parameter JSON configs in `examples/`, and the
-two-level `models/<model-series>/<model-structure>/` layout),
+registration with an `eager` fallback, and one directory per operator with
+`<op>.py` as the interface plus `<op>_<implementation>.py` per implementation
+backend — `eager`/`ascendc`/`tilekernels`/`tilelang`/`triton`, with no
+`ops/cpu`, `ops/npu` or `ops/cuda` subdirectories), module
+design (structure-first design, cohesion with a small public surface, decoupling
+so a single folder can be moved out), model adaptation (the `fsdp_turbo.models`
+leaf boundary, no patching of model code, structure code only with parameter JSON
+configs in `examples/`, and the two-level
+`models/<model-series>/<model-structure>/` layout),
 configuration/logging/environment (validation in `FSDPTurboConfig.__post_init__`
-that checks legality without mutating models, logging via `print_rank`,
-centralized environment variables), code style (naming, minimal code with only the
-necessary checks, reuse of existing utilities, English and sparse comments),
-interfaces and docs (type annotations and docstrings on public APIs, docs kept in
-sync with code), documentation conventions (no spaces between Chinese and English,
-standard product terms instead of A2/A3/A5, no numbered feature-doc titles),
-collaboration (a fresh AI review session before opening a PR), and security (no
-unsafe deserialization or command execution).
+that checks legality without mutating models, model-specific options kept in the
+model's own YAML rather than in `FSDPTurboConfig`, logging via `print_rank`, and
+environment variables centralized with new ones strongly discouraged), code style
+(naming, minimal code with only the necessary checks, reuse of existing utilities,
+English and sparse comments), interfaces and docs (type annotations and docstrings
+on public APIs, docs kept in sync with code), documentation conventions (no spaces
+between Chinese and English, standard product terms instead of A2/A3/A5, no
+numbered feature-doc titles), collaboration (a fresh AI review session before
+opening a PR), and security (no unsafe deserialization or command execution).
 
 ## Required behavior
 
@@ -44,8 +49,11 @@ unsafe deserialization or command execution).
    from the guide silently.
 3. Do not introduce the patterns the guide forbids. The usual offenders:
    - `torch.cuda.*` / `torch.npu.*` calls instead of `torch.accelerator`;
-   - `import torch_npu` outside `fsdp_turbo/ops/npu/` — the only exception is the
+   - `import torch_npu` outside a per-operator NPU implementation backend (for
+     example `fsdp_turbo/ops/<op>/<op>_ascendc.py`) — the only exception is the
      startup injection in `fsdp_turbo/utils/device.py`;
+   - adding files under the legacy device directories
+     `fsdp_turbo/ops/{cpu,npu,cuda,triton}/` instead of a per-operator directory;
    - any import of `fsdp_turbo.models` from inside the `fsdp_turbo` package;
    - cross-directory imports between model directories under `fsdp_turbo/models/`;
    - runtime patching of model classes or members under `fsdp_turbo/models/`
@@ -55,7 +63,14 @@ unsafe deserialization or command execution).
    - model code added without both directory levels, i.e. not
      `fsdp_turbo/models/<model-series>/<model-structure>/`;
    - hardcoded `os.environ.get("NAME")` reads in business code instead of
-     `fsdp_turbo/utils/env.py`;
+     `fsdp_turbo/utils/env.py`, or a new environment variable introduced where a
+     config option would do;
+   - model-specific options (fused-op switches, structure hyper-parameters) added
+     to `FSDPTurboConfig` or as environment variables instead of the model's own
+     YAML config;
+   - a new operator added as a single `ops/<op>.py` file instead of the
+     `ops/<op>/` directory (`<op>.py` interface plus `<op>_<implementation>.py`
+     per backend, as in `fsdp_turbo/ops/mhc/`);
    - code changes without the matching documentation update (and, for new docs,
      a `docs/zh/_menu.md` entry);
    - `torch.load(..., weights_only=False)` on untrusted files, `pickle.load`,
