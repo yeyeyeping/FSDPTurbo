@@ -173,8 +173,13 @@ class SwapOptimizerOperate:
     def opt_states_initialization(self):
         for group in self.param_groups:
             for param in group["params"]:
-                if param.numel() == 0:
-                    continue
+                # 0-numel local shards (FSDP2 uneven sharding, high ranks) must be
+                # registered too: _load_states and the D2H write-back index the
+                # state maps by param, so skipping the registration here turned
+                # every 0-numel step() into a KeyError. 0-size tensors are already
+                # handled downstream (backend path stores None for them; 0-size
+                # copies and storage releases are no-ops on the classic path), and
+                # an all-0-numel optimizer previously crashed on params[0] below.
                 self._init_param_opt_states(param)
 
         if self._backend is not None:
