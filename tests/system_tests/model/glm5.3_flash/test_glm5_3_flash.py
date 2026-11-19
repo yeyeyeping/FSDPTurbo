@@ -60,8 +60,12 @@ FULLY_SHARD_PARALLEL_SIZE = int(os.environ.get('FULLY_SHARD_PARALLEL_SIZE', '8')
 EXPERT_PARALLEL_SIZE = int(os.environ.get('EXPERT_PARALLEL_SIZE', '8'))
 EXPERT_FULLY_SHARD_PARALLEL_SIZE = int(os.environ.get('EXPERT_FULLY_SHARD_PARALLEL_SIZE', '1'))
 # KCP mode: MLA/DSA layers use KV-AllGather + matrix absorption, KDA layers use
-# KCP state parallelism. Requires DSA_IMPL=sfa; 1 keeps the non-CP baseline.
+# KCP state parallelism. Requires DSA_IMPL=sfa; 1 keeps KCP off.
 KCP_SIZE = int(os.environ.get('KCP_SIZE', '1'))
+# Ulysses CP: MLA/DSA and KDA layers use head/sequence all-to-all. Shares the
+# CP domain with KCP_SIZE, so only one of the two may exceed 1; the default 2
+# guards the model with Ulysses, 1 restores the non-CP baseline.
+ULYSSES_SIZE = int(os.environ.get('ULYSSES_SIZE', '2'))
 
 # Profiler configuration
 ENABLE_PROFILER = os.environ.get('ENABLE_PROFILER', '0').lower() in ('1', 'true', 'yes', 'on')
@@ -109,11 +113,11 @@ def get_model_processor(config):
     text_config.dsa_implementation = DSA_IMPL
     text_config.indexer_implementation = INDEXER_IMPL
     text_config.use_fused_lightning_indexer = USE_FUSED_LIGHTNING_INDEXER
-    if KCP_SIZE > 1:
-        if DSA_IMPL != 'sfa':
-            raise ValueError('KCP_SIZE > 1 requires DSA_IMPL=sfa: the MLA layers gather only the compressed latent.')
-        # The KDA layers run KCP state parallelism, which needs the Triton
-        # chunk_kda / causal_conv1d kernels.
+    if KCP_SIZE > 1 and DSA_IMPL != 'sfa':
+        raise ValueError('KCP_SIZE > 1 requires DSA_IMPL=sfa: the MLA layers gather only the compressed latent.')
+    if KCP_SIZE > 1 or ULYSSES_SIZE > 1:
+        # Both CP modes route the KDA layers through the Triton chunk_kda /
+        # causal_conv1d kernels.
         text_config.kda_implementation = 'triton'
         text_config.causal_conv1d_implementation = 'triton'
 
@@ -231,6 +235,7 @@ def get_complete_custom_config():
             expert_parallel_size=EXPERT_PARALLEL_SIZE,
             expert_fully_shard_parallel_size=EXPERT_FULLY_SHARD_PARALLEL_SIZE,
             kcp_parallel_size=KCP_SIZE,
+            ulysses_parallel_size=ULYSSES_SIZE,
             cp_plan=CPPlanConfig(
                 # The CP forwards are built into the modeling classes: the
                 # explicit empty patch lists are the opt-out.
@@ -377,6 +382,7 @@ def test_glm5_3_flash():
         description=(
             'FSDP + EP + Recompute + Mixed Precision + Hook Module + Prefetch'
             f' + EP={EXPERT_PARALLEL_SIZE}, EFP={EXPERT_FULLY_SHARD_PARALLEL_SIZE}'
+            f' + Ulysses CP={ULYSSES_SIZE}, KCP={KCP_SIZE}'
             f' + dsa_implementation={DSA_IMPL}, indexer_implementation={INDEXER_IMPL}'
         ),
         enable_profiler=ENABLE_PROFILER,

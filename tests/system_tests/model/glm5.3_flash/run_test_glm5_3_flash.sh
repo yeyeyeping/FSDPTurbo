@@ -42,6 +42,9 @@ export FULLY_SHARD_PARALLEL_SIZE=${FULLY_SHARD_PARALLEL_SIZE:-8}
 export EXPERT_PARALLEL_SIZE=${EXPERT_PARALLEL_SIZE:-8}
 export EXPERT_FULLY_SHARD_PARALLEL_SIZE=${EXPERT_FULLY_SHARD_PARALLEL_SIZE:-1}
 
+# Ulysses CP guards the model's built-in head/sequence all-to-all path.
+export ULYSSES_SIZE=${ULYSSES_SIZE:-2}
+
 NUM_NODES=${NUM_NODES:-1}
 NUM_GPUS_PER_NODE=${NUM_GPUS_PER_NODE:-8}
 MASTER_ADDR=${MASTER_ADDR:-localhost}
@@ -49,7 +52,7 @@ MASTER_PORT=${MASTER_PORT:-29505}
 
 echo "Starting GLM-5.3-Flash complete test suite..."
 echo "This test will run the following configuration:"
-echo "  FSDP + EP + Recompute + Mixed Precision"
+echo "  FSDP + EP + Recompute + Mixed Precision + Ulysses CP=$ULYSSES_SIZE"
 echo "  dsa_implementation=$DSA_IMPL indexer_implementation=$INDEXER_IMPL"
 echo ""
 
