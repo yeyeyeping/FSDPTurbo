@@ -1,0 +1,185 @@
+# ============================================================
+# DeepSeek-V4.1-Flash 16n256p 4K sequence sharding strategy comparison #2
+#   Variable: ep_plan.dispatcher = "all2all" (only the dispatch path differs from the baseline)
+#   fsdp=256, tp=1, ep=128 (3 experts/NPU), edp=2 (automatic)
+#
+# Topology is identical to #1; the only difference is that expert dispatch uses the
+# generic fused all2all implementation instead of the model's custom_native_eager_forward.
+# This isolates the dispatcher's own gain from topology factors.
+#
+# 4K sequence with batch_size 1, profile disabled, max_steps 15 for throughput comparison.
+# ============================================================
+
+# --- Model Configuration ---
+model:
+  model_name_or_path: "/path/to/weights/DeepSeek-V4.1-Flash-bf16"
+  config_path: "./model_config/config_full_bf16.json"
+  tokenizer_name_or_path: "/path/to/weights/DeepSeek-V4.1-Flash-bf16"
+  # Random init for throughput comparison; set back to true for real training.
+  load_pretrained_weights: false
+  pretrained_strict: true
+  pretrained_engram_rows_per_chunk: 65536
+  torch_dtype: "bf16"
+  head_compute_dtype: "bf16"
+  engram_storage_backend: "host_offload"
+  use_sparse_flash_attn: true
+  use_fused_lightning_indexer: true
+  use_fused_compressor: false
+  use_fused_mhc: true
+  use_fused_vision_flash_attn: true
+
+# --- Optimizer Configuration ---
+optimizer:
+  optimizer_type: "AdamW"
+  weight_decay: 0.1
+  adam_beta1: 0.9
+  adam_beta2: 0.95
+  adam_epsilon: 1e-8
+  lr: 3.0e-4
+  warmup_ratio: 0.03
+  lr_scheduler_type: "CosineAnnealingLR"
+  min_lr: 3.0e-5
+  clip_grad: 1.0
+
+# --- Run Configuration ---
+run:
+  seed: 42
+  deterministic: false
+  # Only needs to cover the sampling window: skip 3 + wait 1 + warmup 2 + active 1 = 7 steps
+  max_steps: 15
+  num_train_epochs: 30
+  gradient_accumulation_steps: 1
+  logging_steps: 1
+  # Cross-node capture on two ranks: rank0 (worker0/local0) and rank128 (worker8/local0).
+  # rank = node index x 16 + local rank, so the two ranks sit on different nodes and
+  # expose inter-node HCCL link setup and bandwidth differences.
+  profile:
+    enabled: false
+    wait_steps: 1        # Step 4: transition step, not sampled
+    warmup_steps: 2      # Steps 5-6: captured but discarded to skip cold-start jitter
+    active_steps: 1      # Step 7: actually recorded (one step keeps the trace small)
+    repeat: 1
+    skip_first: 3        # Skip the first 3 steps (operator compilation/lazy init) entirely
+    output_dir: "./profiles"
+    ranks: [0, 128]
+    record_shapes: true
+    profile_memory: true
+    with_stack: false    # Python stacks are expensive on Ascend and blow up the trace size
+  memory_snapshot:
+    enable: false        # Full allocator snapshots are expensive and double with two ranks; use the profile memory curve first
+    start_step: 1
+    end_step: 2
+    save_path: ./memory_snapshot_4k_fsdp256_ep128_all2all_AdamW
+    dump_ranks: [0, 128]
+    stacks: python
+    max_entries: null
+    mem_info: false
+
+# --- Checkpoint Configuration ---
+checkpoint:
+  output_dir: "./output"
+  save_steps: 500
+  strict: true
+  save_optim: true
+  load_optim: true
+  resume_from_checkpoint: null
+
+# --- Data Configuration ---
+data:
+  dataset_path: "/path/to/datasets/*.json"
+  dataset_config: null
+  text_column: "text"
+  image_column: "images"
+  conversation_column: "messages"
+  media_key: "images"
+  split: "train"
+  batch_size: 1
+  max_seq_length: 4096
+  num_workers: 4
+  pin_memory: true
+  shuffle: false
+  is_multimodal: true
+
+# --- Distributed Configuration ---
+distributed:
+  data_parallel_size: 1
+  fully_shard_parallel_size: 256
+  tensor_parallel_size: 1
+  kv_allgather_parallel_size: 1
+  ulysses_parallel_size: 1
+  expert_parallel_size: 128
+  expert_fully_shard_parallel_size: 1
+  expert_data_parallel_size: 2
+
+  # --- FSDP Plan ---
+  fsdp_plan:
+    ignored_modules: []
+    apply_modules:
+      model.layers.{*}:
+        {}
+      model.vision.blocks.{*}:
+        {}
+      model.vision.patch_embed:
+        {}
+      model.aligner:
+        {}
+      model.embed:
+        {}
+      model.head:
+        {}
+    param_dtype: "bf16"
+    reduce_dtype: "bf16"
+    output_dtype: null
+    cast_forward_inputs: false
+    num_to_forward_prefetch: 1
+    num_to_backward_prefetch: 1
+    prefetch_modules:
+      - model.embed
+      - model.vision.patch_embed
+      - model.vision.blocks.{*}
+      - model.aligner
+      - model.layers.{*}
+      - model.head
+    hook_modules:
+      - model.layers.{*}
+      - model.vision.blocks.{*}
+    fsdp_implementation: "custom"
+
+  # --- Tensor Parallel Plan ---
+  tp_plan:
+    colwise_parallel:
+      - model.layers.{*}.ffn.shared_experts.w1
+      - model.layers.{*}.ffn.shared_experts.w3
+    rowwise_parallel:
+      - model.layers.{*}.ffn.shared_experts.w2
+    sequence_parallel: []
+
+  # --- Expert Parallel Plan ---
+  ep_plan:
+    apply_modules:
+      - model.layers.{*}.ffn.experts
+    # The only variable: generic fused all2all dispatch.
+    # It does not guarantee the same FP32 accumulation order as custom_native_eager_forward;
+    # an obvious loss divergence means the numerical path differs, so fall back to the baseline config.
+    dispatcher: "all2all"
+    use_fused_ops: true
+    fixed_router: false
+    apply_efsdp_modules:
+      - model.layers.{*}.ffn.experts
+
+  cp_plan:
+    ulysses_function_patches: []
+    kv_allgather_function_patches: []
+    loss_function_patches: []
+
+# --- Memory Configuration ---
+memory:
+  chunk_loss: true
+  chunk_loss_size: 1024
+  recompute: true
+  recompute_plan:
+    - model.layers.{*}.ffn
+
+# --- Quantization Configuration ---
+quantization:
+  quantization_plan: null
