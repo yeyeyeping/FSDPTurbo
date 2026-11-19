@@ -6,7 +6,7 @@
 
 ### 依赖版本有什么要求？
 
-Python >= 3.10（推荐3.11及以上），PyTorch >= 2.9.0，transformers >= 5.2.0；NPU环境还需配套版本的torch_npu（与PyTorch同版本）与triton-ascend >= 3.2.2。完整依赖清单与已验证版本组合见[软件安装](./training/install_guide.md)。
+Python >= 3.10（推荐3.11及以上）、PyTorch >= 2.9.0、transformers >= 5.2.0；NPU环境还需配套版本的torch_npu（与PyTorch同版本）与Triton-Ascend >= 3.2.2。完整依赖清单与已验证版本组合见[软件安装](./training/install_guide.md)。
 
 ### NPU环境报CANN/驱动相关错误怎么办？
 
@@ -88,7 +88,7 @@ NNODES=2 GPUS_PER_NODE=16 MASTER_ADDR=10.0.0.1 MASTER_PORT=29500 NODE_RANK=1 bas
 
 - **专家模块结构要求**：EP要求experts模块持有3D张量参数（`gate_up_proj`/`down_proj`，形状`[num_experts, out_dim, in_dim]`），ModuleList形式的独立专家子模块需先转换为3D张量聚合结构。
 - **整除约束**：`expert_parallel_size`需能整除每层专家总数。
-- **dispatcher选型**：可使用 `all2all`（`use_fused_ops: true`）或 `mc2`；专家计算语义非标准时需实现自定义EP forward。
+- **dispatcher选型**：可使用`all2all`（`use_fused_ops: true`）或`mc2`；专家计算语义非标准时需实现自定义EP forward。
 
 详见[专家并行](./features/expert_parallel.md)。
 

@@ -1,6 +1,6 @@
 # 上下文并行
 
-FSDPTurbo支持Ulysses、KV AllGather等上下文并行（Context Parallel，CP），将序列维切分到多个设备，支持超长序列训练。Kimi K3还支持KCP与Hybrid P2P；对带有线性注意力（KDA）层的混合模型（如GLM-5.3-Flash），KDA层可走KCP，两类注意力共用同一个CP域。
+FSDPTurbo支持Ulysses、KV AllGather等上下文并行（Context Parallelism，CP），将序列维切分到多个设备，支持超长序列训练。Kimi K3还支持KCP与Hybrid P2P；对带有线性注意力（KDA）层的混合模型（如GLM-5.3-Flash），KDA层可走KCP，两类注意力共用同一个CP域。
 
 ## 配置方法
 
@@ -149,8 +149,8 @@ CP loss兼容不传递额外参数的旧版模型，以及Transformers 5.17起Qw
 
 DeepSeek-V4.1的KV AllGather CP将序列切成连续等长分片，Q保持本地、KV全局可见。开启Engram时，n-gram哈希需要回看当前位置左侧最多`max_ngram_size - 1`个token。为避免分片边界处的n-gram被截断，每个CP rank不再all-gather完整序列，而是通过一次变长all-to-all：
 
-1. rank r把本分片尾部`max_ngram_size - 1`个token发给rank r+1；
-2. rank 0没有左邻居，其halo用Engram pad token填充——与`NgramHashState`在n-gram回看越过序列起点时的替换值完全一致；
+1. rank r把本分片尾部`max_ngram_size - 1`个token发给rank r+1。
+2. rank 0没有左邻居，其halo用Engram pad token填充——与`NgramHashState`在n-gram回看越过序列起点时的替换值完全一致。
 3. 各rank在`[halo | 本地分片]`上计算哈希，再切回本地行。
 
 ## DeepSeek-V4.1 BSND长序列训练
@@ -161,7 +161,7 @@ DeepSeek-V4.1的KV AllGather CP将序列切成连续等长分片，Q保持本地
 
 | 配置 | 作用 |
 |---|---|
-| `enable_long_sequence_chunking`、`long_sequence_chunking_plan` | 总开关默认为`false`，设为`true`后分块配置生效。`attention_query_tile`控制本卡Q投影、注意力和输出投影的分块重算，`shared_expert_chunk_size`控制共享专家，`mhc_pre_sequence_tile_size`控制融合MHC premix。三项均可设为`0`单独关闭。使用FP32索引器时，`enable_stream_indexer`控制超过`max_dense_index_elements`后是否分块选top-k。 |
+| `enable_long_sequence_chunking`、`long_sequence_chunking_plan` | 总开关默认为`false`，设为`true`后分块配置生效。`attention_query_tile`控制本卡Q投影、注意力和输出投影的分块重算，`shared_expert_chunk_size`控制共享专家，`mhc_pre_sequence_tile_size`控制融合mHC premix。三项均可设为`0`单独关闭。使用FP32索引器时，`enable_stream_indexer`控制超过`max_dense_index_elements`后是否分块选top-k。 |
 | `memory.chunk_loss`、`memory.chunk_loss_size` | 按本卡token分块计算词表投影和交叉熵。先在完整序列上移位标签，再切给各rank，保留跨卡的下一个token目标，按全局有效目标数归一化。 |
 
 Turbo示例从`model.config_path`指向的模型JSON读取长序列分块参数，FSDPTraining则可在YAML的`model`段配置。做整层重计算时，在`recompute_plan`中指定`model.layers.{*}`或具体层，设置`flatten_inputs: true`、`early_stop: false`，以便重放跨层KV和CP/EP通信。[分块参数定义](../../../fsdp_turbo/models/deepseek/deepseek_v41/model_args.py)
@@ -171,9 +171,9 @@ Ascend 950PR&950DT系列产品的BSND CP还可开启`use_fused_compressor`、`us
 ## 注意事项
 
 - **序列长度对齐**：`max_seq_length`应能被CP度整除（`ulysses_parallel_size`与`kcp_parallel_size`中大于1的那个），避免序列切分时出现不等长片段。
-- **DeepSeek-V4 compressor CP 单轴限制**：使用`compressor_full_attention`或`compressor_full_attention_transposed`时，`kv_allgather_parallel_size`和`ulysses_parallel_size`仅允许一个大于1，另一个必须为1；双轴同时启用会在配置阶段报错。DeepSeek-V4 attention 的 mask/compressor/attention 语义位于 `fsdp_turbo/models/deepseek/deepseek_v4/context_parallel.py`；CP 通信侧通过 `fsdp_turbo/distributed/context_parallel/patch.py` 中的通用 capability installer 接入，通用 CP attention wrapper 不直接承载模型实现。若启用了该计划但模型中没有 Transformers `DeepseekV4Attention`，初始化会显式报错。KCP 暂不支持该 DeepSeek-V4 compressor attention 适配，配置阶段会拒绝该组合。
+- **DeepSeek-V4 compressor CP单轴限制**：使用`compressor_full_attention`或`compressor_full_attention_transposed`时，`kv_allgather_parallel_size`和`ulysses_parallel_size`仅允许一个大于1，另一个必须为1；双轴同时启用会在配置阶段报错。DeepSeek-V4 attention 的 mask/compressor/attention 语义位于 `fsdp_turbo/models/deepseek/deepseek_v4/context_parallel.py`；CP 通信侧通过 `fsdp_turbo/distributed/context_parallel/patch.py` 中的通用 capability installer 接入，通用 CP attention wrapper 不直接承载模型实现。若启用了该计划但模型中没有 Transformers `DeepseekV4Attention`，初始化会显式报错。KCP 暂不支持该 DeepSeek-V4 compressor attention 适配，配置阶段会拒绝该组合。
 - **数据加载**：CP不改变数据加载方式，仍由各DP rank加载完整样本，序列切分在模型forward内完成。
-- **Qwen3.8和Kimi K3的Chunk Loss均支持CP**：CP下可同时设置`memory.chunk_loss: true`，Kimi K3此时损失走`cp_chunk_lm_loss`分块路径，不物化`[local_seq, vocab]`全量logits（1M序列、CP=8、vocab≈160k时约200 GiB/rank，分块后降至~2 GiB）。模型forward自带CP chunk loss路径的模型（如GLM-5.3-Flash）无需额外开关，该能力由模型代码决定，详见[分块损失计算](./chunk_loss.md)。
+- **Qwen3.8和Kimi K3的Chunk Loss均支持CP**：CP下可同时设置`memory.chunk_loss: true`，Kimi K3此时损失走`cp_chunk_lm_loss`分块路径，不物化`[local_seq, vocab]`全量logits（1M序列、CP=8、vocab≈160k时约200 GB/rank，分块后降至~2 GB）。模型forward自带CP chunk loss路径的模型（如GLM-5.3-Flash）无需额外开关，该能力由模型代码决定，详见[分块损失计算](./chunk_loss.md)。
 - **与微批次切分互斥**：开启CP后不能同时配置`memory.chunk_batch`，启动时会显式报错拒绝该组合，详见[微批次切分](./chunk_batch.md)。
 - **典型长序列配置**：对于32k+ 长序列训练，建议`ulysses_parallel_size=2~4`，配合重计算与FSDP2使用。
 - **KCP**：`kcp_parallel_size>1`启用（与Ulysses互斥）；KDA跨rank传递递推状态，MLA/DSA在支持吸收的模型上走KV-AllGather（需`dsa_implementation: "sfa"`），dense等无法吸收时回退Ulysses，详见上文与Kimi K3示例README。
@@ -192,10 +192,10 @@ packed-TND的关键约束与行为：
 1. 每个rank只持有打包流的一段，但会按文档组装它读到的KV前缀（`full_prefix`整段，或`halo_prefix`只取窗口仍可达的尾部行）。
 2. `actual_seq_len`必须严格递增且收于打包长度；每个文档长度必须能被所有生效压缩比整除；打包总长度必须能被压缩比LCM整除。
 3. `data.batch_size`必须为1，`ulysses_parallel_size`与`kcp_parallel_size`必须为1。
-4. loss在完整流上真心移位并按文档边界屏蔽，再按全局有效token数归一化，与BSND路径的归一化口径一致。
-5. 图文（image 批次）在 packed-TND 下由 `TNDVisionTransformer` 按本 rank 的切点取图像的本地交集写入，图像跨度可以跨 rank；`images` 与 `token_types` 必须成对出现。
-6. 与 `memory.recompute` 互斥：注意力重计算会重放前向，而 KV 源层按压缩比共用同一份运行时状态，重放读到的是后续源层覆盖后的值，因此配置初始化时直接报错拒绝该组合。
-7. 与 `memory.chunk_loss` 互斥：packed-TND 的损失在整条打包流上做全局移位与归一，分块头按本地块归一，两者描述的不是同一条流，因此配置初始化时直接报错拒绝该组合。
+4. loss在完整流上真正移位并按文档边界屏蔽，再按全局有效token数归一化，与BSND路径的归一化口径一致。
+5. 图文（image批次）在packed-TND下由`TNDVisionTransformer`按本rank的切点取图像的本地交集写入，图像跨度可以跨rank；`images`与`token_types`必须成对出现。
+6. 与`memory.recompute`互斥：注意力重计算会重放前向，而KV源层按压缩比共用同一份运行时状态，重放读到的是后续源层覆盖后的值，因此配置初始化时直接报错拒绝该组合。
+7. 与`memory.chunk_loss`互斥：packed-TND的损失在整条打包流上做全局移位与归一，分块头按本地块归一，两者描述的不是同一条流，因此配置初始化时直接报错拒绝该组合。
 
 ```yaml
 data:
@@ -208,4 +208,4 @@ distributed:
     tnd_exchange_style: "full_prefix"
 ```
 
-packed-TND 的 runtime 由 `tnd.py` 统一装配：CP 阶段调用 `install_tnd_context_parallel(model, group, cp_plan)`，把 runtime 挂到模型后返回同一个模型；trainer 只需调用 `split_tnd_batch(model, batch)` 取本 rank 的切分，非 packed-TND 批次返回 `None`。runtime 的查找、布局判断和分段逻辑都留在 `tnd.py`，trainer 不感知模型包装层级。
+packed-TND的runtime 由 `tnd.py` 统一装配：CP 阶段调用 `install_tnd_context_parallel(model, group, cp_plan)`，把 runtime 挂到模型后返回同一个模型；trainer 只需调用 `split_tnd_batch(model, batch)` 取本 rank 的切分，非 packed-TND 批次返回 `None`。runtime 的查找、布局判断和分段逻辑都留在 `tnd.py`，trainer 不感知模型包装层级。

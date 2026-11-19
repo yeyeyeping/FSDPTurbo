@@ -24,7 +24,7 @@ checkpoint:
 | `save_steps` | 保存间隔（步） |
 | `strict` | 加载权重时是否严格匹配参数名 |
 | `save_optim` / `load_optim` | 是否保存/加载优化器状态 |
-| `resume_from_checkpoint` | 断点续训路径，设置为`output_dir`下对应checkpoint目录即可恢复训练 |
+| `resume_from_checkpoint` | 断点续训路径，设置为`output_dir`下对应断点目录即可恢复训练 |
 
 ## 保存格式
 

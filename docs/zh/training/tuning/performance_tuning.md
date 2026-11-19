@@ -8,7 +8,7 @@
 
 - **计算瓶颈**：算子耗时占比高，需优化计算效率或开启量化。
 - **通信瓶颈**：AllGather / ReduceScatter耗时占比高，需调整预取策略或并行度。
-- **显存瓶颈**：频繁OOM或显存碎片化，需开启重计算 / CPU offload等内存优化。
+- **显存瓶颈**：频繁OOM或显存碎片化，需开启重计算 / CPU Offload等内存优化。
 
 ## 快速性能验证
 
@@ -22,7 +22,7 @@
 初始化路径）不响应此配置。
 
 MoE模型使用该开关时须同时开启`ep_plan.fixed_router: true`：零填充会把
-router权重置零，top-k路由退化到固定专家集合，导致EP负载严重失衡甚至OOM；
+router权重置零，top-k路由退化到固定专家集合，导致专家并行（Expert Parallelism，EP）负载严重失衡甚至OOM。
 固定均匀路由与权重数值无关，可保持a2a负载均衡。
 
 开启`fsdp_plan.cpu_offload`时，参数分片在CPU上物化、buffer留在计算设备，

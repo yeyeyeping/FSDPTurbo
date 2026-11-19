@@ -34,7 +34,7 @@ FSDPTurbo直接加载HuggingFace格式权重，**无需进行任何权重格式�
 
 1. 创建一个目录存储权重文件。
 
-    ```shell
+    ```output
     mkdir -p ./model_from_hf/qwen3_5_hf
     cd ./model_from_hf/qwen3_5_hf
     ```
@@ -43,7 +43,7 @@ FSDPTurbo直接加载HuggingFace格式权重，**无需进行任何权重格式�
 
     方式一：通过HuggingFace获取
 
-    ```shell
+    ```output
     wget https://huggingface.co/Qwen/Qwen3.5-27B/resolve/main/config.json
     wget https://huggingface.co/Qwen/Qwen3.5-27B/resolve/main/generation_config.json
     wget https://huggingface.co/Qwen/Qwen3.5-27B/resolve/main/merges.txt
@@ -54,7 +54,7 @@ FSDPTurbo直接加载HuggingFace格式权重，**无需进行任何权重格式�
     wget https://huggingface.co/Qwen/Qwen3.5-27B/resolve/main/tokenizer_config.json
     wget https://huggingface.co/Qwen/Qwen3.5-27B/resolve/main/vocab.json
     wget https://huggingface.co/Qwen/Qwen3.5-27B/resolve/main/preprocessor_config.json
-    wget https://huggingface.co/Qwen/Qwen3.5-27B/resolve/main/chat_template.json
+    wget https://huggingface.co/Qwen/Qwen3.5-27B/resolve/main/chat_template.jinja
     ```
 
     方式二：通过ModelScope获取（国内推荐）
@@ -70,7 +70,7 @@ FSDPTurbo直接加载HuggingFace格式权重，**无需进行任何权重格式�
     wget https://www.modelscope.cn/models/Qwen/Qwen3.5-27B/resolve/master/tokenizer_config.json
     wget https://www.modelscope.cn/models/Qwen/Qwen3.5-27B/resolve/master/vocab.json
     wget https://www.modelscope.cn/models/Qwen/Qwen3.5-27B/resolve/master/preprocessor_config.json
-    wget https://www.modelscope.cn/models/Qwen/Qwen3.5-27B/resolve/master/chat_template.json
+    wget https://www.modelscope.cn/models/Qwen/Qwen3.5-27B/resolve/master/chat_template.jinja
     ```
 
     > [!NOTE]
@@ -159,7 +159,7 @@ cd ..
 
     # --- 分布式配置 ---
     distributed:
-      fully_shard_parallel_size: 8       # FSDP2 并行度（建议 = 单节点卡数）
+      fully_shard_parallel_size: 8       # FSDP2 并行度（需与tensor_parallel_size、ulysses_parallel_size相乘等于总卡数16）
       tensor_parallel_size: 1            # 张量并行度
       ulysses_parallel_size: 2           # Ulysses 上下文并行度
       fsdp_plan:
@@ -195,7 +195,7 @@ cd ..
 
     执行后一段时间可见终端显示：
 
-    ```shell
+    ```output
     Step 1 | Loss: 1.304194 | Grad Norm: 8.5150 | Step Time: 3.2145s | Memory: 28.3124 GB | Peak Memory: 46.8732 GB
     Step 2 | Loss: 1.232217 | Grad Norm: 4.3460 | Step Time: 2.8761s | Memory: 28.3056 GB | Peak Memory: 46.8732 GB
     Step 3 | Loss: 1.134654 | Grad Norm: 1.5500 | Step Time: 2.7934s | Memory: 28.2988 GB | Peak Memory: 46.8732 GB
@@ -251,7 +251,7 @@ cd ..
 
     执行后一段时间可见终端显示：
 
-    ```shell
+    ```output
     Step 1 | Loss: 3.316887 | Grad Norm: 70.9590 | Step Time: 3.0872s | Memory: 28.3124 GB | Peak Memory: 46.8732 GB
     Step 2 | Loss: 2.443476 | Grad Norm: 41.9860 | Step Time: 2.8145s | Memory: 28.3056 GB | Peak Memory: 46.8732 GB
     Step 3 | Loss: 2.669216 | Grad Norm: 45.3350 | Step Time: 2.7691s | Memory: 28.2988 GB | Peak Memory: 46.8732 GB
@@ -267,7 +267,7 @@ cd ..
 
 下表为`config.yaml`中部分关键参数解释：
 
-**表1**  训练配置参数说明
+**表1** 训练配置参数说明
 
 | 参数名 | 说明 | 配置示例 |
 |---|---|---|
@@ -314,5 +314,5 @@ bash run.sh
 
 - 查看更多支持模型：[模型支持列表](../models/supported_models.md)
 - 接入自定义模型：[模型适配指南](../develop/model_adaptation.md)
-- 多模态数据处理与微调：[geo3k 数据集微调实战](./geo3k_finetune_guide.md)
+- 多模态数据处理与微调：[geo3k数据集微调实战](./geo3k_finetune_guide.md)
 - 训练性能分析：[性能数据采集](../tools/profiling.md)

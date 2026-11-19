@@ -71,7 +71,7 @@ prefetch_modules:
   - model.head
 ```
 
-`examples/deepseek_v41/config_A5.yaml` 使用上述整塔预取顺序，前后向预取深度均为 1。`config_A3.yaml` 和 `config_tnd.yaml` 对视觉塔分块包装，预取顺序为 `model.embed`、`model.vision.patch_embed`、`model.vision.blocks.{*}`、`model.aligner`、`model.layers.{*}`、`model.head`，前后向预取深度也均为 1。
+`examples/deepseek_v41/config_A5.yaml` 使用上述整塔预取顺序，前后向预取深度均为1。`examples/deepseek_v41/config_A3.yaml` 和 `examples/deepseek_v41/config_tnd.yaml` 对视觉塔分块包装，预取顺序为 `model.embed`、`model.vision.patch_embed`、`model.vision.blocks.{*}`、`model.aligner`、`model.layers.{*}`、`model.head`，前后向预取深度也均为1。
 
 该顺序只影响参数预取，不改变FSDP包装顺序或模型计算。各rank必须遵循一致的通信顺序；若模型反向顺序不是前向逆序，应关闭显式反向预取。
 
@@ -89,7 +89,7 @@ fsdp_plan:
 
 ### 分片后物化参数
 
-DeepSeek-V4.1 示例先通过 `prepare_deepseek_v41_model_for_fsdp` 将普通参数转为 meta，
+DeepSeek-V4.1示例先通过 `prepare_deepseek_v41_model_for_fsdp` 将普通参数转为 meta，
 再应用 EP/FSDP 切分。加载 HF 初始权重前，调用 `initialize_deepseek_v41_model(..., initialize_weights=False)`
 只分配本地参数 shard 的真实存储，不进行随机初始化，避免权重复制到 meta 参数成为 no-op。
 随机初始化路径使用默认的 `initialize_weights=True`，完成物化与随机初始化。

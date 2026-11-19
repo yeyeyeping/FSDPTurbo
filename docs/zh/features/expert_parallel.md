@@ -33,7 +33,7 @@ distributed:
 | `ep_plan.use_fused_ops` | 使能昇腾融合算子：GEMM、Permute、Unpermute、Swiglu |
 | `ep_plan.use_swiglu` | 激活函数是否使用swiglu|
 | `ep_plan.moe_chunk_size` | 使能chunkmoe时，token所需要chunk成的size大小，和moe_num_chunks二选一 |
-| `ep_plan.moe_num_chunks` | 使能chunkmoe时，token所需要chunk成的份数大小，和moe_chunk_size二选一 |
+| `ep_plan.moe_num_chunks` | 使能chunkmoe时，token所需要chunk成的份数，和moe_chunk_size二选一 |
 | `ep_plan.chunk_moe_recompute` | 使能chunkmoe时，是否使能experts部分的重计算 |
 | `ep_plan.enable_ep_balance` | 是否使能EP负载均衡，当前只适用于all2all和allgather dispatcher |
 | `ep_plan.max_dup_experts_num` | 使能EP负载均衡时，每个ep rank上的冗余专家数 |
