@@ -1,0 +1,5 @@
+*
+!Dockerfile
+!configure_apt_repo.sh
+!configure_yum_repo.sh
+!entrypoint.sh

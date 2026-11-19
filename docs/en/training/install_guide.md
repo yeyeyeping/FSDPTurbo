@@ -111,6 +111,10 @@ FSDPTurbo currently supports source installation only. Follow the steps below to
    > - torchvision is a basic dependency installed automatically and is needed only for multimodal (image-text) training: it is not used for pure-text training. If it is not needed after installation, you can remove it with `pip uninstall torchvision`.
    > - If PyTorch is already installed in the environment, choose a torchvision version that matches that PyTorch (for example, `torch==2.10.0` corresponds to `torchvision==0.25.0`); otherwise, pip may change the installed PyTorch version during dependency resolution.
 
+## Building a Docker Image Locally
+
+The build files in the [Docker Image Overview](../../../docker/OVERVIEW.md) also install FSDPTurbo from source inside a container. This workflow defaults to the pinned `v26.2.0` commit and its matching software stack, and includes the source and examples. Model weights and datasets are provided through host mounts. See the overview for build parameters and runtime commands; the candidate build matrix does not announce publicly available images.
+
 ## Verifying the Installation
 
 Run the following command to confirm that FSDPTurbo has been installed correctly:
