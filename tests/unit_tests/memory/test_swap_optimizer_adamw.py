@@ -115,3 +115,44 @@ def test_fused_adamw_update_raises_when_states_not_on_device():
     group = opt.param_to_group_map[params[0]]
     with pytest.raises(AssertionError, match="OOM"):
         opt._prepare_fused_adamw(params[0], group)
+
+
+def test_frozen_and_host_offload_params_get_no_state():
+    """Frozen and Host-offload Engram params must not allocate dense optimizer states."""
+    dev = torch.accelerator.current_device_index()
+    trainable = torch.randn(4, 5, device=dev, requires_grad=True)
+    frozen = torch.randn(6, 7, device=dev, requires_grad=False)
+    engram = torch.randn(8, 9, device=dev, requires_grad=True)
+    engram._engram_host_offload = True
+
+    opt = AdamWSwap([trainable, frozen, engram], lr=1e-3)
+
+    assert trainable in opt.param_to_group_map
+    for skipped in (frozen, engram):
+        assert skipped not in opt.param_to_group_map
+        assert skipped not in opt.param_to_cpu_states_map
+        assert skipped not in opt.param_to_device_states_map
+        assert len(opt.state[skipped]) == 0
+
+    trainable.grad = torch.randn_like(trainable)
+    opt.step()
+    assert 'exp_avg' in opt.state[trainable]
+    # The managed param's states are written back to host after the step.
+    assert all(s is None or s.storage().size() == 0 for s in opt.param_to_device_states_map[trainable].values())
+
+
+def test_state_maps_do_not_leak_across_instances():
+    """Each optimizer owns its state maps: shared class-level dicts kept old host states alive."""
+    dev = torch.accelerator.current_device_index()
+    params_a = [torch.randn(4, 5, device=dev, requires_grad=True)]
+    params_b = [torch.randn(4, 5, device=dev, requires_grad=True)]
+    opt_a = AdamWSwap(params_a, lr=1e-3)
+    opt_b = AdamWSwap(params_b, lr=1e-3)
+
+    assert opt_a.param_to_cpu_states_map is not opt_b.param_to_cpu_states_map
+    assert opt_a.param_to_device_states_map is not opt_b.param_to_device_states_map
+    assert params_a[0] in opt_a.param_to_cpu_states_map
+    assert params_a[0] not in opt_b.param_to_cpu_states_map
+    assert params_b[0] in opt_b.param_to_cpu_states_map
+    assert len(opt_a.param_to_cpu_states_map) == 1
+    assert len(opt_b.param_to_cpu_states_map) == 1

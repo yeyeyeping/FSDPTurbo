@@ -139,8 +139,7 @@ def cpu_accelerator(monkeypatch):
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, stream: None, raising=False)
     monkeypatch.setattr(SwapOptimizerOperate, "swap_to_device_stream", None)
     monkeypatch.setattr(SwapOptimizerOperate, "swap_to_host_stream", None)
-    monkeypatch.setattr(SwapOptimizerOperate, "param_to_device_states_map", {})
-    monkeypatch.setattr(SwapOptimizerOperate, "param_to_cpu_states_map", {})
+    # Optimizer state maps are per instance, so no class-level state needs resetting.
 
 
 def test_optimizer_remote_offload_matches_torch_adamw(window_owner, cpu_accelerator):

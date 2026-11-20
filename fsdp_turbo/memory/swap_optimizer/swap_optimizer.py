@@ -37,9 +37,6 @@ class SwapOptimizerOperate:
     swap_to_device_stream = None
     swap_to_host_stream = None
 
-    param_to_cpu_states_map = {}
-    param_to_device_states_map = {}
-
     state_keys = ['exp_avg', 'exp_avg_sq', 'max_exp_avg_sq']
     swap_state_keys = set()
 
@@ -58,10 +55,25 @@ class SwapOptimizerOperate:
             SwapOptimizerOperate.swap_to_device_stream = torch.accelerator.Stream()
             SwapOptimizerOperate.swap_to_host_stream = torch.accelerator.Stream()
 
+        # Instance-level maps: class-level dicts leak host tensors across
+        # instances (e.g. a rebuilt MultiOptimizer keeps the old states alive).
+        self.param_to_cpu_states_map = {}
+        self.param_to_device_states_map = {}
         self.param_to_group_map = {}
+        skipped_params, skipped_bytes = 0, 0
         for group in self.param_groups:
             for p in group['params']:
+                if not self._owns_param(p):
+                    skipped_params += 1
+                    skipped_bytes += _local(p).numel() * p.element_size()
+                    continue
                 self.param_to_group_map[p] = group
+        if skipped_params:
+            print_rank(
+                logger.info,
+                f"[Swap Optimizer] skipping {skipped_params} frozen/Engram params "
+                f"({_fmt_bytes(skipped_bytes)}): no dense optimizer states allocated",
+            )
 
         if state_keys is not None:
             self.state_keys = state_keys
@@ -103,6 +115,16 @@ class SwapOptimizerOperate:
         self._prefetch_events = []
         self._param_prefetch_event_index = {}
         self.memory_data_initialization()
+
+    @staticmethod
+    def _owns_param(param):
+        """Whether the dense optimizer manages this param's states.
+
+        Frozen params never receive a dense gradient, and Host-offload Engram
+        tables are updated by their own active-row optimizer, so allocating
+        dense states for them only doubles host memory for nothing.
+        """
+        return param.requires_grad and not getattr(param, '_engram_host_offload', False)
 
     def _split_resident_params(self, ratio):
         """Collect the smallest params (ascending numel) whose states stay on device permanently.
@@ -171,16 +193,14 @@ class SwapOptimizerOperate:
         self.param_to_cpu_states_map[param] = cpu_state
 
     def opt_states_initialization(self):
-        for group in self.param_groups:
-            for param in group["params"]:
-                # 0-numel local shards (FSDP2 uneven sharding, high ranks) must be
-                # registered too: _load_states and the D2H write-back index the
-                # state maps by param, so skipping the registration here turned
-                # every 0-numel step() into a KeyError. 0-size tensors are already
-                # handled downstream (backend path stores None for them; 0-size
-                # copies and storage releases are no-ops on the classic path), and
-                # an all-0-numel optimizer previously crashed on params[0] below.
-                self._init_param_opt_states(param)
+        # Only managed params get states. 0-numel local shards (FSDP2 uneven
+        # sharding, high ranks) are still registered: _load_states and the D2H
+        # write-back index the state maps by param, so skipping them turned
+        # every 0-numel step() into a KeyError. 0-size tensors are handled
+        # downstream (backend path stores None; 0-size copies and storage
+        # releases are no-ops on the classic path).
+        for param in self._swap_params:
+            self._init_param_opt_states(param)
 
         if self._backend is not None:
             # Drain init-time D2G and free their sources (sync mode frees in offload_states).
@@ -189,6 +209,8 @@ class SwapOptimizerOperate:
 
     def memory_data_initialization(self):
         params = list(self.param_to_device_states_map.keys())
+        if not params:
+            raise ValueError("Swap optimizer has no trainable parameter: every param is frozen or Host-offload Engram.")
         self.byte_param = 4 if params[0].dtype == torch.float32 else 2
         self.total_memory = torch.accelerator.get_device_properties(
             torch.accelerator.current_device_index()
