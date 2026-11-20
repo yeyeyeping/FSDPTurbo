@@ -45,7 +45,7 @@ def vocab_parallel_embedding_forward(
     """Route embedding IDs to vocabulary owners and return results in input order."""
     vp_size = 1 if vp_group is None else dist.get_world_size(vp_group)
     vp_rank = 0 if vp_group is None else dist.get_rank(vp_group)
-    local_vocab_size = module.num_embeddings // vp_size
+    local_vocab_size = module._vp_vocab_end_index - module._vp_vocab_start_index
     flat_ids = input_ids.reshape(-1).long()
     owners = torch.div(flat_ids, local_vocab_size, rounding_mode="floor")
 

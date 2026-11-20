@@ -40,7 +40,7 @@ VP使用独立的`vdp/vfsdp/vp` mesh，可与专家并行共存。`FSDPTurbo`在
 
 ## 模块要求
 
-- 匹配目标必须是`nn.Embedding`，且词表大小`num_embeddings`需能被`vocab_parallel_size`整除。
+- 匹配目标必须是`nn.Embedding`。
 - 不支持`nn.Embedding`的`max_norm`、`scale_grad_by_freq`与`sparse`选项。
 
 ## 注意事项
@@ -49,3 +49,5 @@ VP使用独立的`vdp/vfsdp/vp` mesh，可与专家并行共存。`FSDPTurbo`在
 - **并行度组合约束**：`vocab_data_parallel_size × vocab_fully_shard_parallel_size × vocab_parallel_size`必须等于总设备数。
 - **与FSDP的关系**：VP模块不能被祖先FSDP单元接管，配置校验会自动处理模块归属，无需手动调整。
 - **显存估算**：以~51B参数（bf16）的PLE表为例，`vp=8, vfsdp=1`时每卡约12.8GB参数量及对应优化器状态。
+
+VP自动按行补齐，每个rank持有相同数量的物理行。输入ID范围为[0, num_embeddings)，DCP分片包含尾部填充行。

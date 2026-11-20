@@ -37,7 +37,8 @@ from .vp_dispatcher import vocab_parallel_embedding_forward
 logger = logging.getLogger(__name__)
 
 
-def get_vp_modules(model: torch.nn.Module, plan: VPPlanConfig):
+def get_vp_modules(model: torch.nn.Module, plan: VPPlanConfig) -> list[torch.nn.Embedding]:
+    """Resolve each configured embedding once, in plan order."""
     modules = []
     seen = set()
     for pattern in plan.apply_modules:
@@ -70,6 +71,7 @@ def vocab_parallelize_modules(
     vp_mesh: DeviceMesh,
     plan: VPPlanConfig,
 ) -> torch.nn.Module:
+    """Shard matched embedding weights along the vocabulary dimension."""
     vp_group = vp_mesh.get_group()
     vp_rank = torch.distributed.get_rank(vp_group)
     vp_size = torch.distributed.get_world_size(vp_group)
@@ -83,34 +85,34 @@ def vocab_parallelize_modules(
             raise ValueError("[Vocabulary Parallel] nn.Embedding.scale_grad_by_freq is not supported.")
         if module.sparse:
             raise ValueError("[Vocabulary Parallel] Sparse embedding gradients are not supported.")
-        if module.num_embeddings % vp_size != 0:
-            raise ValueError(
-                f"num_embeddings ({module.num_embeddings}) must be divisible by vocab parallel size ({vp_size})."
-            )
-
-        weight = module.weight.data
+        local_rows = (module.num_embeddings + vp_size - 1) // vp_size
+        start = vp_rank * local_rows
+        weight = module.weight.detach()
         if weight.device.type != vp_mesh.device_type and not weight.is_meta:
-            # Host-resident table (e.g. the PLE n-gram table shared via
-            # /dev/shm): move only this rank's shard to the accelerator.
-            # ``distribute_tensor`` would stage the FULL table on the device
-            # (it does ``tensor.to(mesh_device)``), which OOMs for ~51B tables.
-            local_weight = weight.chunk(vp_size, dim=0)[vp_rank].to(vp_mesh.device_type)
+            # Transfer only rows owned by this rank, including any physical tail padding.
+            valid = max(0, min(local_rows, module.num_embeddings - start))
+            local_weight = weight.narrow(0, min(start, module.num_embeddings), valid)
+            if valid != local_rows:
+                local_weight = torch.nn.functional.pad(local_weight, (0, 0, 0, local_rows - valid))
+            local_weight = local_weight.to(vp_mesh.device_type)
             distributed_weight = DTensor.from_local(
                 local_weight,
                 vp_mesh,
                 [Shard(0)],
                 run_check=False,
-                shape=torch.Size((module.num_embeddings, module.embedding_dim)),
+                shape=torch.Size((local_rows * vp_size, module.embedding_dim)),
                 stride=(module.embedding_dim, 1),
             )
         else:
+            if local_rows * vp_size != module.num_embeddings:
+                weight = torch.nn.functional.pad(weight, (0, 0, 0, local_rows * vp_size - module.num_embeddings))
             distributed_weight = distribute_tensor(weight, vp_mesh, [Shard(0)])
         module.register_parameter(
             "weight",
             torch.nn.Parameter(distributed_weight, requires_grad=module.weight.requires_grad),
         )
-        module._vp_vocab_start_index = vp_rank * (module.num_embeddings // vp_size)
-        module._vp_vocab_end_index = (vp_rank + 1) * (module.num_embeddings // vp_size)
+        module._vp_vocab_start_index = start
+        module._vp_vocab_end_index = start + local_rows
         # V-FSDP normally applies the global gradient divisor during its
         # reduce-scatter. The pure-VP path overrides this when V-FSDP is a
         # singleton and therefore skipped.

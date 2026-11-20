@@ -85,3 +85,5 @@ Kimi K3的Hybrid P2P通过`distributed.cp_plan.kda_backend: hybrid_p2p`开启，
 `FSDPTurboConfig.validate_quantization_config` 在初始化时完成校验并计算重计算标记。
 模型先量化，再通过 `expert_parallelize_modules` 包装独立的专家计算方法；
 标准 EP 无需二次量化。配置示例和限制见 [量化训练](../features/quantization.md)。
+
+VP自动按行补齐，每个rank持有相同数量的物理行。输入ID范围为[0, num_embeddings)，DCP分片包含尾部填充行。

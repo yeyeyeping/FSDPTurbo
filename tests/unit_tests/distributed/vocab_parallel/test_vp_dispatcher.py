@@ -88,7 +88,8 @@ class Qwen4ExpLikePleLayer(nn.Module):
 
     def __init__(self):
         super().__init__()
-        self.ple_embedding = Qwen4ExpLikeNgramEmbedding()
+        self.ple = nn.Module()
+        self.ple.ple_embedding = Qwen4ExpLikeNgramEmbedding()
 
 
 class Qwen4ExpLikeModel(nn.Module):
@@ -304,6 +305,21 @@ def main():
 
     # ---- Qwen3.8-Flash-Next (qwen4_exp) PLE hierarchy ---------------------
     check_qwen4_exp_ple_hierarchy(rank, world, vp_mesh, vp_rank, device, local_vocab)
+
+    odd = nn.Module()
+    odd.table = nn.Embedding(world * 2 + 1, DIM)
+    reference = odd.table.weight.detach().clone().to(device)
+    dist.broadcast(reference, src=0)
+    odd.table.weight.data.copy_(reference.cpu())
+    vocab_parallelize_modules(odd, vp_mesh, VPPlanConfig(apply_modules=["table"]))
+    ids = torch.arange(world * 2 + 1, device=device)
+    output = odd.table(ids)
+    torch.testing.assert_close(output, reference)
+    output.sum().backward()
+    shard = odd.table.weight.grad.to_local()
+    valid = max(0, min(shard.size(0), reference.size(0) - rank * shard.size(0)))
+    torch.testing.assert_close(shard[:valid], torch.full_like(shard[:valid], float(world)))
+    torch.testing.assert_close(shard[valid:], torch.zeros_like(shard[valid:]))
 
     # ---- aggregate verdict so no rank hangs on a peer's failure ----------
     failure_count = torch.tensor([len(_FAILURES)], dtype=torch.int64)
