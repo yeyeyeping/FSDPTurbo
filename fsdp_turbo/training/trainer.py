@@ -649,7 +649,12 @@ class BaseTrainer:
         """Build dataloader from HuggingFace datasets."""
         from fsdp_turbo.training.dataloader import build_dataloader
 
-        return build_dataloader(self.config.data, tokenizer=self.tokenizer, processor=self.processor)
+        return build_dataloader(
+            self.config.data,
+            tokenizer=self.tokenizer,
+            processor=self.processor,
+            cp_size=self.config.distributed.kv_allgather_parallel_size,
+        )
 
     def build_checkpointer(self):
         """Build checkpoint manager."""
@@ -833,6 +838,20 @@ class BaseTrainer:
                 self._global_step = 0
                 self._consumed_samples = 0
                 print_rank(logger.warning, "Dataset changed since checkpoint; global_step and consumed_samples reset")
+
+            # A pack plan baked into the checkpoint must match the current one:
+            # the data, tokenizer, model length fields or the CP degree changed
+            # otherwise. Fail before restoring any sampler position.
+            saved_pack_fp = ckpt_info.get("online_pack_fingerprint")
+            current_pack_fp = getattr(getattr(self.dataloader, "dataset", None), "fingerprint", None)
+            if saved_pack_fp != current_pack_fp:
+                raise ValueError(
+                    "Checkpoint pack-plan fingerprint mismatch: "
+                    f"checkpoint={saved_pack_fp!r}, current={current_pack_fp!r}. "
+                    "The data, tokenizer, model length fields or CP degree changed since "
+                    "the checkpoint was written; rebuild the plan or resume from a "
+                    "checkpoint of the same data pipeline."
+                )
 
             # Restore dataloader sampler state if available.
             dl_state = ckpt_info.get("dataloader_state_dict")

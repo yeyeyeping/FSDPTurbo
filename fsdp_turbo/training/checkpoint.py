@@ -94,6 +94,7 @@ if _HAS_DCP:
             self.dataloader = dataloader
             self.strict = strict
             self.consumed_samples = consumed_samples
+            self.online_pack_fingerprint = None
 
         def state_dict(self):
             result = {}
@@ -120,6 +121,7 @@ if _HAS_DCP:
             result["global_step"] = self.global_step
             result["consumed_samples"] = self.consumed_samples
             result["dataset_fingerprint"] = dataset_fingerprint(self.data_cfg)
+            result["online_pack_fingerprint"] = getattr(getattr(self.dataloader, "dataset", None), "fingerprint", None)
 
             if (
                 self.dataloader is not None
@@ -171,6 +173,7 @@ if _HAS_DCP:
                 self.global_step = int(state_dict["global_step"])
             self.consumed_samples = int(state_dict.get("consumed_samples", 0))
             self.dataset_fingerprint = state_dict.get("dataset_fingerprint", "")
+            self.online_pack_fingerprint = state_dict.get("online_pack_fingerprint", None)
             self.dataloader_state_dict = state_dict.get("dataloader_state_dict", None)
 
     class _OptimStateTolerantLoadPlanner(DefaultLoadPlanner):
@@ -332,6 +335,7 @@ class Checkpointer:
         state = {"global_step": global_step}
         state["consumed_samples"] = consumed_samples
         state["dataset_fingerprint"] = dataset_fingerprint(data_cfg)
+        state["online_pack_fingerprint"] = getattr(getattr(dataloader, "dataset", None), "fingerprint", None)
 
         if dataloader is not None and hasattr(dataloader, "sampler") and hasattr(dataloader.sampler, "state_dict"):
             state["dataloader_state_dict"] = dataloader.sampler.state_dict()
@@ -412,6 +416,7 @@ class Checkpointer:
             "global_step": app.global_step,
             "consumed_samples": app.consumed_samples,
             "dataset_fingerprint": app.dataset_fingerprint,
+            "online_pack_fingerprint": app.online_pack_fingerprint,
             "dataloader_state_dict": app.dataloader_state_dict,
         }
 
@@ -434,5 +439,6 @@ class Checkpointer:
             "global_step": state.get("global_step", 0),
             "consumed_samples": state.get("consumed_samples", 0),
             "dataset_fingerprint": state.get("dataset_fingerprint", ""),
+            "online_pack_fingerprint": state.get("online_pack_fingerprint", None),
             "dataloader_state_dict": state.get("dataloader_state_dict", None),
         }

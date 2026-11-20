@@ -23,20 +23,34 @@ records use configurable image and conversation columns and are converted
 through the processor's chat template before collation.
 """
 
+import hashlib
 import json
 import logging
-import math
 import os
 from dataclasses import replace
 
 import torch
 
+from fsdp_turbo.distributed.context_parallel.kv_allgather.tnd import active_lcm
 from fsdp_turbo.utils.log import print_rank
 
 logger = logging.getLogger(__name__)
 
+# Model arguments that change a document's measured length; missing fields are skipped.
+_PACK_MODEL_FIELDS = (
+    "image_token_id",
+    "vision_n_layers",
+    "vision_patch_size",
+    "vision_downsample_ratio",
+    "vision_min_pixels",
+    "vision_max_wh_ratio",
+    "vision_max_n_token",
+    "compress_ratios",
+    "max_seq_len",
+)
 
-def build_dataloader(data_cfg, tokenizer=None, processor=None):
+
+def build_dataloader(data_cfg, tokenizer=None, processor=None, *, cp_size: int = 1):
     """Build a DataLoader from a HuggingFace dataset.
 
     Args:
@@ -45,6 +59,8 @@ def build_dataloader(data_cfg, tokenizer=None, processor=None):
             the dataset is tokenized and formatted for language modeling.
         processor: An optional multimodal processor. It formats conversations,
             loads image inputs, and creates batched model inputs.
+        cp_size: Context-parallel degree the online pack plan is built for;
+            ``data.pack_online`` requires ``cp_size >= 1``.
 
     Returns:
         A ``torch.utils.data.DataLoader``, or ``None`` if
@@ -90,6 +106,34 @@ def build_dataloader(data_cfg, tokenizer=None, processor=None):
         dataset = _process_text_dataset(dataset, data_cfg, tokenizer) if tokenizer is not None else dataset
         collate_fn = None
 
+    if data_cfg.pack_online:
+        if cp_size < 1:
+            raise ValueError(f"cp_size must be positive for data.pack_online; got {cp_size!r}.")
+        from fsdp_turbo.training.dataset.online_pack import OnlinePackDataset
+        from fsdp_turbo.training.dataset.packing import PackConfig
+
+        source_dataset = dataset
+        lcm = active_lcm(processor.model_args.compress_ratios)
+        pack_config = PackConfig(
+            budget=data_cfg.max_seq_length,
+            max_docs=data_cfg.max_documents_per_pack,
+            min_units=cp_size,
+            lcm=lcm,
+            oversized_policy=data_cfg.pack_oversized_policy,
+        )
+
+        # Measuring the full length lets the plan account for how much it cuts.
+        def measure(index: int) -> int:
+            row = source_dataset[index]
+            return processor.measure_document(row["text"], row.get(data_cfg.image_column))
+
+        dataset = OnlinePackDataset(
+            source_dataset,
+            measure,
+            pack_config,
+            fingerprint_context=_pack_fingerprint_context(data_cfg, source_dataset, processor, tokenizer, cp_size),
+        )
+
     sampler = None
     if torch.distributed.is_initialized():
         from torch.utils.data.distributed import DistributedSampler
@@ -117,6 +161,43 @@ def build_dataloader(data_cfg, tokenizer=None, processor=None):
         pin_memory=data_cfg.pin_memory,
         collate_fn=collate_fn,
     )
+
+
+def _pack_fingerprint_context(data_cfg, dataset, processor, tokenizer, cp_size: int) -> dict:
+    """Build the five-field identity hashed into an online packing plan fingerprint.
+
+    ``data_hash`` covers a local file's path, size, modification time and record
+    count, or a hub dataset's path, config, split and record count: replacing or
+    truncating the source invalidates the plan, while a content rewrite that
+    keeps both size and modification time is not detected.
+
+    Args:
+        data_cfg: The ``DataConfig`` that selected the source.
+        dataset: The rendered dataset the plan is built over.
+        processor: The multimodal processor whose ``model_args`` affect length.
+        tokenizer: The tokenizer used for rendering and measurement.
+        cp_size: Context-parallel degree the plan is built for.
+
+    Returns:
+        Exactly ``data_hash``, ``tokenizer_id``, ``transformers_version``,
+        ``model_fields`` and ``cp_size``.
+    """
+    import transformers
+
+    path = data_cfg.dataset_path
+    if _is_local_file(path):
+        stat = os.stat(path)
+        data_signature = f"{path}|{stat.st_size}|{stat.st_mtime_ns}|{len(dataset)}"
+    else:
+        data_signature = f"{path}|{data_cfg.dataset_config}|{data_cfg.split}|{len(dataset)}"
+    model_args = processor.model_args
+    return {
+        "data_hash": hashlib.sha256(data_signature.encode("utf-8")).hexdigest(),
+        "tokenizer_id": f"{type(tokenizer).__name__}:{getattr(tokenizer, 'name_or_path', '')}",
+        "transformers_version": transformers.__version__,
+        "model_fields": {name: getattr(model_args, name) for name in _PACK_MODEL_FIELDS if hasattr(model_args, name)},
+        "cp_size": cp_size,
+    }
 
 
 def _is_local_file(dataset_path):
@@ -186,6 +267,8 @@ def _process_multimodal_example(example, data_cfg, processor):
     conversation_column = data_cfg.conversation_column
     image_column = data_cfg.image_column
     if example.get("documents"):
+        if data_cfg.pack_online:
+            raise ValueError("data.pack_online requires un-packed records; remove the existing documents column.")
         documents = []
         for document in example["documents"]:
             rendered = _render_multimodal_record(
@@ -200,7 +283,7 @@ def _process_multimodal_example(example, data_cfg, processor):
             "sfa_layout": data_cfg.sfa_layout or "TND",
         }
 
-    if data_cfg.sfa_layout == "TND":
+    if data_cfg.sfa_layout == "TND" and not data_cfg.pack_online:
         raise ValueError("data.sfa_layout=TND requires packed records with documents.")
 
     return _render_multimodal_record(
@@ -393,16 +476,21 @@ class _MultimodalCollator:
             getattr(getattr(self.processor, "model_args", None), "max_seq_len", 4096),
         )
         parts = []
-        compression_alignment = math.lcm(
-            *(
-                ratio
-                for ratio in getattr(
-                    getattr(self.processor, "model_args", None),
-                    "compress_ratios",
-                    (1,),
-                )
-                if ratio > 0
+        compression_alignment = active_lcm(
+            getattr(
+                getattr(self.processor, "model_args", None),
+                "compress_ratios",
+                (1,),
             )
+        )
+        pack_online = getattr(self.data_cfg, "pack_online", False)
+        truncate_policy = getattr(self.data_cfg, "pack_oversized_policy", "error") == "truncate"
+        # Offline packed records keep the historical truncation behaviour; the
+        # online truncate policy cuts to the lcm-floored budget the pack plan
+        # clamps to, so the plan length and the packed length agree.
+        truncation = not pack_online or truncate_policy
+        truncation_budget = (
+            max_seq_length if not pack_online else max_seq_length - max_seq_length % compression_alignment
         )
         for document in documents:
             images = []
@@ -413,8 +501,8 @@ class _MultimodalCollator:
                 text=[document["text"]],
                 images=images,
                 padding="longest",
-                truncation=True,
-                max_length=max_seq_length,
+                truncation=truncation,
+                max_length=truncation_budget if truncation else max_seq_length,
                 return_tensors="pt",
             )
             pad_length = (-part["input_ids"].shape[1]) % compression_alignment

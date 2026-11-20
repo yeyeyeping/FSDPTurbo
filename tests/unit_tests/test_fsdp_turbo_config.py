@@ -15,6 +15,7 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from fsdp_turbo.fsdp_turbo_config import (  # noqa: E402
+    DataConfig,
     DistributedConfig,
     EPPlanConfig,
     FSDPTurboConfig,
@@ -303,3 +304,29 @@ def test_non_string_model_config_key_is_ignored(tmp_path, caplog, monkeypatch):
     with caplog.at_level(logging.WARNING):
         load_config_from_yaml(path)
     assert "non-string config key" in caplog.text
+
+
+def pack_config(**overrides):
+    values = {"pack_online": True, "is_multimodal": True, "sfa_layout": "TND"}
+    values.update(overrides)
+    return FSDPTurboConfig(data=DataConfig(**values))
+
+
+def test_pack_online_config_validation():
+    # pack_online requires multimodal data and the TND layout.
+    for sfa_layout in (None, "BSND"):
+        with pytest.raises(ValueError, match="pack_online.*TND"):
+            pack_config(sfa_layout=sfa_layout)
+    with pytest.raises(ValueError, match="pack_online.*is_multimodal"):
+        pack_config(is_multimodal=False)
+    # max_documents_per_pack is a non-negative integer; the policy is an enum.
+    for max_documents in (-1, True):
+        with pytest.raises(ValueError, match="max_documents_per_pack"):
+            pack_config(max_documents_per_pack=max_documents)
+    with pytest.raises(ValueError, match="pack_oversized_policy"):
+        pack_config(pack_oversized_policy="drop")
+    # The supported combination loads and keeps its fields.
+    config = pack_config(max_documents_per_pack=2, pack_oversized_policy="skip")
+    assert config.data.pack_online
+    assert config.data.max_documents_per_pack == 2
+    assert config.data.pack_oversized_policy == "skip"

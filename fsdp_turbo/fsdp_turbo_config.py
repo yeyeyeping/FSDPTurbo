@@ -17,7 +17,7 @@ import logging
 import math
 import os
 from dataclasses import dataclass, field, fields
-from typing import Any, Dict, List, Callable, Literal, Union, Optional
+from typing import Any, Dict, List, Callable, Literal, Union, Optional, get_args, get_type_hints
 from pathlib import Path
 
 import torch
@@ -198,6 +198,13 @@ class DataConfig:
     # DeepSeek V4.1 packed JSONL can run with documents on the token (TND)
     # or batch (BSND) axis. None preserves the record's layout.
     sfa_layout: Optional[str] = None
+    # Build the pack plan at startup (Megatron ``--pack``); nothing is written
+    # to disk. Requires ``is_multimodal`` and ``sfa_layout="TND"``.
+    pack_online: bool = False
+    max_documents_per_pack: int = 0
+    # ``error`` rejects an oversized document, ``skip`` leaves it out of the plan,
+    # ``truncate`` cuts it to ``max_seq_length``.
+    pack_oversized_policy: Literal["error", "skip", "truncate"] = "error"
 
 
 @dataclass
@@ -749,6 +756,22 @@ class FSDPTurboConfig:
             )
         if self.data.sfa_layout not in (None, "BSND", "TND"):
             raise ValueError("data.sfa_layout must be BSND, TND, or null.")
+        if not isinstance(self.data.pack_online, bool):
+            raise ValueError("data.pack_online must be a boolean.")
+        max_documents = self.data.max_documents_per_pack
+        if isinstance(max_documents, bool) or not isinstance(max_documents, int) or max_documents < 0:
+            raise ValueError(f"data.max_documents_per_pack must be a non-negative integer; got {max_documents!r}.")
+        oversized_policies = get_args(get_type_hints(DataConfig)["pack_oversized_policy"])
+        if self.data.pack_oversized_policy not in oversized_policies:
+            raise ValueError(
+                f"data.pack_oversized_policy must be one of {oversized_policies}; "
+                f"got {self.data.pack_oversized_policy!r}."
+            )
+        if self.data.pack_online and (not self.data.is_multimodal or self.data.sfa_layout != "TND"):
+            raise ValueError(
+                "data.pack_online requires is_multimodal=true and sfa_layout='TND' "
+                "(the online equivalent of Megatron --pack)."
+            )
         if self.data.is_multimodal:
             if not isinstance(self.data.image_column, str) or not self.data.image_column:
                 raise ValueError("data.image_column must be a non-empty string for multimodal data.")

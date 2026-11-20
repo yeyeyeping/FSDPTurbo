@@ -14,13 +14,21 @@
 
 """Training processor for DeepSeek-V4.1 interleaved text and images."""
 
+import io
 from bisect import bisect_left
 from collections.abc import Sequence
 from dataclasses import replace
 
 import torch
 
-from .image_processor import IMAGE_PLACEHOLDER, TEXT, prepare_vl_inputs
+from .image_processor import (
+    IMAGE_PLACEHOLDER,
+    TEXT,
+    load_image_bytes,
+    num_image_tokens,
+    plan_image_grid,
+    prepare_vl_inputs,
+)
 
 BEGIN_OF_SENTENCE = "<｜begin▁of▁sentence｜>"
 END_OF_SENTENCE = "<｜end▁of▁sentence｜>"
@@ -183,6 +191,47 @@ class DeepSeekV41Processor:
         self.tokenizer = tokenizer
         self.model_args = model_args
         self.image_token_id = model_args.image_token_id
+
+    def measure_document(self, text: str, images: Sequence[object] | None = None) -> int:
+        """Return the unaligned token count of one rendered document without decoding image pixels.
+
+        The count matches ``__call__(text=text, images=images, truncation=False)``:
+        every image placeholder is replaced by the span that ``plan_image_grid``
+        and ``num_image_tokens`` predict, but pixels are never decoded, row
+        breaks are not inserted and no truncation is applied.
+
+        Args:
+            text: prompt rendered by ``encode_chat_messages`` /
+                ``apply_chat_template``.
+            images: image records accepted by ``load_image_bytes`` (paths, bytes,
+                PIL images, official DeepSeek records).
+
+        Returns:
+            The unaligned token count,
+            ``len(encoded) - placeholder_count + sum(image_spans)``.
+
+        Raises:
+            ValueError: the encoded text holds a different number of image
+                placeholders than ``images``, or images are given while the
+                model has no vision tower, the same contract as
+                :func:`prepare_vl_inputs`.
+        """
+        from PIL import Image
+
+        encoded = self.tokenizer.encode(text)
+        placeholder_count = sum(token == self.model_args.image_token_id for token in encoded)
+        image_records = list(images or [])
+        if placeholder_count != len(image_records):
+            raise ValueError(f"Found {placeholder_count} image tokens but got {len(image_records)} images.")
+        if placeholder_count and not self.model_args.vision_enabled:
+            raise ValueError("The model has no enabled vision tower.")
+        image_tokens = 0
+        for image_record in image_records:
+            with Image.open(io.BytesIO(load_image_bytes(image_record))) as image:
+                width, height = image.width, image.height
+            n_llm_h, n_llm_w, _, _ = plan_image_grid(width, height, self.model_args)
+            image_tokens += num_image_tokens(n_llm_h, n_llm_w)
+        return len(encoded) - placeholder_count + image_tokens
 
     def apply_chat_template(
         self,
