@@ -301,7 +301,7 @@ def _stream_indexer_forward(indexer, q, index_k, weights, start, total, candidat
                     torch.where(block_scores > -torch.inf, block_positions, -1).sort(dim=-1).values.int()
                 )
 
-        selected_parts.append(selected_positions.sort(dim=-1).values.int())
+        selected_parts.append(canonical_index_order(selected_positions).int())
 
     if indexer.is_candidate_source:
         candidates = torch.cat(candidate_parts, dim=1)
@@ -377,7 +377,7 @@ def _indexer_forward(
         scores = scores.masked_fill(~candidates, -torch.inf)
     selected_scores, indices = _topk_by_position(scores, min(indexer.index_topk, total // ratio))
     indices = torch.where(selected_scores > -torch.inf, indices + total, -1)
-    return indices.sort(dim=-1).values.int(), index_k, candidates, (q, index_k, weights)
+    return canonical_index_order(indices).int(), index_k, candidates, (q, index_k, weights)
 
 
 def _bsnd_kv_slice(kv, start, end):

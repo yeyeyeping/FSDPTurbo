@@ -3,7 +3,8 @@
 import sys
 import types
 import unittest
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import partial
 from unittest import mock
 
 import torch
@@ -17,6 +18,7 @@ from fsdp_turbo.models.deepseek.deepseek_v41.model import (
     ParallelHead,
     shared_attn,
 )
+from fsdp_turbo.ops.registry import dispatch_op
 from fsdp_turbo.training.dataloader import _MultimodalCollator
 from fsdp_turbo.ops.npu.sparse_attention import _cmp_mask_mode
 
@@ -61,21 +63,25 @@ def _image_modules():
     return pil_module, image_module
 
 
+def _tnd_backbone():
+    class Backbone(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.head = ParallelHead(8, 8)
+            with torch.no_grad():
+                self.head.weight.copy_(torch.eye(8))
+
+        def forward_backbone(self, input_ids, **kwargs):
+            self.call_kwargs = kwargs
+            hidden = torch.nn.functional.one_hot(input_ids, 8).float()
+            return hidden, None, None
+
+    return Backbone()
+
+
 class DeepseekV41TndPackingTests(unittest.TestCase):
     def test_adapter_passes_tnd_boundaries_to_shared_backbone(self):
-        class Backbone(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.head = ParallelHead(8, 8)
-                with torch.no_grad():
-                    self.head.weight.copy_(torch.eye(8))
-
-            def forward_backbone(self, input_ids, **kwargs):
-                self.call_kwargs = kwargs
-                hidden = torch.nn.functional.one_hot(input_ids, 8).float()
-                return hidden, None, None
-
-        backbone = Backbone()
+        backbone = _tnd_backbone()
         model_args = types.SimpleNamespace(
             vision_enabled=False,
             use_sparse_flash_attn=True,
@@ -104,6 +110,49 @@ class DeepseekV41TndPackingTests(unittest.TestCase):
             ignore_index=-100,
         )
         torch.testing.assert_close(output.loss, expected_loss)
+
+    def test_fused_compressor_is_allowed_for_multi_document_tnd(self):
+        model_args = types.SimpleNamespace(
+            vision_enabled=False,
+            use_sparse_flash_attn=True,
+            compress_ratios=(2,),
+            n_layers=1,
+            use_fused_compressor=True,
+            use_fused_lightning_indexer=False,
+        )
+        adapter = DeepseekV41ForCausalLMAdapter(_tnd_backbone(), model_args)
+        input_ids = torch.tensor([[1, 2, 3, 4]])
+
+        output = adapter(
+            input_ids,
+            labels=input_ids,
+            sfa_layout="TND",
+            actual_seq_len=torch.tensor([2, 4], dtype=torch.int32),
+            position_ids=torch.tensor([[0, 1, 0, 1]]),
+        )
+
+        self.assertEqual(output.logits.shape, (1, 4, 8))
+
+    def test_packed_tnd_fused_compressor_matches_eager(self):
+        # Odd document lengths keep the per-document grouping different from a
+        # global one: an implementation that ignores cu_seqlens pools 10 tokens
+        # into 5 groups instead of 2 + 2, so the shapes stop matching.
+        cu_seqlens = torch.tensor([0, 5, 10], dtype=torch.int32)
+        torch.manual_seed(0)
+        x = torch.randn(1, 10, 6) * 0.1
+        args = ModelArgs(dim=6, head_dim=4, compress_ratios=(2,), n_layers=1, max_seq_len=8)
+        eager = Compressor(args, 0)
+        fused = Compressor(replace(args, use_fused_compressor=True), 0)
+        fused.load_state_dict(eager.state_dict())
+
+        expected = eager(x, 0, cu_seqlens=cu_seqlens)
+        with mock.patch(
+            "fsdp_turbo.models.deepseek.deepseek_v41.compressor.fused_compressor",
+            partial(dispatch_op, "fused_compressor"),
+        ):
+            output = fused(x, 0, cu_seqlens=cu_seqlens)
+
+        torch.testing.assert_close(output, expected)
 
     def test_cmp_mask_mode_matches_a5_and_compressed_kv_contracts(self):
         with mock.patch.dict("os.environ", {"FSDP_TURBO_CMP_MASK_MODE_WITHOUT_KV": "0"}):

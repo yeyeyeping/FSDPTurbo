@@ -163,9 +163,9 @@ bash convert_llava_for_fsdp_turbo.sh
 原有 `config.yaml` 保持原样，用于原有非打包数据；`config_tnd.yaml` 用于 TND，
 开启 SparseFlashMla 和 `fixed_router`。`data.sfa_layout: TND` 将同一记录里的文档拼接到 token 维，向
 SparseFlashMla 传递逐文档的 `actual_seq_len`，并隔离注意力、位置编码及 loss。
-对 packed 数据显式设置 `BSND` 时，同一数据集按 batch 维填充，便于比较。两种布局都要求
-`model.use_sparse_flash_attn: true`；多文档 TND 当前不能与 fused compressor 或
-fused lightning indexer 同时使用。
+对packed数据显式设置`BSND`时，同一数据集按batch维填充，便于比较。两种布局都要求
+`model.use_sparse_flash_attn: true`；多文档TND当前不能与fused lightning indexer同时使用
+（CP路径按文档切分，不受此限），fused compressor已支持多文档TND。
 
 ```bash
 python examples/deepseek_v41/pack_deepseek_v41_tnd.py \

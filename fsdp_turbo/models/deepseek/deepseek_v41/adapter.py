@@ -317,12 +317,9 @@ class DeepseekV41ForCausalLMAdapter(nn.Module):
                         "TND sequence lengths must be divisible by every active "
                         f"compression ratio; ratio={ratio}, lengths={sequence_lengths.tolist()}."
                     )
-            if cu_seqlens.numel() > 2:
-                if self.model_args.use_fused_compressor:
-                    raise NotImplementedError("Packed TND does not yet support the fused compressor.")
-                if self.model_args.use_fused_lightning_indexer and tnd is None:
-                    # The TND arm splits per document; the plain packed forward does not.
-                    raise NotImplementedError("Packed TND does not yet support fused lightning indexers.")
+            if cu_seqlens.numel() > 2 and self.model_args.use_fused_lightning_indexer and tnd is None:
+                # The TND arm splits per document; the plain packed forward does not.
+                raise NotImplementedError("Packed TND does not yet support fused lightning indexers.")
             if position_ids is not None:
                 expected_position_ids = torch.cat(
                     [torch.arange(length, device=input_ids.device) for length in sequence_lengths.tolist()]

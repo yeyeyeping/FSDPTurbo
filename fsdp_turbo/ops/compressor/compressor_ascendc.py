@@ -27,15 +27,16 @@ def _get_compressor_op():
         # wheel already supplies compressor in the shared namespace.
         from cann_ops_transformer.ops import compressor
     except (ImportError, AttributeError) as error:
-        raise RuntimeError(
-            "use_fused_compressor=True requires cann_ops_transformer with the "
-            "training-capable compressor/compressor-grad operators."
+        raise ModuleNotFoundError(
+            "fused_compressor requires cann_ops_transformer with the "
+            "training-capable compressor/compressor-grad operators; "
+            "falling back to the eager implementation."
         ) from error
     return compressor
 
 
-@register_op("fused_compressor", "npu")
-def fused_compressor(
+@register_op("fused_compressor", "ascendc", devices=("npu",))
+def fused_compressor_ascendc(
     x: torch.Tensor,
     wkv: torch.Tensor,
     wgate: torch.Tensor,
@@ -47,8 +48,6 @@ def fused_compressor(
     start_pos: torch.Tensor,
 ) -> torch.Tensor:
     """Compress BSH activations while retaining the packaged autograd path."""
-    if x.device.type != "npu":
-        raise ValueError("Fused compressor requires NPU tensors")
     if x.ndim != 3:
         raise ValueError(f"Fused compressor x must be BSH, got shape {tuple(x.shape)}")
     if x.dtype not in (torch.float16, torch.bfloat16):
@@ -92,6 +91,3 @@ def fused_compressor(
         coff=1,
         cache_mode=1,
     )
-
-
-__all__ = ["fused_compressor"]

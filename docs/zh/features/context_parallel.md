@@ -196,6 +196,7 @@ packed-TND的关键约束与行为：
 5. 图文（image批次）在packed-TND下由`TNDVisionTransformer`按本rank的切点取图像的本地交集写入，图像跨度可以跨rank；`images`与`token_types`必须成对出现。
 6. 与`memory.recompute`互斥：注意力重计算会重放前向，而KV源层按压缩比共用同一份运行时状态，重放读到的是后续源层覆盖后的值，因此配置初始化时直接报错拒绝该组合。
 7. 与`memory.chunk_loss`互斥：packed-TND的损失在整条打包流上做全局移位与归一，分块头按本地块归一，两者描述的不是同一条流，因此配置初始化时直接报错拒绝该组合。
+8. 融合压缩算子（`model.use_fused_compressor: true`）可在多文档packed-TND下开启：`Compressor`逐文档调用算子，分组与池化不跨文档边界，每条文档的状态缓存独立分配。
 
 ```yaml
 data:

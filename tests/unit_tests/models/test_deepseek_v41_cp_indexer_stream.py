@@ -26,7 +26,7 @@ def _reference(indexer, query, key, weights, start, total, candidates=None):
         scores.masked_fill_(~candidates, -torch.inf)
     values, positions = cp._topk_by_position(scores, min(indexer.index_topk, total // ratio))
     positions = torch.where(values > -torch.inf, positions + total, -1)
-    return positions.sort(dim=-1).values.int(), candidates
+    return canonical_index_order(positions).int(), candidates
 
 
 def test_streamed_scores_and_compact_candidates_match_eager():
@@ -51,6 +51,8 @@ def test_streamed_scores_and_compact_candidates_match_eager():
             expected, _ = _reference(indexer, query, key, weights, start, total)
             actual, _ = cp._stream_indexer_forward(indexer, query, key, weights, start, total, None)
             torch.testing.assert_close(actual, expected)
+            valid = actual >= 0
+            assert not ((~valid[..., :-1]) & valid[..., 1:]).any()
 
     key = torch.randn(batch, total, dim)
     source = SimpleNamespace(

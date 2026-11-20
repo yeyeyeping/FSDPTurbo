@@ -63,7 +63,7 @@ ops:
 
 Python中使用`FSDPTurboConfig(ops={"mhc_post": "tilekernels"})`；训练入口向`build_deepseek_v41_model(ops=config.ops, ...)`传入配置组。完整样例见[多算子后端](op_backends.md)。
 
-DeepSeek-V4.1的原生BSND KV-AllGather CP支持mHC的`ascendc`与`eager`后端，禁止显式选择TileKernels post。TND的post按token独立计算，接口语义兼容，但packed训练未验证；原有fused compressor/indexer的packed限制保持不变。
+DeepSeek-V4.1的原生BSND KV-AllGather CP支持mHC的`ascendc`与`eager`后端，禁止显式选择TileKernels post。TND的post按token独立计算，接口语义兼容，但packed训练未验证；fused compressor的packed限制已放开（支持多文档TND），fused indexer的packed限制保持不变。
 
 #### 算子输入
 

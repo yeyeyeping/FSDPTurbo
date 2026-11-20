@@ -62,7 +62,6 @@ from fsdp_turbo.ops.npu.sparse_attention import (
     indexed_sparse_attention_npu,
     npu_sparse_flash_mla,
 )
-from fsdp_turbo.ops.npu.compressor import fused_compressor
 from fsdp_turbo.ops.npu.lightning_indexer import fused_lightning_indexer
 from fsdp_turbo.ops.npu.vision_flash_attention import fused_vision_flash_attention
 from fsdp_turbo.ops.npu.hf32_linear import hf32_linear_npu
@@ -162,7 +161,6 @@ __all__ = [
     'situ_glu_npu',
     'indexed_sparse_attention_npu',
     'npu_sparse_flash_mla',
-    'fused_compressor',
     'fused_lightning_indexer',
     'fused_vision_flash_attention',
     'hf32_linear_npu',
