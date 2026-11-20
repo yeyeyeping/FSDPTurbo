@@ -32,6 +32,7 @@ Usage:
 import argparse
 import logging
 import os
+from copy import copy
 from dataclasses import replace
 
 import torch
@@ -65,11 +66,10 @@ def _expand_config_env(config) -> "object":
             return {k: expand(v) for k, v in value.items()}
         return value
 
-    model = replace(
-        config.model,
-        model_name_or_path=expand(config.model.model_name_or_path),
-        tokenizer_name_or_path=expand(config.model.tokenizer_name_or_path),
-    )
+    # dataclasses.replace would drop model-owned YAML keys kept as instance attributes.
+    model = copy(config.model)
+    model.model_name_or_path = expand(model.model_name_or_path)
+    model.tokenizer_name_or_path = expand(model.tokenizer_name_or_path)
     checkpoint = replace(config.checkpoint, output_dir=expand(config.checkpoint.output_dir))
     data = replace(config.data, dataset_path=expand(config.data.dataset_path))
     return replace(config, model=model, checkpoint=checkpoint, data=data)
@@ -79,14 +79,68 @@ class DeepseekV4Trainer(BaseTrainer):
     """BaseTrainer variant that loads real weights if a checkpoint is given."""
 
     def __init__(self, *args, weights_dir: str = "", ckpt_path: str = "", **kwargs):
+        self._model_losses = {}
+        self._step_metrics = {}
         self._weights_dir = weights_dir
         self._ckpt_path = ckpt_path
         super().__init__(*args, **kwargs)
 
     def _model_args(self):
         if not hasattr(self, "_cached_model_args"):
-            self._cached_model_args = build_deepseek_v4_model_args()
+            model_config = self.config.model
+            self._cached_model_args = build_deepseek_v4_model_args(
+                index_topk=getattr(model_config, "index_topk", 512),
+                num_nextn_predict_layers=getattr(model_config, "num_nextn_predict_layers", 1),
+                mtp_loss_scaling_factor=getattr(model_config, "mtp_loss_scaling_factor", 0.1),
+                use_fused_lightning_indexer=model_config.use_fused_lightning_indexer,
+                indexer_loss_coeff=model_config.indexer_loss_coeff,
+                use_fused_rmsnorm=getattr(model_config, "use_fused_rmsnorm", True),
+            )
         return self._cached_model_args
+
+    def train_step(self, batch: dict[str, torch.Tensor | float]) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Backpropagate LM and attached auxiliary objectives; report them separately."""
+        model_args = self._model_args()
+        if not (
+            model_args.use_fused_lightning_indexer
+            or model_args.indexer_loss_coeff
+            or model_args.num_nextn_predict_layers
+        ):
+            return super().train_step(batch)
+        backward_scale = 1.0 / self.config.run.gradient_accumulation_steps
+        outputs = self.model(**batch, loss_backward_scale=backward_scale)
+        if outputs.loss is None:
+            raise RuntimeError("Model did not return a loss. Make sure the batch contains labels.")
+        loss = outputs.loss * backward_scale
+        loss.backward()
+        metrics = {"lm loss": outputs.loss.detach()}
+        for layer, value in enumerate(getattr(outputs, "mtp_loss", None) or [], start=1):
+            metrics[f"mtp_{layer} loss"] = value.detach()
+        if getattr(outputs, "indexer_loss", None) is not None:
+            metrics["dsa_indexer_loss"] = outputs.indexer_loss.detach()
+        for name, value in metrics.items():
+            self._model_losses.setdefault(name, []).append(value * backward_scale)
+        return loss, outputs.aux_loss
+
+    def _on_optimizer_step(self) -> float:
+        """Reduce model-specific metrics without changing the shared trainer."""
+        if self._model_losses:
+            self._step_metrics = self.sync_loss(self._model_losses)
+            self._model_losses.clear()
+        return super()._on_optimizer_step()
+
+    def _on_log_step(
+        self,
+        loss: torch.Tensor,
+        grad_norm: float,
+        aux_loss: torch.Tensor | None = None,
+        indexer_kl: torch.Tensor | None = None,
+    ) -> None:
+        """Keep the shared monitor unchanged and emit model-specific metrics separately."""
+        super()._on_log_step(loss, grad_norm, aux_loss, indexer_kl=indexer_kl)
+        if self._global_step % self.config.run.logging_steps == 0 and self._step_metrics:
+            values = " | ".join(f"{name}: {value.item():.6E}" for name, value in self._step_metrics.items())
+            print_rank(logger.info, f"  Step {self._global_step} | {values}")
 
     def build_processor(self):
         from transformers import PreTrainedTokenizerFast

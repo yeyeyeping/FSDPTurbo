@@ -12,6 +12,12 @@ model:
   model_name_or_path: "${DSV4_MODEL_PATH}"
   tokenizer_name_or_path: "${DSV4_MODEL_PATH}"
   torch_dtype: "bf16"
+  index_topk: 512
+  use_fused_lightning_indexer: true
+  indexer_loss_coeff: 1.0
+  num_nextn_predict_layers: 1
+  mtp_loss_scaling_factor: 0.1
+  use_fused_rmsnorm: true
 
 # --- Optimizer Configuration ---
 # AdamWSwap = AdamW whose optimizer states are swapped to host memory to lower
@@ -34,7 +40,7 @@ optimizer:
 # --- Run Configuration ---
 run:
   seed: 42
-  deterministic: true
+  deterministic: false
   max_steps: -1
   num_train_epochs: 10
   gradient_accumulation_steps: 1

@@ -88,16 +88,33 @@ def deepseek_v4_cp_attention_forward(
     global_position_ids = cp_state["position_ids"]
     compressed_kv = None
     block_bias = None
+    indexer_details = None
+    needs_indexer_loss = (
+        module.training
+        and torch.is_grad_enabled()
+        and module.layer_type == "compressed_sparse_attention"
+        and bool(getattr(module.config, "indexer_loss_coeff", 0.0))
+    )
     if module.compressor is not None:
         global_hidden_states = gather_tensor(hidden_states, group, 1)
         global_q_residual = gather_tensor(q_residual, group, 1)
-        compressed_kv, block_bias = module.compressor(
-            global_hidden_states,
-            global_q_residual,
-            global_position_ids,
-            None,
-            module.layer_idx,
-        )
+        if needs_indexer_loss:
+            compressed_kv, block_bias, indexer_details = module.compressor(
+                global_hidden_states,
+                global_q_residual,
+                global_position_ids,
+                None,
+                module.layer_idx,
+                return_scores=True,
+            )
+        else:
+            compressed_kv, block_bias = module.compressor(
+                global_hidden_states,
+                global_q_residual,
+                global_position_ids,
+                None,
+                module.layer_idx,
+            )
     kwargs["_fsdp_turbo_prepared_compressed_kv"] = compressed_kv
 
     attention_mask = build_raw_attention_mask(
@@ -133,6 +150,19 @@ def deepseek_v4_cp_attention_forward(
         s_aux=module.sinks,
         **kwargs,
     )
+
+    if indexer_details is not None and indexer_details[1].shape[-1]:
+        indices, scores = indexer_details
+        attn_output = module.attach_indexer_objective(
+            attn_output,
+            query,
+            compressed_kv,
+            indices.index_select(1, query_indices),
+            scores.index_select(1, query_indices),
+            global_position_ids.index_select(-1, query_indices),
+            raw_key=gather_tensor(key_value.detach(), group, 2),
+            raw_attention_mask=attention_mask[..., : global_position_ids.shape[-1]],
+        )
 
     attn_output = apply_rotary_pos_emb(attn_output.transpose(1, 2), cos, -sin).transpose(1, 2)
     grouped = attn_output.reshape(*input_shape, module.config.o_groups, -1)

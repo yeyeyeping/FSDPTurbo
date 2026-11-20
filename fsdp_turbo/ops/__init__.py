@@ -20,7 +20,7 @@ from fsdp_turbo.ops.registry import (
     set_ops_backend_config,
 )
 import fsdp_turbo.ops.cpu
-from fsdp_turbo.ops import mhc
+from fsdp_turbo.ops import lightning_indexer, mhc, sparse_flash_mla, sparse_lightning_indexer_kl_loss_grad
 
 try:
     import fsdp_turbo.ops.npu  # noqa: F401
@@ -31,4 +31,14 @@ try:
 except ImportError:
     pass
 
-__all__ = ['register_op', 'get_op', 'dispatch_op', 'set_ops_backend_config', '_OPERATOR_REGISTRY', 'mhc']
+__all__ = [
+    'register_op',
+    'get_op',
+    'dispatch_op',
+    'set_ops_backend_config',
+    '_OPERATOR_REGISTRY',
+    'lightning_indexer',
+    'sparse_flash_mla',
+    'sparse_lightning_indexer_kl_loss_grad',
+    'mhc',
+]

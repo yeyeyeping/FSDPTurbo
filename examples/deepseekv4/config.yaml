@@ -17,6 +17,12 @@ model:
   model_name_or_path: "deepseek-ai/DeepSeek-V4-Flash"
   tokenizer_name_or_path: "./tokenizer/"
   torch_dtype: "bf16"
+  index_topk: 512
+  use_fused_lightning_indexer: true
+  indexer_loss_coeff: 1.0
+  num_nextn_predict_layers: 1
+  mtp_loss_scaling_factor: 0.1
+  use_fused_rmsnorm: true
 
 # --- Optimizer Configuration ---
 optimizer:

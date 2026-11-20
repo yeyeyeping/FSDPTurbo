@@ -18,8 +18,19 @@ import torch
 
 from fsdp_turbo.ops.registry import dispatch_op
 
+from . import lightning_indexer_eager  # noqa: F401
 
-def fused_lightning_indexer(*args, **kwargs):
+try:
+    from . import lightning_indexer_ascendc  # noqa: F401
+except ImportError:
+    pass
+
+
+def fused_lightning_indexer(
+    *args: object,
+    **kwargs: object,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    """Dispatch the legacy indexer without changing its call contract."""
     return dispatch_op("fused_lightning_indexer", *args, **kwargs)
 
 
@@ -73,12 +84,12 @@ def lightning_indexer_kl_loss(
 
 
 def lightning_indexer_score(
-    q,
-    pool_keys,
-    weights,
-    valid_candidates=None,
-    scale=None,
-):
+    q: torch.Tensor,
+    pool_keys: torch.Tensor,
+    weights: torch.Tensor,
+    valid_candidates: torch.Tensor | None = None,
+    scale: float | None = None,
+) -> torch.Tensor:
     """Score DSA indexer queries against pooled keys.
 
     q is [B, S, NH, D], pool_keys is [B, P, D], weights is [B, S, NH]; the
@@ -88,4 +99,41 @@ def lightning_indexer_score(
     return dispatch_op("lightning_indexer_score", q, pool_keys, weights, valid_candidates, scale)
 
 
-__all__ = ["fused_lightning_indexer", "lightning_indexer_score", "lightning_indexer_topk", "lightning_indexer_kl_loss"]
+@torch.no_grad()
+def lightning_indexer_compressed_topk(
+    query: torch.Tensor,
+    compressed_kv: torch.Tensor,
+    weights: torch.Tensor,
+    *,
+    topk: int,
+    compress_ratio: int,
+    layout: str = "BSND",
+) -> torch.Tensor:
+    """Select full-sequence compressed keys using the original BSND contract.
+
+    Q[B,S,H,D], KV[B,K,D], W[B,S,H] produce int32[B,S,topk], padded
+    with -1. Layout is passed to native metadata and computation. Other
+    layouts are not implemented by this wrapper. Selection has no gradient.
+    """
+    if layout != "BSND":
+        raise NotImplementedError("Compressed-key selection currently implements only BSND")
+    if topk < 0 or compress_ratio < 1:
+        raise ValueError("topk must be non-negative and compress_ratio positive")
+    return dispatch_op(
+        "lightning_indexer_compressed_topk",
+        query,
+        compressed_kv,
+        weights,
+        topk,
+        compress_ratio=compress_ratio,
+        layout=layout,
+    )
+
+
+__all__ = [
+    'fused_lightning_indexer',
+    'lightning_indexer_topk',
+    'lightning_indexer_kl_loss',
+    'lightning_indexer_score',
+    'lightning_indexer_compressed_topk',
+]

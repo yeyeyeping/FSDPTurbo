@@ -23,21 +23,33 @@
 
 Overrides expert execution and NPU attention via ``indexed_sparse_attention``.
 Compressor subclasses expose sparse indices while preserving the stock mask/cache
-interface; other model components retain the transformers implementation.
+interface. Optional fused indexer selection, KL training and MTP reuse shared ops.
+
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 
 import torch
 from torch import nn
 from torch.distributed._functional_collectives import all_to_all_single_autograd
 from torch.distributed.tensor import DTensor
+from transformers.masking_utils import create_sliding_window_causal_mask
+from transformers.utils import can_return_tuple
+from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+from transformers.modeling_outputs import MoeCausalLMOutputWithPast, MoeModelOutputWithPast
+from transformers.cache_utils import DynamicCache
+from transformers.utils.generic import merge_with_config_defaults
+from transformers.utils.output_capturing import capture_outputs
 
 from transformers.models.deepseek_v4.configuration_deepseek_v4 import DeepseekV4Config
 from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
     DeepseekV4Attention as HFDeepseekV4Attention,
+    DeepseekV4Indexer as HFDeepseekV4Indexer,
+    DeepseekV4RMSNorm as HFDeepseekV4RMSNorm,
+    load_balancing_loss_func,
     DeepseekV4CSACompressor as HFDeepseekV4CSACompressor,
     DeepseekV4HCACompressor as HFDeepseekV4HCACompressor,
     DeepseekV4DecoderLayer as HFDeepseekV4DecoderLayer,
@@ -46,6 +58,7 @@ from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
     DeepseekV4Model as HFDeepseekV4Model,
     DeepseekV4SparseMoeBlock as HFDeepseekV4SparseMoeBlock,
     apply_rotary_pos_emb,
+    eager_attention_forward,
 )
 
 from fsdp_turbo.distributed.expert_parallel.dispatcher import (
@@ -58,9 +71,164 @@ from fsdp_turbo.distributed.expert_parallel.utils import (
     normalize_expert_args,
 )
 from fsdp_turbo.ops.moe import grouped_matmul
+from fsdp_turbo.ops.lightning_indexer import lightning_indexer_compressed_topk
+from fsdp_turbo.ops.rms_norm import rms_norm
+from fsdp_turbo.ops.indexer_kl_metric import indexer_kl_metric
+from fsdp_turbo.ops.sparse_flash_mla import sparse_flash_mla, sparse_flash_mla_backward
+from fsdp_turbo.ops.sparse_lightning_indexer_kl_loss_grad import sparse_lightning_indexer_kl_loss_grad
+from .indexer_loss import compute_dsa_indexer_loss, attach_indexer_loss, collect_indexer_losses, IndexerLossAutoScaler
+from .mtp import MTPLossAutoScaler, MultiTokenPredictionBlock, MTPCausalLMOutputWithPast
 from fsdp_turbo.ops.sparse_attention import indexed_sparse_attention
 from fsdp_turbo.utils.env import sparse_flash_mla_validation_enabled
 from .context_parallel import deepseek_v4_cp_attention_forward
+
+
+@dataclass
+class AttentionIndexerLoss:
+    """Per-forward auxiliary scales and a metric populated by backward.
+
+    Pass explicitly through checkpointed layers. Each microbatch owns its
+    metric buffer, read only after backward. Scales include the loss coefficient;
+    gradient_scale also includes gradient accumulation scaling.
+    """
+
+    metric: torch.Tensor
+    gradient_scale: float
+    metric_scale: float
+
+
+class _AttentionIndexerLossFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        query,
+        raw_kv,
+        compressed_kv,
+        indices,
+        sinks,
+        raw_indices,
+        scale,
+        ratio,
+        window,
+        index_query,
+        index_key,
+        index_weights,
+        loss_context,
+    ):
+        output, lse = sparse_flash_mla(
+            query,
+            raw_kv,
+            sinks,
+            raw_indices,
+            scale,
+            compressed_key_value=compressed_kv,
+            compressed_topk_indices=indices,
+            compress_ratio=ratio,
+            window_size=window,
+        )
+        ctx.save_for_backward(
+            query,
+            raw_kv,
+            compressed_kv,
+            indices,
+            sinks,
+            raw_indices,
+            output,
+            lse,
+            index_query,
+            index_key,
+            index_weights,
+        )
+        ctx.scale, ctx.ratio, ctx.window = scale, ratio, window
+        ctx.loss_context = loss_context
+        return output
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        query, raw_kv, compressed_kv, indices, sinks, raw_indices, output, lse, iq, ik, iw = ctx.saved_tensors
+        attention = sparse_flash_mla_backward(
+            query,
+            raw_kv,
+            sinks,
+            raw_indices,
+            ctx.scale,
+            compressed_key_value=compressed_kv,
+            compressed_topk_indices=indices,
+            grad_output=grad_output,
+            output=output,
+            softmax_lse=lse,
+            compress_ratio=ctx.ratio,
+            window_size=ctx.window,
+        )
+        indexer = sparse_lightning_indexer_kl_loss_grad(
+            iq,
+            ik,
+            iw,
+            indices,
+            attention.teacher,
+            compress_ratio=ctx.ratio,
+            residual=raw_kv.shape[1] % ctx.ratio,
+        )
+        tokens = iq.shape[0] * iq.shape[1]
+        scale = ctx.loss_context.gradient_scale / tokens
+        ctx.loss_context.metric.add_(
+            indexer_kl_metric(attention.teacher, indexer.probabilities, use_fused=False)
+            * (ctx.loss_context.metric_scale / tokens)
+        )
+        return (
+            attention.query,
+            attention.key_value,
+            attention.compressed_key_value,
+            None,
+            attention.attention_sink,
+            None,
+            None,
+            None,
+            None,
+            indexer.query * scale,
+            indexer.key * scale,
+            indexer.weights * scale,
+            None,
+        )
+
+
+def lightning_indexer_loss_attention(
+    query: torch.Tensor,
+    key_value: torch.Tensor,
+    attention_sink: torch.Tensor,
+    topk_indices: torch.Tensor,
+    softmax_scale: float,
+    *,
+    compressed_key_value: torch.Tensor,
+    compressed_topk_indices: torch.Tensor,
+    indexer_inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    indexer_loss_context: AttentionIndexerLoss,
+    compress_ratio: int = 4,
+    window_size: int = 128,
+) -> torch.Tensor:
+    """Run V4 CSA and attach the explicitly scaled indexer auxiliary gradient.
+
+    The model owns loss weighting and logging. Public ops provide attention
+    derivatives/teacher and raw indexer derivatives without model state.
+    Inputs represent one unpadded full sequence in BSND layout.
+    """
+    if indexer_inputs is None or indexer_loss_context is None:
+        raise ValueError("LI loss fusion requires indexer inputs and a loss context")
+    if compressed_key_value is None or compressed_topk_indices is None or compress_ratio != 4:
+        raise ValueError("LI loss fusion requires nonempty ratio-four compressed KV and indices")
+    return _AttentionIndexerLossFunction.apply(
+        query,
+        key_value,
+        compressed_key_value,
+        compressed_topk_indices,
+        attention_sink.float(),
+        topk_indices,
+        softmax_scale,
+        compress_ratio,
+        window_size,
+        *indexer_inputs,
+        indexer_loss_context,
+    )
 
 
 def _sliding_window_indices(
@@ -77,7 +245,7 @@ def _sliding_window_indices(
 
 
 def _compress_training_key_value(
-    compressor: HFDeepseekV4HCACompressor | HFDeepseekV4CSACompressor,
+    compressor: HFDeepseekV4HCACompressor | HFDeepseekV4CSACompressor | HFDeepseekV4Indexer,
     hidden_states: torch.Tensor,
     *,
     overlap: bool,
@@ -113,6 +281,95 @@ def _compress_training_key_value(
     return apply_rotary_pos_emb(compressed.unsqueeze(1), cos, sin)
 
 
+class DeepseekV4RMSNorm(HFDeepseekV4RMSNorm):
+    """MTP norm retaining LLM's optional fused path through the shared op."""
+
+    def __init__(self, hidden_size: int, eps: float = 1e-6, use_fused: bool = False) -> None:
+        super().__init__(hidden_size, eps)
+        self.use_fused = use_fused
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Use the native norm unless fusion was explicitly requested."""
+        if not self.use_fused:
+            return super().forward(hidden_states)
+        return rms_norm(
+            hidden_states.to(self.weight.dtype),
+            self.weight,
+            self.variance_epsilon,
+            use_eager=hidden_states.device.type == "cpu",
+        )
+
+
+class DeepseekV4Indexer(HFDeepseekV4Indexer):
+    """PR indexer parameters with LLM fused selection and trainable KL scores."""
+
+    def __init__(self, config: DeepseekV4Config) -> None:
+        super().__init__(config)
+        self.config = config
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        q_residual: torch.Tensor,
+        position_ids: torch.Tensor,
+        past_key_values: object | None,
+        layer_idx: int,
+        *,
+        return_scores: bool = False,
+        return_indexer_inputs: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+        """Keep native inference; expose differentiable selected scores for training."""
+        fused = getattr(self.config, "use_fused_lightning_indexer", False) and hidden_states.device.type == "npu"
+        if not fused and not return_scores and not return_indexer_inputs:
+            return super().forward(hidden_states, q_residual, position_ids, past_key_values, layer_idx)
+        if past_key_values is not None:
+            raise ValueError("The migrated fused/loss indexer requires full-sequence training without KV cache.")
+        # LLM trains the indexer without sending its auxiliary gradient into the backbone.
+        hidden_states, q_residual = hidden_states.detach(), q_residual.detach()
+        compressed = _compress_training_key_value(self, hidden_states, overlap=True)[:, 0]
+        batch, length = hidden_states.shape[:2]
+        query = self.q_b_proj(q_residual).view(batch, length, self.num_heads, self.head_dim).transpose(1, 2)
+        cos, sin = self.rotary_emb(hidden_states, position_ids=position_ids, layer_type=self.rope_layer_type)
+        query = apply_rotary_pos_emb(query, cos, sin).transpose(1, 2)
+        topk = min(self.index_topk, compressed.shape[1])
+        if fused or return_indexer_inputs:
+            weights = self.scorer.weights_proj(hidden_states).float()
+            weights = weights * self.scorer.weights_scaling * self.scorer.softmax_scale
+        if fused and topk:
+            # Selection remains detached; fused attention backward supplies KL gradients.
+            with torch.no_grad():
+                indices = lightning_indexer_compressed_topk(
+                    query,
+                    compressed,
+                    weights,
+                    topk=topk,
+                    compress_ratio=self.compress_rate,
+                    layout="BSND",
+                )
+            if return_indexer_inputs:
+                return indices.long(), (
+                    query.contiguous(),
+                    compressed.contiguous(),
+                    weights.contiguous(),
+                )
+            if not return_scores:
+                return indices.long()
+        if not fused or return_scores or not topk:
+            scores = self.scorer(query, compressed, hidden_states)
+            visible = torch.arange(compressed.shape[1], device=query.device).view(1, 1, -1)
+            scores = scores.masked_fill(visible >= ((position_ids + 1) // self.compress_rate).unsqueeze(-1), -torch.inf)
+            if not fused or not topk:
+                values, indices = scores.topk(topk, dim=-1)
+                invalid = indices >= ((position_ids + 1) // self.compress_rate).unsqueeze(-1)
+                indices = indices.masked_fill(invalid, -1)
+            else:
+                values = scores.gather(-1, indices.clamp_min(0).long())
+            values = values.masked_fill(indices < 0, -torch.inf)
+        if return_indexer_inputs:
+            return indices.long(), (query.contiguous(), compressed.contiguous(), weights.contiguous())
+        return (indices.long(), values) if return_scores else indices.long()
+
+
 class DeepseekV4HCACompressor(HFDeepseekV4HCACompressor):
     """Stock HCA with a mask-free full-sequence training output for sparse attention."""
 
@@ -137,6 +394,10 @@ class DeepseekV4HCACompressor(HFDeepseekV4HCACompressor):
 class DeepseekV4CSACompressor(HFDeepseekV4CSACompressor):
     """Stock CSA with direct indexer output for full-sequence sparse attention."""
 
+    def __init__(self, config: DeepseekV4Config) -> None:
+        super().__init__(config)
+        self.indexer = DeepseekV4Indexer(config)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -146,13 +407,41 @@ class DeepseekV4CSACompressor(HFDeepseekV4CSACompressor):
         layer_idx: int,
         *,
         return_indices: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return stock KV/mask, or KV/int32 indices with -1 marking invisible entries."""
-        if not return_indices:
+        return_scores: bool = False,
+        return_indexer_inputs: bool = False,
+    ) -> (
+        tuple[torch.Tensor, torch.Tensor]
+        | tuple[
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor | tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        ]
+    ):
+        """Return PR KV/mask or KV/indices, optionally with differentiable KL scores."""
+        if not return_indices and not return_scores and not return_indexer_inputs:
             return super().forward(hidden_states, q_residual, position_ids, past_key_values, layer_idx)
         if past_key_values is not None:
             raise ValueError("Sparse compressor indices require full-sequence training without KV cache.")
         compressed = _compress_training_key_value(self, hidden_states, overlap=True)
+        if return_scores or return_indexer_inputs:
+            indices, scores = self.indexer(
+                hidden_states,
+                q_residual,
+                position_ids,
+                None,
+                layer_idx,
+                return_scores=not return_indexer_inputs,
+                return_indexer_inputs=return_indexer_inputs,
+            )
+            if return_indices:
+                return compressed, indices.to(torch.int32), scores
+            bias = compressed.new_full(
+                (hidden_states.shape[0], 1, hidden_states.shape[1], compressed.shape[2]), -torch.inf
+            )
+            valid = indices >= 0
+            counts = torch.zeros_like(bias, dtype=torch.int32)
+            counts.scatter_add_(-1, indices.clamp_min(0).unsqueeze(1), valid.unsqueeze(1).int())
+            return compressed, bias.masked_fill(counts > 0, 0), (indices, scores)
         indices = self.indexer(hidden_states, q_residual, position_ids, None, layer_idx)
         return compressed, indices.to(torch.int32)
 
@@ -167,6 +456,8 @@ def _deepseek_v4_sparse_attention(
     *,
     compressed_key_value: torch.Tensor | None = None,
     compressed_topk_indices: torch.Tensor | None = None,
+    indexer_inputs=None,
+    indexer_loss_context: AttentionIndexerLoss | None = None,
 ) -> tuple[torch.Tensor, None]:
     """Pass separate raw/compressed KV and indexer output to SparseFlashMla."""
     if dropout:
@@ -212,17 +503,22 @@ def _deepseek_v4_sparse_attention(
         )
         if compressed_key_value is None:
             compressed_topk_indices = None
-    output = indexed_sparse_attention(
+    attention_op = indexed_sparse_attention
+    extra = {"use_sparse_flash_attn": True}
+    if indexer_inputs is not None:
+        attention_op = lightning_indexer_loss_attention
+        extra = {"indexer_inputs": indexer_inputs, "indexer_loss_context": indexer_loss_context}
+    output = attention_op(
         query.transpose(1, 2).contiguous(),
         key_value[:, 0].to(dtype=query.dtype).contiguous(),
         module.sinks.float().contiguous(),
         _sliding_window_indices(batch_size, sequence_length, module.sliding_window, query.device),
         scaling,
-        use_sparse_flash_attn=True,
         compressed_key_value=compressed_key_value,
         compressed_topk_indices=compressed_topk_indices,
         compress_ratio=compress_ratio if compressed_key_value is not None else 1,
         window_size=module.sliding_window,
+        **extra,
     )
     return output, None
 
@@ -246,7 +542,15 @@ class DeepseekV4Attention(HFDeepseekV4Attention):
         past_key_values: object | None = None,
         **kwargs: object,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        if hidden_states.device.type != "npu" or not getattr(self.config, "use_sparse_flash_attn", False):
+        needs_loss = (
+            self.training
+            and torch.is_grad_enabled()
+            and self.layer_type == "compressed_sparse_attention"
+            and bool(getattr(self.config, "indexer_loss_coeff", 0.0))
+        )
+        fused_indexer = getattr(self.config, "use_fused_lightning_indexer", False)
+        sparse_attention = hidden_states.device.type == "npu" and getattr(self.config, "use_sparse_flash_attn", False)
+        if not sparse_attention and not needs_loss and not fused_indexer:
             return super().forward(
                 hidden_states,
                 position_embeddings,
@@ -271,26 +575,128 @@ class DeepseekV4Attention(HFDeepseekV4Attention):
         key_value = self.kv_norm(self.kv_proj(hidden_states)).view(*hidden_shape).transpose(1, 2)
         key_value = apply_rotary_pos_emb(key_value, cos, sin)
 
-        compressed_key_value = compressed_indices = None
+        loss_context = kwargs.pop("attention_indexer_loss", None)
+        fused_loss = needs_loss and fused_indexer and sparse_attention and loss_context is not None
+        # Empty compressed sequences retain the existing eager loss behavior.
+        fused_loss = fused_loss and hidden_states.shape[1] >= self.compressor.compress_rate if needs_loss else False
+        indexer_inputs = None
+        compressed_key_value = compressed_indices = index_scores = None
         if self.compressor is not None:
-            compressed_key_value, compressed_indices = self.compressor(
-                hidden_states, q_residual, position_ids, None, self.layer_idx, return_indices=True
-            )
+            if needs_loss:
+                compressed_key_value, compressed_indices, index_scores = self.compressor(
+                    hidden_states,
+                    q_residual,
+                    position_ids,
+                    None,
+                    self.layer_idx,
+                    return_indices=True,
+                    return_scores=not fused_loss,
+                    return_indexer_inputs=fused_loss,
+                )
+            else:
+                compressed_key_value, compressed_indices = self.compressor(
+                    hidden_states,
+                    q_residual,
+                    position_ids,
+                    None,
+                    self.layer_idx,
+                    return_indices=True,
+                )
 
-        attention_output, attention_weights = _deepseek_v4_sparse_attention(
-            self,
-            query,
-            key_value,
-            attention_mask,
-            self.scaling,
-            0.0 if not self.training else self.attention_dropout,
-            compressed_key_value=compressed_key_value,
-            compressed_topk_indices=compressed_indices,
-        )
+        if fused_loss:
+            indexer_inputs, index_scores = index_scores, None
+        if sparse_attention:
+            attention_output, attention_weights = _deepseek_v4_sparse_attention(
+                self,
+                query,
+                key_value,
+                attention_mask,
+                self.scaling,
+                0.0 if not self.training else self.attention_dropout,
+                compressed_key_value=compressed_key_value,
+                compressed_topk_indices=compressed_indices,
+                indexer_inputs=indexer_inputs,
+                indexer_loss_context=loss_context if fused_loss else None,
+            )
+        else:
+            combined = key_value
+            mask = attention_mask
+            if compressed_key_value is not None and compressed_key_value.shape[2]:
+                combined = torch.cat([key_value, compressed_key_value], dim=2)
+                count = compressed_key_value.shape[2]
+                if compressed_indices is None:
+                    valid = torch.arange(count, device=query.device).view(1, 1, 1, -1)
+                    valid = valid < ((position_ids + 1) // self.compressor.compress_rate).unsqueeze(1).unsqueeze(-1)
+                else:
+                    counts = torch.zeros((*compressed_indices.shape[:2], count), device=query.device, dtype=torch.int32)
+                    counts.scatter_add_(-1, compressed_indices.clamp_min(0).long(), (compressed_indices >= 0).int())
+                    valid = (counts > 0).unsqueeze(1)
+                bias = query.new_zeros((hidden_states.shape[0], 1, hidden_states.shape[1], count))
+                bias = bias.masked_fill(~valid, -torch.inf)
+                mask = torch.cat([mask, bias], dim=-1)
+            attention_interface = ALL_ATTENTION_FUNCTIONS.get_interface(
+                self.config._attn_implementation, eager_attention_forward
+            )
+            attention_output, attention_weights = attention_interface(
+                self,
+                query,
+                combined,
+                combined,
+                mask,
+                scaling=self.scaling,
+                dropout=0.0 if not self.training else self.attention_dropout,
+                sliding_window=self.sliding_window,
+                s_aux=self.sinks,
+                **kwargs,
+            )
+        if needs_loss and not fused_loss and index_scores.shape[-1]:
+            attention_output = self.attach_indexer_objective(
+                attention_output,
+                query,
+                compressed_key_value,
+                compressed_indices,
+                index_scores,
+                position_ids,
+                raw_key=key_value,
+                raw_attention_mask=attention_mask,
+            )
         attention_output = apply_rotary_pos_emb(attention_output.transpose(1, 2), cos, -sin).transpose(1, 2)
         grouped = attention_output.reshape(*input_shape, self.config.o_groups, -1)
         grouped = self.o_a_proj(grouped).flatten(2)
         return self.o_b_proj(grouped), attention_weights
+
+    def attach_indexer_objective(
+        self,
+        output: torch.Tensor,
+        query: torch.Tensor,
+        compressed: torch.Tensor,
+        indices: torch.Tensor,
+        scores: torch.Tensor,
+        position_ids: torch.Tensor,
+        *,
+        raw_key: torch.Tensor | None = None,
+        raw_attention_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Attach LLM KL gradients while keeping the attention teacher detached."""
+        ratio = self.compressor.compress_rate
+        scores = torch.where((position_ids < ratio - 1).unsqueeze(-1), torch.zeros_like(scores), scores)
+        loss = compute_dsa_indexer_loss(
+            scores,
+            indices.long(),
+            query.detach(),
+            compressed.detach(),
+            self.scaling,
+            self.config.indexer_loss_coeff,
+            True,
+            None,
+            ratio,
+            position_ids=position_ids,
+            raw_key=raw_key,
+            raw_attention_mask=raw_attention_mask,
+            sinks=self.sinks,
+            sliding_window=self.sliding_window,
+        )
+        return attach_indexer_loss(output, loss)
 
 
 class DeepseekV4Experts(HFDeepseekV4Experts):
@@ -349,7 +755,8 @@ class DeepseekV4Experts(HFDeepseekV4Experts):
             split_sizes,
             fused=False,
         )
-        source_order, expert_order = unpermute_indices
+        # Dispatch returns restore indices; invert them to permute routing weights.
+        source_order, expert_order = (torch.argsort(order) for order in unpermute_indices)
         router_weights = top_k_weights.reshape(-1).index_select(0, source_order.long())
         router_weights = all_to_all_single_autograd(
             router_weights,
@@ -437,6 +844,13 @@ class DeepseekV4DecoderLayer(HFDeepseekV4DecoderLayer):
     # ``forward`` is inherited (flow through attn_hc / self_attn / ffn_hc / mlp).
 
 
+@dataclass
+class DeepseekV4ModelOutput(MoeModelOutputWithPast):
+    """Expose the HyperHead output used by Megatron MTP before the main final norm."""
+
+    pre_norm_hidden_state: torch.Tensor | None = None
+
+
 class DeepseekV4Model(HFDeepseekV4Model):
     """Stock model with the FSDPTurbo decoder-layer chain.
 
@@ -458,6 +872,85 @@ class DeepseekV4Model(HFDeepseekV4Model):
             [DeepseekV4DecoderLayer(config, layer_idx) for layer_idx in range(config.num_hidden_layers)]
         )
         self.post_init()
+
+    def forward(
+        self,
+        input_ids: torch.Tensor | None = None,
+        attention_mask: torch.Tensor | dict[str, torch.Tensor] | None = None,
+        position_ids: torch.Tensor | None = None,
+        past_key_values: DynamicCache | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        use_cache: bool | None = None,
+        **kwargs: object,
+    ) -> MoeModelOutputWithPast:
+        """Use the inherited backbone unless MTP needs its pre-normalization output."""
+        forward = (
+            self._forward_with_mtp_hidden if getattr(self.config, "num_nextn_predict_layers", 0) else super().forward
+        )
+        return forward(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            past_key_values=past_key_values,
+            inputs_embeds=inputs_embeds,
+            use_cache=use_cache,
+            **kwargs,
+        )
+
+    @merge_with_config_defaults
+    @capture_outputs
+    def _forward_with_mtp_hidden(
+        self,
+        input_ids: torch.Tensor | None = None,
+        attention_mask: torch.Tensor | dict[str, torch.Tensor] | None = None,
+        position_ids: torch.Tensor | None = None,
+        past_key_values: DynamicCache | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        use_cache: bool | None = None,
+        **kwargs: object,
+    ) -> DeepseekV4ModelOutput:
+        """Keep the HF backbone path and return its pre-normalization MTP input."""
+        if (input_ids is None) == (inputs_embeds is None):
+            raise ValueError("Specify exactly one of input_ids or inputs_embeds")
+        if use_cache and past_key_values is None:
+            past_key_values = DynamicCache(config=self.config)
+        if inputs_embeds is None:
+            inputs_embeds = self.embed_tokens(input_ids)
+        if position_ids is None:
+            past_seen = past_key_values.get_seq_length() if past_key_values is not None else 0
+            position_ids = (torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen).unsqueeze(0)
+        causal_mask = (
+            next(iter(attention_mask.values()))
+            if isinstance(attention_mask, dict)
+            else create_sliding_window_causal_mask(
+                config=self.config,
+                inputs_embeds=inputs_embeds,
+                attention_mask=attention_mask,
+                past_key_values=past_key_values,
+                position_ids=position_ids,
+            )
+        )
+        hidden_states = inputs_embeds.unsqueeze(2).expand(-1, -1, self.config.hc_mult, -1).contiguous()
+        position_embeddings = {
+            name: self.rotary_emb(inputs_embeds, position_ids=position_ids, layer_type=name)
+            for name in ("main", "compress")
+        }
+        for layer in self.layers:
+            hidden_states = layer(
+                hidden_states,
+                position_embeddings=position_embeddings,
+                position_ids=position_ids,
+                attention_mask=causal_mask,
+                input_ids=input_ids,
+                past_key_values=past_key_values,
+                **kwargs,
+            )
+        pre_norm_hidden_state = self.hc_head(hidden_states)
+        return DeepseekV4ModelOutput(  # pylint: disable=unexpected-keyword-arg
+            last_hidden_state=self.norm(pre_norm_hidden_state),
+            pre_norm_hidden_state=pre_norm_hidden_state,
+            past_key_values=past_key_values,
+        )
 
     def context_parallel_attention_forward(
         self,
@@ -495,10 +988,196 @@ class DeepseekV4ForCausalLM(HFDeepseekV4ForCausalLM):
     def __init__(self, config: DeepseekV4Config):
         super().__init__(config)
         self.model = DeepseekV4Model(config)
+        self.mtp = MultiTokenPredictionBlock(config, DeepseekV4DecoderLayer, DeepseekV4RMSNorm)
+        self.post_init()
+
+    @can_return_tuple
+    def forward(
+        self,
+        input_ids: torch.Tensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.Tensor | None = None,
+        past_key_values: object | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        labels: torch.Tensor | None = None,
+        use_cache: bool | None = None,
+        output_router_logits: bool | None = None,
+        logits_to_keep: int | torch.Tensor = 0,
+        indexer_loss_scale: float | None = None,
+        loss_backward_scale: float = 1.0,
+        **kwargs: object,
+    ) -> MoeCausalLMOutputWithPast:
+        """Keep the PR loss path when disabled; return separate LLM MTP objectives when enabled."""
+        if (
+            not self.mtp.layers
+            and not getattr(self.config, "indexer_loss_coeff", 0.0)
+            and not getattr(self.config, "use_fused_lightning_indexer", False)
+        ):
+            return super().forward(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                past_key_values=past_key_values,
+                inputs_embeds=inputs_embeds,
+                labels=labels,
+                use_cache=use_cache,
+                output_router_logits=output_router_logits,
+                logits_to_keep=logits_to_keep,
+                **kwargs,
+            )
+        fused_loss_context = None
+        fused_loss_enabled = (
+            getattr(self.config, "use_fused_lightning_indexer", False)
+            and getattr(self.config, "use_sparse_flash_attn", False)
+            and getattr(self.config, "indexer_loss_coeff", 0.0)
+        )
+        if self.training and torch.is_grad_enabled() and labels is not None and fused_loss_enabled:
+            reference = input_ids if input_ids is not None else inputs_embeds
+            if reference.device.type == "npu":
+                coeff = self.config.indexer_loss_coeff
+                scale = loss_backward_scale if indexer_loss_scale is None else indexer_loss_scale
+                fused_loss_context = AttentionIndexerLoss(
+                    torch.zeros((), device=reference.device, dtype=torch.float32),
+                    coeff * scale,
+                    coeff / self.config.num_hidden_layers,
+                )
+                kwargs["attention_indexer_loss"] = fused_loss_context
+        with collect_indexer_losses() as indexer_losses:
+            outputs = self._forward_with_mtp(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                past_key_values=past_key_values,
+                inputs_embeds=inputs_embeds,
+                labels=labels,
+                use_cache=use_cache,
+                output_router_logits=output_router_logits,
+                logits_to_keep=logits_to_keep,
+                **kwargs,
+            )
+        if outputs.loss is not None and getattr(outputs, "mtp_loss", None):
+            mtp_loss = self.mtp.mtp_loss_scaling_factor * torch.stack(outputs.mtp_loss).mean()
+            outputs.loss = MTPLossAutoScaler.apply(outputs.loss, mtp_loss, loss_backward_scale)
+            outputs.mtp_loss = [value.detach() for value in outputs.mtp_loss]
+        if outputs.loss is not None and indexer_losses:
+            auxiliary = torch.stack(indexer_losses).sum()
+            # Megatron's tracker averages over all backbone layers, including non-CSA layers.
+            outputs.indexer_loss = auxiliary.detach() / self.config.num_hidden_layers
+            if indexer_loss_scale is None:
+                # Each KL term is already a token mean; only accumulation scaling remains.
+                outputs.loss = IndexerLossAutoScaler.apply(outputs.loss, auxiliary, loss_backward_scale)
+            else:
+                outputs.loss = IndexerLossAutoScaler.apply(outputs.loss, auxiliary, indexer_loss_scale)
+        if outputs.loss is not None and fused_loss_context is not None:
+            if indexer_losses:
+                fused_loss_context.metric.add_(outputs.indexer_loss)
+            # This shared buffer is populated by backward before the trainer logs it.
+            outputs.indexer_loss = fused_loss_context.metric.detach()
+        return outputs
+
+    def _forward_with_mtp(
+        self,
+        input_ids: torch.Tensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.Tensor | None = None,
+        past_key_values: object | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        labels: torch.Tensor | None = None,
+        use_cache: bool | None = None,
+        output_router_logits: bool | None = None,
+        logits_to_keep: int | torch.Tensor = 0,
+        **kwargs: object,
+    ) -> MoeCausalLMOutputWithPast:
+        """Keep the PR loss path when disabled; return separate LLM MTP objectives when enabled."""
+        if not self.mtp.layers:
+            return super().forward(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                past_key_values=past_key_values,
+                inputs_embeds=inputs_embeds,
+                labels=labels,
+                use_cache=use_cache,
+                output_router_logits=output_router_logits,
+                logits_to_keep=logits_to_keep,
+                **kwargs,
+            )
+        if input_ids is None or use_cache or past_key_values is not None:
+            raise ValueError("MTP training requires input_ids and no KV cache.")
+        output_router_logits = (
+            self.config.output_router_logits if output_router_logits is None else output_router_logits
+        )
+        outputs = self.model(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            past_key_values=past_key_values,
+            inputs_embeds=inputs_embeds,
+            use_cache=use_cache,
+            output_router_logits=output_router_logits,
+            **kwargs,
+        )
+        hidden = outputs.last_hidden_state
+        selection = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
+        logits = self.lm_head(hidden[:, selection])
+        loss = None if labels is None else self.loss_function(logits, labels, self.vocab_size, **kwargs)
+        aux_loss = None
+        if output_router_logits:
+            aux_loss = load_balancing_loss_func(
+                outputs.router_logits, self.num_experts, self.num_experts_per_tok, attention_mask
+            )
+            if labels is not None:
+                loss = loss + self.router_aux_loss_coef * aux_loss.to(loss.device)
+        mtp_outputs = MTPCausalLMOutputWithPast()
+        if self.mtp.layers:
+            cp_group = self.mtp.cp_group
+            uses_cp = cp_group is not None and torch.distributed.get_world_size(cp_group) > 1
+            if position_ids is None:
+                start = torch.distributed.get_rank(cp_group) * hidden.shape[1] if uses_cp else 0
+                position_ids = torch.arange(start, start + hidden.shape[1], device=hidden.device).unsqueeze(0)
+            # The PR CP installer prepares global masks from local 2D inputs.
+            mask = attention_mask
+            if not uses_cp:
+                mask = (
+                    next(iter(attention_mask.values()))
+                    if isinstance(attention_mask, dict)
+                    else create_sliding_window_causal_mask(
+                        config=self.config,
+                        inputs_embeds=hidden,
+                        attention_mask=attention_mask,
+                        past_key_values=None,
+                        position_ids=position_ids,
+                    )
+                )
+            mtp_outputs = self.mtp(
+                hidden_states=outputs.pre_norm_hidden_state,
+                input_ids=input_ids,
+                labels=labels,
+                attention_mask=mask,
+                position_ids=position_ids,
+                embed_tokens=self.model.embed_tokens,
+                rotary_emb=self.model.rotary_emb,
+                output_layer=self.lm_head,
+                loss_function=self.loss_function,
+                **kwargs,
+            )
+        # Pylint's isolated environment cannot resolve the inherited Transformers dataclass fields.
+        return MTPCausalLMOutputWithPast(  # pylint: disable=unexpected-keyword-arg
+            loss=loss,
+            logits=logits,
+            aux_loss=aux_loss,
+            mtp_loss=mtp_outputs.mtp_loss,
+            mtp_logits=mtp_outputs.mtp_logits,
+            past_key_values=outputs.past_key_values,
+            hidden_states=outputs.hidden_states,
+            attentions=outputs.attentions,
+            router_logits=outputs.router_logits,
+        )
 
 
 __all__ = [
     "DeepseekV4Attention",
+    "DeepseekV4Indexer",
     "DeepseekV4Config",
     "DeepseekV4DecoderLayer",
     "DeepseekV4Experts",

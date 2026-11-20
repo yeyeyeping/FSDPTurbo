@@ -39,6 +39,7 @@ from torch import nn
 from transformers.models.deepseek_v4.configuration_deepseek_v4 import DeepseekV4Config
 
 from .modeling import DeepseekV4ForCausalLM
+from .mtp import MultiTokenPredictionLayer
 
 # Reduced 4-layer / 16-expert training profile of DeepSeek-V4-Flash.
 # Inlined here (no external json) so the training entry point stays self
@@ -67,7 +68,6 @@ _REFERENCE_MODEL_KWARGS = {
     "o_lora_rank": 1024,
     "index_n_heads": 64,
     "index_head_dim": 128,
-    "index_topk": 128,
     "hc_mult": 4,
     "hc_sinkhorn_iters": 20,
     "hc_eps": 1.0e-6,
@@ -83,9 +83,6 @@ _REFERENCE_MODEL_KWARGS = {
         "beta_fast": 32,
         "beta_slow": 1,
     },
-    # The released checkpoint ships MTP blocks; we do not instantiate them
-    # (loading skips ``mtp.*`` keys).
-    "num_nextn_predict_layers": 0,
     "max_position_embeddings": 4096,
     "attention_dropout": 0.0,
     "use_sparse_flash_attn": True,
@@ -102,6 +99,9 @@ class DeepseekV4CausalLMOutput:
     loss: Optional[torch.Tensor]
     logits: torch.Tensor
     hidden_states: Optional[tuple[torch.Tensor, ...]] = None
+    mtp_loss: list[torch.Tensor] | None = None
+    indexer_loss: torch.Tensor | None = None
+    aux_loss: torch.Tensor | None = None
 
 
 def _validate_training_args(model_args: DeepseekV4Config) -> None:
@@ -130,6 +130,8 @@ class DeepseekV4ForCausalLMAdapter(nn.Module):
         labels: torch.LongTensor | None = None,
         use_cache: bool = False,
         output_hidden_states: bool = False,
+        indexer_loss_scale: float | None = None,
+        loss_backward_scale: float = 1.0,
         **model_inputs,
     ) -> DeepseekV4CausalLMOutput:
         if use_cache:
@@ -144,23 +146,43 @@ class DeepseekV4ForCausalLMAdapter(nn.Module):
             labels=labels,
             use_cache=False,
             output_hidden_states=output_hidden_states,
+            indexer_loss_scale=indexer_loss_scale,
+            loss_backward_scale=loss_backward_scale,
         )
         # ``outputs.loss`` is computed by the stock ``loss_function``, i.e.
         # ``transformers.loss.loss_utils.ForCausalLMLoss`` — the exact target
         # the context-parallel ``loss_function_patches`` re-wraps, so CP-local
         # loss stays active without any model-side loss code.
+        loss = outputs.loss
         return DeepseekV4CausalLMOutput(
-            loss=outputs.loss,
+            loss=loss,
             logits=outputs.logits,
             hidden_states=outputs.hidden_states,
+            mtp_loss=getattr(outputs, "mtp_loss", None),
+            indexer_loss=getattr(outputs, "indexer_loss", None),
+            aux_loss=outputs.aux_loss,
         )
 
 
-def build_deepseek_v4_model_args() -> DeepseekV4Config:
-    """Build the reduced DeepSeek-V4-Flash config (validated by the stock
-    ``DeepseekV4Config.__post_init__``).
-    """
-    model_args = DeepseekV4Config(**_REFERENCE_MODEL_KWARGS)
+def build_deepseek_v4_model_args(
+    *,
+    index_topk: int = 512,
+    num_nextn_predict_layers: int = 1,
+    mtp_loss_scaling_factor: float = 0.1,
+    use_fused_lightning_indexer: bool = True,
+    indexer_loss_coeff: float = 1.0,
+    use_fused_rmsnorm: bool = True,
+) -> DeepseekV4Config:
+    """Build the reduced DeepSeek-V4-Flash config with model-owned options."""
+    model_args = DeepseekV4Config(
+        **_REFERENCE_MODEL_KWARGS,
+        index_topk=index_topk,
+        num_nextn_predict_layers=num_nextn_predict_layers,
+        mtp_loss_scaling_factor=mtp_loss_scaling_factor,
+        use_fused_lightning_indexer=use_fused_lightning_indexer,
+        indexer_loss_coeff=indexer_loss_coeff,
+        use_fused_rmsnorm=use_fused_rmsnorm,
+    )
     _validate_training_args(model_args)
     return model_args
 
@@ -288,6 +310,12 @@ def materialize_deepseek_v4_model(model: nn.Module, standard_deviation: float | 
 
     with torch.no_grad():
         for module_name, module in model.named_modules():
+            if isinstance(module, MultiTokenPredictionLayer):
+                init.normal_(_local_shard(module.hc_head_fn), mean=0.0, std=standard_deviation)
+                init.zeros_(_local_shard(module.hc_head_base))
+                init.ones_(_local_shard(module.hc_head_scale))
+                mark(module_name, "hc_head_fn", "hc_head_base", "hc_head_scale")
+                continue
             if isinstance(module, DeepseekV4RotaryEmbedding):
                 for layer_type in module.layer_types:
                     rope_init_fn = module.compute_default_rope_parameters
