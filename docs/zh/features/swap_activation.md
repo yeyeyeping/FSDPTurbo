@@ -6,7 +6,7 @@
 
 FSDPTurbo提供`TensorSwapManager`管理激活值的异步搬运。对指定模块应用交换后，其forward被包装：
 
-1. 前向计算完成后，激活值通过`SwapTensor`异步从device卸载到卸载后端：默认是 host（pinned CPU 内存），也可配置为远端 DRAM 内存池。
+1. 前向计算完成后，激活值通过`SwapTensor`异步从Device卸载到卸载后端：默认是Host（pinned CPU内存），也可配置为远端DRAM内存池。
 2. 反向计算需要该激活值时，异步从卸载后端回传到device。
 3. 通过多流异步执行，使数据搬运与计算重叠，降低显存峰值。
 
@@ -33,13 +33,13 @@ memory:
 
 ## 远端卸载后端（bigmemory）
 
-`swap_backend: "bigmemory"` 时，激活值不再落到 pinned host，而是直接 D2G 到远端 DRAM 池的持久块，反向时 G2D 回传，路径上**没有 Host 中转**：
+`swap_backend: "bigmemory"` 时，激活值不再落到pinned host，而是直接D2G到远端DRAM池的持久块，反向时G2D回传，路径上没有Host中转**：**
 
-- 每个 swap key 在首次使用时从 `region.activation` 子窗口申请一个远端块，之后跨迭代复用；块容量固定，若后续 batch 使激活 shape 变大，会显式报错（窗口不会静默超卖）。
-- 非连续/带偏移的视图（如 CP 切分）在异步模式下先拷入连续 staging，回传时把 staging 交给 autograd，避免对原视图做 G2D。
-- 搬运在专用 `d2h_stream` / `h2d_stream` 上异步执行（`dram_pool.async_copy=true`，默认），与前后向计算重叠；源张量会保留到 stream 排空，端点（HBM MR）在排空后再释放。
-- D2H 端点在本轮激活排空后释放，H2D 端点在反向结束（layer 0）统一释放；激活值与优化器使用各自独立的 store 和方向表，端点在两者之间不会互相误释放。
-- 每 rank 的激活子窗口容量为 `region.activation.size // LOCAL_WORLD_SIZE` 后再向下 2M 对齐；窗口耗尽会报错并提示增大该值。
+- 每个swap key在首次使用时从 `region.activation` 子窗口申请一个远端块，之后跨迭代复用；块容量固定，若后续batch使激活shape变大，会显式报错（窗口不会静默超卖）。
+- 非连续/带偏移的视图（如CP切分）在异步模式下先拷入连续staging，回传时把staging交给autograd，避免对原视图做G2D。
+- 搬运在专用 `d2h_stream` / `h2d_stream` 上异步执行（`dram_pool.async_copy=true`，默认），与前后向计算重叠；源张量会保留到stream排空，端点（HBM MR）在排空后再释放。
+- D2H端点在本轮激活排空后释放，H2D端点在反向结束（layer 0）统一释放；激活值与优化器使用各自独立的store和方向表，端点在两者之间不会互相误释放。
+- 每rank的激活子窗口容量为 `region.activation.size // LOCAL_WORLD_SIZE` 后再向下2MB对齐；窗口耗尽会报错并提示增大该值。
 
 ## 交换重计算边界输入
 
@@ -56,5 +56,5 @@ memory:
 - 交换会引入PCIe/网络数据搬运开销，需确保计算与搬运能有效重叠，否则可能降低吞吐。
 - 建议仅对激活显存占用大的模块（如decoder层）开启。
 - 可与重计算、CPU Offload等其他内存优化手段组合使用。
-- 使用`bigmemory`后端时，远端块跨迭代持久占用窗口：申请量约为“参与交换的 key 数 × 单 key 最大激活”，需据此配置`dram_pool.region.activation.size`；同时需开启`dram_pool.enabled=true`，且 `dram_pool.async_copy=true` 仅支持`data_op_type=DEVICE_RDMA`。
-- 本地与远端后端不要在同一进程内混用：`swap_backend`是进程级选择，所有交换 context 共用同一个后端。
+- 使用`bigmemory`后端时，远端块跨迭代持久占用窗口：申请量约为“参与交换的key数 × 单key最大激活”，需据此配置`dram_pool.region.activation.size`；同时需开启`dram_pool.enabled=true`，且 `dram_pool.async_copy=true` 仅支持`data_op_type=DEVICE_RDMA`。
+- 本地与远端后端不要在同一进程内混用：`swap_backend`是进程级选择，所有交换context共用同一个后端。

@@ -77,7 +77,7 @@ Linear权重采用`[N,K]`布局，前向使用-1轴scale；GMM权重采用`[E,K,
 ## 外部训练框架接入权重缓存
 
 `fsdp_turbo.quantization.hook_optimizer_step(model, optimizer)`已支持外部调用，
-无需使用FSDPTurbo内置Trainer。上层框架创建模型和优化器后，在首次量化前向前调用一次：
+无需使用FSDPTurbo内置Trainer。上层框架创建模型和优化器后，在首次量化前调用一次：
 
 ```python
 from fsdp_turbo.quantization import hook_optimizer_step
@@ -149,8 +149,8 @@ W4A8 导出步骤，与其他配置通过 `quantize_` 转换模块不是同一�
 
 配套的torchao-ascend必须为所用的MXFP8、W4A8、W4A16或W8A16模块安装
 `experts_forward`，并接受`activation_fn`、`gate_up_weight`、`down_weight`和
-`prepare_down_fn`。只有完整`forward`的旧版库不能直接用于此EP接口；
-`get_experts_forward_fn`会在接线阶段报错，避免量化专家意外执行高精计算。
+`prepare_down_fn`。只有完整`forward`的旧版库不能直接用于此EP接口。
+`get_experts_forward_fn`会在接线阶段报错，避免量化专家意外执行高精度计算。
 
 独立方法的调用方式如下，输入 token 必须已按本地专家分组：
 
@@ -159,7 +159,7 @@ local_output = module.experts_forward(local_tokens, tokens_per_local_expert)
 ```
 
 `tokens_per_local_expert` 是每个本地专家的 token 数，不是累积结束位置。
-Dispatcher 负责发送、调用独立计算方法、合并；
+Dispatcher 负责发送、调用独立计算方法、合并。
 普通 BF16 专家仍使用 dispatcher 中的 `experts_computation`。
 
 EP 显式传入接收完整 fc1 输出的 `activation_fn`，保留所选 dispatcher 的激活规则：
@@ -174,7 +174,7 @@ MC2 的融合 GMM 不能替换为这些量化计算，量化 MoE 与 MC2 的组�
 `gate_up_weight`、原 `down_weight` 和 `prepare_down_fn` 传入库中的独立方法。
 库在激活后调用 `prepare_down_fn(down_weight)`，再执行第二次 GMM，
 保持主干的通信顺序。空 token 分支也完成 down 权重通信，并向两份权重返回零梯度。
-MXFP8 的 LP-AG 权重包装目前不能参与 EP balance 的普通权重拼接；
+MXFP8 的 LP-AG 权重包装目前不能参与 EP balance 的普通权重拼接。
 验证负载均衡时应使用 JIT 量化，不能把此组合视为已支持。
 
 W4A8 的 `enable_lp_all_gather`、`fsdp_world_size`、
@@ -213,7 +213,7 @@ Linear 与 GMM 使用不同的 callable，避免两种重建规则共用结果�
 同一存储的共享权重在缓存有效期内必须使用相同布局和重建参数。
 `source_weight` 是布局和 dtype 转换前的本地主权重，不是新创建的临时 Tensor。
 
-`fakequant_rebuild.py::rebuild_weight_fakequant` 只做数值计算，不保留 identity 缓存；
+`fakequant_rebuild.py::rebuild_weight_fakequant` 只做数值计算，不保留identity缓存。
 临时 identity 在缓存未命中时重建。
 `cache.py::hook_optimizer_step` 安装后，同一步复用重建结果，
 在 optimizer.step 更新主权重前清空缓存；清理前必须已经完成该步的反向和重计算。
@@ -221,6 +221,6 @@ Linear 与 GMM 使用不同的 callable，避免两种重建规则共用结果�
 
 ## 验证范围
 
-NPU算子和多卡EP/FSDP仍需在对应硬件上验证。CPU/mock测试不能证明训练loss
+NPU算子和多卡EP/FSDP仍需在对应硬件上验证。CPU/mock测试不能证明训练Loss
 严格一致。本次W8A16只接入当前torchao-ascend实现和独立计算入口，
-未恢复历史FSDPTurbo的数值及算子行为；历史loss等价性仍待单独处理。
+未恢复历史FSDPTurbo的数值及算子行为；历史Loss等价性仍待单独处理。

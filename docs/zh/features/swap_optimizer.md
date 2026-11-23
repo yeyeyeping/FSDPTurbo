@@ -23,31 +23,31 @@ optimizer:
   adam_beta1: 0.9
   adam_beta2: 0.95
   adam_epsilon: 1.0e-8
-  mem_fraction_static: 0.9                    # 可选：批量H2D回装使用的空闲显存比例，默认0.8
-  state_keys: ["exp_avg", "exp_avg_sq"]       # 可选：参与交换的state键，缺省使用AdamWSwap内部默认
-  param_prefetch: false                        # 可选：参与交换的参数是否提前加载一个，减少带宽阻塞，缺省使用AdamWSwap内部默认（关闭）
-  prefetch_states_at_backward: null            # 可选：states H2D提前到指定layer的backward触发，缺省在step()内回装
-  clip_grad_keep_on_device: false              # 可选：cpu_offload打开时clip_grad对梯度更新后保留梯度在device侧，减少一次h2d和d2h的搬运，仅在cpu_offload和AdamWSwap同时开启时生效，缺省使用AdamWSwap内部默认（关闭）
-  resident_states_ratio: null                  # 可选：半驻留比例，最小参数的states恒驻device不参与交换，0关闭（见[半驻留](#半驻留)）
-  swap_prefetch_budget_ratio: null             # 可选：backward预取预算占触发点空闲显存的比例，默认0.7
-  swap_prefetch_batches: null                  # 可选：backward预取切分的子批数，默认8
+  mem_fraction_static: 0.9                   
+  state_keys: ["exp_avg", "exp_avg_sq"]      
+  param_prefetch: false                       
+  prefetch_states_at_backward: null           
+  clip_grad_keep_on_device: false              
+  resident_states_ratio: null                  
+  swap_prefetch_budget_ratio: null             
+  swap_prefetch_batches: null                  
 ```
 
 | 参数 | 说明 |
 |---|---|
 | `optimizer_type` | 设为`AdamWSwap`即启用优化器状态交换 |
-| `backend` | 优化器状态卸载后端：`local`（默认，pinned CPU 内存）或 `bigmemory`（远端 DRAM 池，需同时配置顶层的 `dram_pool` 与 `region.optimizer`） |
+| `backend` | 可选，优化器状态卸载后端：`local`（默认，pinned CPU 内存）或 `bigmemory`（远端 DRAM 池，需同时配置顶层的 `dram_pool` 与 `region.optimizer`） |
 | `mem_fraction_static` | 批量回装时允许使用的空闲显存比例，默认`0.9` |
-| `state_keys` | 参与交换的优化器状态键列表，缺省使用AdamWSwap内部默认（AdamW为`exp_avg`、`exp_avg_sq`） |
-| `param_prefetch` | 参与交换的参数预加载配置，缺省使用AdamWSwap内部默认（不提前加载） |
-| `prefetch_states_at_backward` | 触发states提前回装的module名模式（backward pre-hook），缺省为`null`（仅在`step()`内回装） |
+| `state_keys` | 可选，参与交换的优化器状态键列表，缺省使用AdamWSwap内部默认（AdamW为`exp_avg`、`exp_avg_sq`） |
+| `param_prefetch` | 可选，参与交换的参数预加载配置，缺省使用AdamWSwap内部默认（不提前加载） |
+| `prefetch_states_at_backward` | 可选，触发states提前回装的module名模式（backward pre-hook），缺省为`null`（仅在`step()`内回装） |
 | `swap_chunk_numel` | 块预算上限（numel），实际取`min(swap_chunk_numel, swap_numel // 2)`（ping-pong双缓冲）；碎参数聚成多参数块、状态拷贝合并下发，大参数独占一块；缺省`null`（4M numel） |
-| `resident_states_ratio` | 半驻留比例：按numel升序收编最小参数，其states恒驻device、不建host副本、不参与交换与预取，降低碎参数场景的host调用次数；缺省`null`（关闭） |
-| `swap_prefetch_budget_ratio` | backward预取预算占触发点空闲显存的比例，其余留给后继backward的梯度/中间张量分配；触发点通常在视觉塔附近、空闲显存已显著低于峰值，缺省`null`（0.7） |
-| `swap_prefetch_batches` | backward预取切分的子批数，每子批各记一个事件，`step()`只等待当前块消费到的子批事件；缺省`null`（8） |
-| `clip_grad_keep_on_device` | 在cpu_offload和AdamWSwap同时开启时，clip_grad对梯度更新后保留梯度在device侧，缺省使用AdamWSwap内部默认（梯度在host侧） |
+| `resident_states_ratio` | 可选，半驻留比例：按numel升序收编最小参数，其states恒驻device、不建host副本、不参与交换与预取，降低碎参数场景的host调用次数；缺省`null`（关闭） |
+| `swap_prefetch_budget_ratio` | 可选，backward预取预算占触发点空闲显存的比例，其余留给后继backward的梯度/中间张量分配；触发点通常在视觉塔附近、空闲显存已显著低于峰值，缺省`null`（0.7） |
+| `swap_prefetch_batches` | 可选，backward预取切分的子批数，每子批各记一个事件，`step()`只等待当前块消费到的子批事件；缺省`null`（8） |
+| `clip_grad_keep_on_device` | 可选，在cpu_offload和AdamWSwap同时开启时，clip_grad对梯度更新后保留梯度在device侧，缺省使用AdamWSwap内部默认（梯度在host侧） |
 
-`step()`内的默认回装曾与计算**串行**：H2D完成→fused adamw→D2H，逐param流水。由于优化器状态字节数约为参数的2~3倍，这段搬运在大模型上相当可观。现在H2D可通过backward预取提前（见[backward期states预取](#backward期states预取)），D2H则在专用host swap流上**异步**执行（见[异步D2H](#异步d2hrecord_stream模式)），两者都不再串行阻塞step。
+`step()`内的默认回装曾与计算**串行**：H2D完成→fused adamw→D2H，逐param流水。由于优化器状态字节数约为参数的2~3倍，这段搬运在大模型上相当可观。现在H2D可通过backward预取提前（见[backward期states预取](#backward期states预取)），D2H则在专用`swap_to_host_stream`上**异步**执行（见[异步D2H](#异步d2hrecord_stream模式)），两者都不再串行阻塞step。
 
 ## backward期states预取
 
@@ -63,9 +63,9 @@ optimizer:
 
 选层原则（模式语法：`*`/`?`为通配符，`{N-M}`校验层号区间，`{*}`匹配任意层号；`{26-26}`即视觉塔反向首块，层数按实际模型调整）：
 
-- **推荐**：视觉塔反向首块（其前向最后一个block），或反向顺序位于语言塔之后的其它模块——触发点已越过语言塔反向的峰值段与grads分配段，预算按回落后的空闲显存计算，剩余视觉塔反向覆盖H2D；
-- **太早**（语言塔任意层，含其反向首层即最后一层）：预取在峰值段触发，预算按接近峰值的空闲显存计算而偏小，且states要在剩余语言塔反向的峰值窗口内驻留、与后继grads分配竞争，装不下的大部分仍走step内串行路径；
-- **太晚**（视觉塔反向末尾或无视觉塔的单塔模型末端）：重叠窗口不足以覆盖整段H2D，传输尾部仍会阻塞step；
+- **推荐**：视觉塔反向首块（其前向最后一个block），或反向顺序位于语言塔之后的其它模块——触发点已越过语言塔反向的峰值段与grads分配段，预算按回落后的空闲显存计算，剩余视觉塔反向覆盖H2D。
+- **太早**（语言塔任意层，含其反向首层即最后一层）：预取在峰值段触发，预算按接近峰值的空闲显存计算而偏小，且states要在剩余语言塔反向的峰值窗口内驻留、与后继grads分配竞争，装不下的大部分仍走step内串行路径。
+- **太晚**（视觉塔反向末尾或无视觉塔的单塔模型末端）：重叠窗口不足以覆盖整段H2D，传输尾部仍会阻塞step。
 - 经验起点：视觉塔反向首块。
 
 > [!NOTE]
@@ -81,9 +81,9 @@ optimizer:
 
 更新完成后的states D2H采用MindSpeed `swap_optimizer`的成熟模式，在专用`swap_to_host_stream`上执行，CPU侧零阻塞，与default流上后续param的fused adamw重叠（step串行尾巴从Σadamw + ΣD2H压缩为≈max(Σadamw, ΣD2H)）：
 
-1. default流上fused adamw完成后record更新事件；
-2. host流`wait_event`该事件（read-after-write，保证拷回的是更新后的值），随后`non_blocking`拷回pinned host buffer；
-3. `record_stream(swap_to_host_stream)` + `storage().resize_(0)`：立即释放显存占位，但allocator保证释放的block在host流拷贝完成之前不会被任何流（含refill的H2D重分配）复用——这是免CPU同步的跨流安全关键；
+1. default流上fused adamw完成后record更新事件。
+2. host流`wait_event`该事件（read-after-write，保证拷回的是更新后的值），随后`non_blocking`拷回pinned host buffer。
+3. `record_stream(swap_to_host_stream)` + `storage().resize_(0)`：立即释放显存占位，但allocator保证释放的block在host流拷贝完成之前不会被任何流（含refill的H2D重分配）复用——这是免CPU同步的跨流安全关键。
 4. 跨步安全由**事件**保证：`step()`末尾记录本步全部D2H的完成事件（`swap_to_host_stream.record_event()`），下一步的H2D（`step()`开头与backward预取入口）在swap流上`wait_event`等待它，确保读同一块pinned host buffer的H2D晚于上一步的D2H写入，无须CPU硬同步。
 
 参数本体（`cpu_offload`场景）的D2H保持default流blocking：FSDP2管理的`_local_tensor`是pageable host内存，`non_blocking`实际仍会同步；states（字节大头，约为param的2~3倍）的pinned buffer才能真正异步。
@@ -97,19 +97,19 @@ optimizer:
 - 异步 D2H 的源 states 最多保留一个块（下一块提交 D2H 前先排空上一块）；`step()`末尾对最后一块 `record_stream + resize_(0)` 释放显存，端点（HBM MR）在其后的边界统一释放。
 - H2D 端点在 load stream 排空后释放；激活值与优化器使用各自独立的 store 与方向表，端点不会跨业务误释放。
 - 半驻留参数与 0-numel 分片不申请远端块；`cpu_offload` 与半驻留的互斥约束不变。
-- 远端块跨迭代持久复用。`dram_pool.region.optimizer.size` 应按“参与交换的 state 总字节数”规划（世界总量，单 rank 实际为它除以 `LOCAL_WORLD_SIZE` 后向下 2M 对齐）；窗口耗尽会显式报错，不会静默覆盖。
+- 远端块跨迭代持久复用。`dram_pool.region.optimizer.size` 应按“参与交换的 state 总字节数”规划（世界总量，单 rank 实际为它除以 `LOCAL_WORLD_SIZE` 后向下2MB对齐）；窗口耗尽会显式报错，不会静默覆盖。
 - 连接参数、异步搬运模式与配置校验见[远端内存池（Memfabric）卸载](./memfabric_remote_pool.md)。
 
 > [!NOTE]
 > `backend`只对交换型优化器（`AdamWSwap`）生效，普通`AdamW`不会产生状态卸载。若同时开启`dram_pool`，则要求至少有一个真实的 bigmemory 消费者（`AdamWSwap` 或激活值 bigmemory），否则配置校验会直接拒绝。
 
-## step内调度（升序分块+批量拷贝）
+## step内调度（升序分块与批量拷贝）
 
 调度的成员集合在构造期固定，块预算随每步空闲显存在`step()`内重建：
 
-1. 全部交换参数按`param numel`**升序**排序后按预算切块：首块最小，唯一必然暴露的首块H2D尺寸最小；越往后块的计算与传输同步爬升，大参数不再前移挤占计算窗口；
-2. 块内累计不超过预算，实际块预算取`min(swap_chunk_numel, swap_numel // 2)`——ping-pong下相邻两块states同时驻留device，预算须容纳两倍。碎参数聚成多参数块，numel超过预算的大参数独占一块；
-3. 每块执行`wait本块H2D→发射下一块H2D→本块adamw→异步D2H`：下一块H2D的传输被本块adamw计算掩盖（ping-pong双缓冲），D2H无消费者等待，与本块/下一块计算天然并发；H2D完成事件仅在确有拷贝入队时记录——空载块（全被backward预取覆盖或被跳过）若仍记事件，栅栏会把整个预取尾部一并阻塞，使子批等待失效；backward预取覆盖的参数改由子批事件排序（见[backward期states预取](#backward期states预取)），`step()`只等当前块消费的最深子批；
+1. 全部交换参数按`param numel`**升序**排序后按预算切块：首块最小，唯一必然暴露的首块H2D尺寸最小；越往后块的计算与传输同步爬升，大参数不再前移挤占计算窗口。
+2. 块内累计不超过预算，实际块预算取`min(swap_chunk_numel, swap_numel // 2)`——ping-pong下相邻两块states同时驻留device，预算须容纳两倍。碎参数聚成多参数块，numel超过预算的大参数独占一块。
+3. 每块执行`wait本块H2D→发射下一块H2D→本块adamw→异步D2H`：下一块H2D的传输被本块adamw计算掩盖（ping-pong双缓冲），D2H无消费者等待，与本块/下一块计算天然并发；H2D完成事件仅在确有拷贝入队时记录——空载块（全被backward预取覆盖或被跳过）若仍记事件，栅栏会把整个预取尾部一并阻塞，使子批等待失效；backward预取覆盖的参数改由子批事件排序（见[backward期states预取](#backward期states预取)），`step()`只等当前块消费的最深子批。
 4. 碎参数块的状态拷贝按dtype分组合并为一次`torch._foreach_copy_`（H2D、D2H各一次）；大参数块天然只有少量拷贝，走普通`copy_`。
 
 第4步针对FSDP切分后的host-bound：切分让param数不变而numel变小，per-param的`resize_`/`copy_`/`record_stream`调用成为主要CPU开销，合并拷贝直接减少下发次数。相应地，碎参数不再需要靠大参数的计算窗口来掩盖，因此调度回归为单一升序，不再做中点两段切分。

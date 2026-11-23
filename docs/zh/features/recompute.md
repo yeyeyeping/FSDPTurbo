@@ -32,7 +32,7 @@ Python调用方可直接传入`RecomputePlanConfig`，并通过`MemoryConfig.op_
 | `flatten_inputs` | `False` | 是否把`(args, kwargs)`整体展平为位置参数后再交给 checkpoint |
 | `early_stop` | `True` | 默认保留PyTorch当前的提前停止策略；包含CP/EP通信的完整Block设为`False`，确保重放执行到函数末尾 |
 | `swap_inputs` | `False` | 将`apply_modules`指定的checkpoint边界输入通过共享缓存换到主机内存 |
-| `use_reentrant` | `false` | YAML可显式指定非重入检查点，当前只支持`false` |
+| `use_reentrant` | `False` | YAML可显式指定非重入检查点，当前只支持`false` |
 | `op_replay_scopes` | `[]` | 算子重放范围。可在`memory`下或YAML的`recompute_plan`下配置一处 |
 
 ## 交换重计算边界输入
@@ -75,7 +75,7 @@ FSDPTurbo在checkpoint外层安装`ActStash`，覆盖`apply_modules`指定的模
   `FSDPTurbo.apply_recompute_modules`从 `MXFP8LinearConfig` 获取
   `recompute_mark_fn` / `recompute_context_fn`，通过主干的 `context_fn_factory` 接口注入。
   模块在包装前打标，反向重算时进入量化上下文；方法级条目仍按主干约定向 factory 传 `None`，
-  不做模块打标。模型注册的 replay 上下文、方法级 checkpoint 和输入展平逻辑保持不变；
+  不做模块打标。模型注册的 replay 上下文、方法级 checkpoint 和输入展平逻辑保持不变。
   memory 包不依赖 quantization。
 - **模型侧 replay 上下文注册**：模型若在进程级保存跨层共享状态，可调`register_replay_context(fn)`
   注册一个「只在反向 replay 窗口内生效」的上下文。注册工厂在**原始前向**接线时被调用一次，

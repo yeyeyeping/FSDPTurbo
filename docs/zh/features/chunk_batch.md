@@ -6,7 +6,7 @@
 
 大batch size / 长序列训练场景下，部分模块的显存占用与batch size成正比：
 
-- decoder层的激活值随batch线性增长，单层前向的激活峰值可能远超均摊到每个样本的水平；
+- decoder层的激活值随batch线性增长，单层前向的激活峰值可能远超均摊到每个样本的水平。
 - 大词表投影、MoE分组计算等模块在forward过程中产生与batch size成正比的临时workspace；
 - 当batch维无法进一步缩小（如吞吐要求、数据并行度限制）时，即便整体batch大小合适，单个模块的计算峰值仍可能触碰显存上限，导致OOM。
 
@@ -16,8 +16,8 @@
 
 微批次切分将配置指定的模块forward沿batch维切分为若干微批次，逐段执行后再将输出拼接回原形状：
 
-- 对调用方完全透明（前提见下）：模块的输入输出形状与未开启时一致，不侵入训练代码；
-- 显存峰值由`O(full_batch)`降为`O(chunk_mbs)`：与batch size成正比的激活值、临时workspace只按单个微批次的规模物化；
+- 对调用方完全透明（前提见下）：模块的输入输出形状与未开启时一致，不侵入训练代码。
+- 显存峰值由`O(full_batch)`降为`O(chunk_mbs)`：与batch size成正比的激活值、临时workspace只按单个微批次的规模物化。
 - 执行语义与整batch一致（同一前提）：每个微批次独立走一遍模块forward，反向在微批次粒度上正常累积梯度。
 
 上述透明性与语义一致性的共同前提是：`chunk_arg_indexes`与`chunk_kwarg_names`必须覆盖该模块forward入参中**全部携带batch维的tensor输入**。未列入切分配置的batch维tensor会以完整batch原样透传，而其余输入已被切为`chunk_mbs`大小，同一forward内部将同时收到首维为`full_batch`与`chunk_mbs`的两种tensor——典型如`hidden_states`被切分而`attention_mask`未切分时，前向阶段直接命中形状不匹配，或在广播语义下静默算出错误结果。
@@ -33,7 +33,7 @@
 
 在`FSDPTurbo`初始化的特性包装顺序中（`recompute` → `swap_activation` → `chunk_batch`），微批次切分位于**最外层**：输入先按微批次切分，每个微批次再独立经过激活值交换、重计算包装的模块forward，最终调用链为：
 
-```
+```text
 forward() → chunk batch 切微批次（最外层）
               → 激活值交换（swap activation）包装
                     → 重计算包装
@@ -83,7 +83,7 @@ memory:
 
 > [!NOTICE]
 >
-> 微批次切分与CP同时开启**没有启动或前向阶段的显式校验**，不会立刻报错，但行为未定义，务必避免该配置组合。
+> 微批次切分与CP同时开启会在配置校验阶段（`FSDPTurboConfig` 的`validate_cp_config` ）直接报错拒绝，不会进入训练；不要组合使用。
 
 ## 适用场景
 

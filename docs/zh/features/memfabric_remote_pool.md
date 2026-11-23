@@ -2,14 +2,14 @@
 
 ## 背景与动机
 
-大模型训练中，<strong>HBM（设备显存）是最宝贵的资源</strong>，往往成为能否训练超大模型的第一瓶颈。为此，FSDPTurbo提供了基于<strong>device -> host换入换出</strong>的内存卸载机制，把部分计算量（如激活值、优化器状态）临时搬到Host侧，以数据搬运带宽换取显存容量，从而支撑超出单卡HBM的显存需求，该机制即[激活值交换](./swap_activation.md)与[优化器状态交换](./swap_optimizer.md)。
+大模型训练中，<strong>HBM（设备显存）是最宝贵的资源</strong>，往往成为能否训练超大模型的第一瓶颈。为此，FSDPTurbo提供了基于<strong>device -> host换入换出</strong>的内存卸载机制，把部分数据（如激活值、优化器状态）临时搬到Host侧，以数据搬运带宽换取显存容量，从而支撑超出单卡HBM的显存需求，该机制即[激活值交换](./swap_activation.md)与[优化器状态交换](./swap_optimizer.md)。
 
 然而，仅使用<strong>本地DRAM（Host内存）</strong>在部分超大模型场景下依然不足：单节点物理DRAM容量有限，节点越大、模型越大，Host侧可卸载空间越紧张。
 
 而集群中通常还部署着<strong>单独的纯DRAM内存池</strong>（独立于训练集群节点，而非训练节点自身的Host内存），这是一类容量丰富、正处于闲置的可利用资源。通过内存池中间件把这样的远端DRAM池接入卸载路径，就相当于<strong>扩展了本地DRAM池的容量</strong>，从而：
 
-- 允许将计算量（激活值）卸载到本地DRAM；
-- 允许将优化器状态等卸载到远端DRAM；
+- 允许将数据（激活值）卸载到本地DRAM。
+- 允许将优化器状态等卸载到远端DRAM。
 - 在此基础上支撑超大规模模型的训练，并充分利用闲置的纯DRAM池资源。
 
 本特性通过接入<strong>Memfabric（memfabric ralloc远端内存池SDK）</strong>，把这样一个<strong>独立的纯DRAM远端内存池</strong>接入到激活值与优化器状态的卸载路径中，为二者提供了“远端DRAM池”这一新后端，并且可以和本地DRAM池卸载共存，从而从某种意义上扩展了卸载容量。
@@ -26,27 +26,27 @@
 | <strong>优化器卸载</strong> | 优化器状态（exp_avg等） | [优化器状态交换](./swap_optimizer.md)，`optimizer_type: AdamWSwap` |
 | <strong>`fsdp_plan.cpu_offload`</strong> | 参数 + 梯度 + 优化器状态 | FSDP2原生CPU Offload |
 
-本次引入的Memfabric远端内存池适配了<strong>前两个分支（激活值、优化器）</strong>，为二者新增`backend`参数并保留扩展性；<strong>没有</strong>适配`fsdp_plan.cpu_offload`分支。
+本次引入的Memfabric远端内存池适配了<strong>前两个分支（激活值、优化器）</strong>，为二者新增`backend`参数并保留扩展性。<strong>没有</strong>适配`fsdp_plan.cpu_offload`分支。
 
 > [!NOTE]
 > <strong>为什么未适配`fsdp_plan.cpu_offload`</strong>：该分支的参数/梯度/优化器状态在<strong>计算过程中几乎不使用HBM</strong>，其计算基本都在本地DRAM上完成。远端DRAM（Memfabric）提供的是D2G/G2D数据搬运能力，并不能承载本地CPU计算，因此该分支天然无法迁移到远端内存池，故保持其原有本地DRAM路径不变。
 
 ### 新旧分配模型对比
 
-接入Memfabric前，激活值与优化器各自维护一个<strong>独立</strong>的卸载store：激活值用pool 0、优化器用pool 1，各自按需向远端扩展自己的窗口。这种“一业务一池、按需扩展”的模型会造成大量2M对齐碎片，且内存申请分散、复用性差。
+接入Memfabric前，激活值与优化器各自维护一个<strong>独立</strong>的卸载store：激活值用pool 0、优化器用pool 1，各自按需向远端扩展自己的窗口。这种“一业务一池、按需扩展”的模型会造成大量2MB对齐碎片，且内存申请分散、复用性差。
 
 接入后重构为<strong>“共享单池 + 窗口切分”</strong>的内存分配模型：
 
-- 每个训练rank只创建一个共享的ralloc内存池（`pool_id = 0`），所有业务复用同一个池句柄；
-- 训练前一次性<strong>预留一整块per-rank连续窗口</strong>，容积为`total_alloc_size // LOCAL_WORLD_SIZE`；
+- 每个训练rank只创建一个共享的ralloc内存池（`pool_id = 0`），所有业务复用同一个池句柄。
+- 训练前一次性<strong>预留一整块per-rank连续窗口</strong>，容积为`total_alloc_size // LOCAL_WORLD_SIZE`。
 - 各业务（activation / optimizer）再从该窗口内按region布局<strong>切出各自的子窗口</strong>，由`RemoteStore`提供底层窗口原语，再由高层后端暴露给业务。
 
 ### 强封装的分层接口
 
 新版`memfabric_adapter`在底层`RemoteStore`之上增加了<strong>面向业务的高层后端</strong>，使特性代码不再直接接触任何远端内存细节：
 
-- `ActivationBackend`：激活值远端卸载后端；
-- `OptimizerStateBackend`：优化器状态远端卸载后端；
+- `ActivationBackend`：激活值远端卸载后端。
+- `OptimizerStateBackend`：优化器状态远端卸载后端。
 - 二者分别由`get_activation_backend()` / `get_optimizer_backend()`从共享窗口Owner切出对应region的`RemoteStore`后构造。
 
 这些后端<strong>自行负责全部远端细节</strong>：持久块的按key惰性分配与复用、异步拷贝的提交与stream排序、HBM端点（MR）的注册/引用计数/释放、源张量storage的存活期。特性代码只负责决定<strong>何时搬运</strong>与<strong>何时可以安全回收</strong>，不再直接操作GVA、`RemoteBlock`、`RegToken`、stream或MR注册表。相应地，`RemoteStore` / `RemoteBlock` / `RegToken`已不再是适配层的对外接口，而是仅在适配层内部使用的实现细节。
@@ -67,8 +67,8 @@
 
    其中`DramWindowPool`完成“占位”：
 
-   - 由`DramPoolConfig.region_offsets(local_world_size)`计算各业务子窗口在窗口内的偏移`(offset, per_rank_size)`；
-   - per-rank窗口大小 = `total_alloc_size // local_world_size`（并对`max_dram_size`做容量校验）；
+   - 由`DramPoolConfig.region_offsets(local_world_size)`计算各业务子窗口在窗口内的偏移`(offset, per_rank_size)`。
+   - per-rank窗口大小 = `total_alloc_size // local_world_size`（并对`max_dram_size`做容量校验）。
    - <strong>只调用一次底层`RallocPool.allocate(window_size)`</strong>预留整块窗口，拿到稳定GVA基址`window_base`；
    - `ralloc.initialize`是全局集体操作，故用`barrier`保证所有rank的窗口在任一rank继续构建前都被放置到位。
 
@@ -89,7 +89,7 @@
 
    - 必须先`set_window(base, nbytes)`指向已预留的子窗口；
    - 每次`alloc_block(nbytes)`从`_window_cursor`处顺序切分，`gva = window_base + offset + cursor`，超限直接报错；
-   - 子块<strong>不再逐块2M对齐</strong>（对齐只在窗口级allocate时发生一次），因此<strong>零碎片</strong>、绝不浪费；
+   - 子块<strong>不再逐块2MB对齐</strong>（对齐只在窗口级allocate时发生一次），因此<strong>零碎片</strong>、绝不浪费；
    - 数据始终按<strong>块（RemoteBlock）的GVA地址</strong>定位搬运，`offload_into` / `load_into` / `load_batch_into`直接做单步D2G/G2D，<strong>零Host中转</strong>。
 
    上述bump分配与块句柄由高层后端在调用`alloc_block`与搬运方法时透明使用，业务代码不再直接持有`RemoteBlock`。
@@ -115,8 +115,8 @@
 异步模式下，每次搬运都以“注册端点 → 入队拷贝 → 排空后释放端点”为一个生命周期，且同一个HBM地址可能被多个业务、多个批次同时引用：
 
 - 每次注册生成一个`RegToken(addr, gva, nbytes, direction, seq)`，`seq`唯一标识同一`(addr, gva)`的重复注册；
-- `RallocPool`维护池级引用计数表：同一地址首次注册时调用`ralloc.register`，后续只增加token；最后一个token释放时才调用`unregister`；
-- 释放时校验token是否仍属于该地址，重复释放或跨store混用会直接报错，避免把仍在使用的端点提前注销；
+- `RallocPool`维护池级引用计数表：同一地址首次注册时调用`ralloc.register`，后续只增加token。最后一个token释放时才调用`unregister`。
+- 释放时校验token是否仍属于该地址，重复释放或跨store混用会直接报错，避免把仍在使用的端点提前注销。
 - 方向切换（同一storage先作G2D目标、再作D2G源）不会重复注册，只把token迁移到新方向，由新方向的释放路径负责最终释放。
 
 以上流程完全封装在`RemoteStore`内部，业务侧只需通过高层后端的`drain_offloads()` / `drain_loads()`在各自边界触发释放；激活值与优化器各自持有<strong>独立的store和方向表</strong>，因此一方排空/释放不会误伤另一方的注册。
@@ -126,7 +126,7 @@
 - <strong>每进程一个共享池</strong>：每个训练进程只创建一个`pool_id = 0`的池句柄，所有业务复用；远端窗口由ralloc世界统一编址，GVA全局可见。
 - <strong>每rank一个独立窗口</strong>：每个训练rank预留自己的per-rank窗口，跨进程互不冲突。
 - <strong>设备绑定</strong>：窗口Owner默认绑定到本进程的NPU设备id（取`LOCAL_RANK`），保证每rank的ralloc会话锚定各自设备；可用`dram_pool.device_id`显式覆盖（`0`表示自动取`LOCAL_RANK`）。
-- <strong>窗口容积</strong>：per-rank窗口 = `total_alloc_size // LOCAL_WORLD_SIZE`（底层`allocate`时再向上2M对齐），且不超过单贡献者容量`max_dram_size`；各region的per-rank子窗口 = `region.size // LOCAL_WORLD_SIZE`后<strong>向下</strong>2M对齐，按配置顺序累加偏移。
+- <strong>窗口容积</strong>：per-rank窗口 = `total_alloc_size // LOCAL_WORLD_SIZE`（底层`allocate`时再向上2MB对齐），且不超过单贡献者容量`max_dram_size`；各region的per-rank子窗口 = `region.size // LOCAL_WORLD_SIZE`后<strong>向下</strong>2MB对齐，按配置顺序累加偏移。
 - <strong>全局集体初始化</strong>：`ralloc.initialize`为进程内全局操作，通过模块级单例与`refcount`保证只初始化/退出一次；`barrier`保证多rank窗口放置有序。
 
 ### 代码结构
@@ -136,7 +136,7 @@
 | 文件 | 职责 |
 |---|---|
 | `config.py` | `DramPoolConfig` / `DramRegionConfig`配置结构，业务region（activation/optimizer）布局、容量校验与偏移计算；<strong>不依赖memfabric导入</strong>，可独立解析 |
-| `__init__.py` | `RallocPool`：对memfabric ralloc SDK的底层封装（`initialize`/`create`/`extend_remote_mem`/同步与异步copy/`mr_acquire`/`mr_release`/释放），含2M对齐、进程级环境refcount、池级MR引用计数；并统一导出高层后端与窗口Owner |
+| `__init__.py` | `RallocPool`：对memfabric ralloc SDK的底层封装（`initialize`/`create`/`extend_remote_mem`/同步与异步copy/`mr_acquire`/`mr_release`/释放），含2MB对齐、进程级环境refcount、池级MR引用计数；并统一导出高层后端与窗口Owner |
 | `remote_store.py` | `RemoteStore` / `RemoteBlock` / `RegToken`：窗口模式下的bump分配、同步或异步搬运、端点token释放；<strong>适配层内部私有</strong>，业务代码不直接引用 |
 | `window_owner.py` | `DramWindowPool` + 单例`init_window_owner` / `get_window_owner`：共享单池窗口的预留与按region切分 |
 | `offload.py` | `ActivationBackend` / `OptimizerStateBackend`：业务级高层后端，封装持久块、异步流排序、端点生命周期与源张量存活；工厂函数`get_activation_backend()` / `get_optimizer_backend()`负责从窗口Owner切出对应region |
@@ -148,17 +148,17 @@
 - <strong>激活值（Swap Activation）</strong>
 
   - 每个swap key惰性申请一个远端块（由`ActivationBackend._block_for`缓存），块在后续迭代中<strong>持久复用</strong>，不在每轮forward重新分配；
-  - 块容量在首次使用时确定：后续batch使张量变大时显式报错（激活shape不应在迭代间增长）；尾批变小时复用同一块的前缀视图；
+  - 块容量在首次使用时确定：后续batch使张量变大时显式报错（激活shape不应在迭代间增长）；尾批变小时复用同一块的前缀视图。
   - `offload(key, tensor)`执行D2G：异步模式下非连续/带偏移视图（如CP切分）先拷入连续staging，staging保留到D2H排空；
   - `reload(key, tensor)` / `prefetch_reload(...)`执行G2D：异步模式下非连续视图回传到连续staging，并把staging作为autograd结果返回，避免向原视图做G2D；
   - `wait_loads_ready()`让计算流等待预取G2D落地；`drain_offloads()`在激活排空后释放D2H端点，`drain_loads()`在反向结束（layer 0）统一释放H2D端点，避免与优化器step复用同一地址时发生端点冲突。
 
 - <strong>优化器状态（Swap Optimizer）</strong>
 
-  - 构造期按`param × state key`各申请一个持久远端块；初始零状态用一次聚合D2G写入，异步时源张量在排空后再释放；
+  - 构造期按`param × state key`各申请一个持久远端块；初始零状态用一次聚合D2G写入，异步时源张量在排空后再释放。
   - `offload_states(pairs)`按块/预取子批聚合D2G，更新后同样按块用一次聚合D2G写回；
   - `load_states(pairs)`先恢复device storage，再用一次聚合G2D批量回装；
-  - 异步D2H的源张量最多保留一个块的时间（下一块提交D2H前先`drain_offloads()`排空上一块）；块尾可通过`release_offload_sources()`提前释放storage、把端点释放延后，再由`drain_loads()`在安全后统一回收；
+  - 异步D2H的源张量最多保留一个块的时间（下一块提交D2H前先`drain_offloads()`排空上一块）；块尾可通过`release_offload_sources()`提前释放storage、把端点释放延后，再由`drain_loads()`在安全后统一回收。
   - backward预取与本地路径共用同一套分块/子批事件调度，只是搬运目标从pinned host换成远端块；
   - 半驻留参数与0-numel分片不申请远端块。
 
@@ -170,7 +170,7 @@
 
 激活值与优化器两个卸载分支均以`backend`参数注入卸载后端：
 
-- <strong>激活值</strong>：`TensorSwapManager` / `SwapTensor`中`backend=None`走原有本地pin_memory路径；`backend`为非空的高层后端（`ActivationBackend`）时，`async_d2h` / `async_h2d`直接调用后端的`offload` / `reload`，特性代码不再持有块句柄或管理端点；
+- <strong>激活值</strong>：`TensorSwapManager` / `SwapTensor`中`backend=None`走原有本地pin_memory路径；`backend`为非空的高层后端（`ActivationBackend`）时，`async_d2h` / `async_h2d`直接调用后端的`offload` / `reload`，特性代码不再持有块句柄或管理端点。
 - <strong>优化器</strong>：`SwapOptimizerOperate`中`backend=None`保持原有本地pin_memory；非空（`OptimizerStateBackend`）时state直接落远端块，并经由`offload_states` / `load_states`做聚合批量搬运。
 
 `backend`参数化意味着将来新增卸载对象时，只需实现一个对应的后端类（自行管理持久块、流与端点生命周期），并在特性代码中调用它的高层方法，即可复用远端内存池，无需改动`RemoteStore` / `RallocPool`等底层适配。异步后端要求业务通过`set_streams()`把D2H/H2D流绑定到后端，并在合适的边界调用`drain_offloads()` / `drain_loads()` / `release_offload_sources()`。注意两个后端的`set_streams`参数顺序不同：`ActivationBackend.set_streams(d2h_stream, h2d_stream)`，`OptimizerStateBackend.set_streams(h2d_stream, d2h_stream)`。
@@ -232,7 +232,7 @@ optimizer:
 | `dram_pool.device_id` | 池绑定的逻辑设备号，`0`（默认）表示自动取本进程`LOCAL_RANK` |
 | `dram_pool.max_dram_size` | 单个contributor提供的DRAM容量（也是单rank可预留的最大窗口），必须大于等于per-rank窗口 |
 | `dram_pool.total_alloc_size` | 所有训练rank的DRAM池总量，各rank均分为`total_alloc_size // LOCAL_WORLD_SIZE` |
-| `dram_pool.region.*` | 按业务切分子窗口，key仅为`activation` / `optimizer`，`size`为世界总量；per-rank子窗口按`size // LOCAL_WORLD_SIZE`向下2M对齐 |
+| `dram_pool.region.*` | 按业务切分子窗口，key仅为`activation` / `optimizer`，`size`为世界总量；per-rank子窗口按`size // LOCAL_WORLD_SIZE`向下2MB对齐 |
 | `dram_pool.data_op_type` | 数据操作类型：`HOST_RDMA` / `HOST_TCP` / `HOST_URMA` / `HOST_SHM` / `SDMA` / `DEVICE_RDMA` |
 | `dram_pool.nic` | `DEVICE_RDMA`需要的设备NIC端口，`tcp://<ip>:<port>` |
 | `dram_pool.enable_56bits_gva` | 大地址空间开关（总地址空间`>32TB`时置`true`）；`HOST_URMA`必须为`true` |
@@ -245,7 +245,7 @@ optimizer:
 ### 配置约束
 
 - `dram_pool.enabled=true`时必须设`backend='bigmemory'`，且必须有一个业务开启bigmemory卸载；反之，池未开启时任何业务都不得请求`bigmemory`后端（否则报错）。
-- `max_dram_size` / `total_alloc_size` / `max_hbm_size` / 各`region.*.size`必须<strong>2M对齐</strong>。
+- `max_dram_size` / `total_alloc_size` / `max_hbm_size` / 各`region.*.size`必须<strong>2MB对齐</strong>。
 - `sum(region.*.size)`必须`<= total_alloc_size`；小于时会告警，差额部分的窗口不会被业务使用。
 - per-rank窗口`total_alloc_size // LOCAL_WORLD_SIZE`必须`<= max_dram_size`。
 - `region`的key仅支持`activation`与`optimizer`。
@@ -264,8 +264,8 @@ optimizer:
 - 远端搬运（D2G/G2D）相比本地`pin_memory`引入额外的网络/内存带宽开销，需确保与计算有效重叠，否则可能降低吞吐。优先保持`async_copy=true`，让搬运与计算/反向重叠。
 - 异步路径下，源张量必须活到对应stream排空；后端已通过“保留源张量 + `record_stream` + 延迟释放端点”保证安全，自定义接入时不要提前`resize_`/释放源storage。
 - 远端块是<strong>持久块</strong>：激活值按swap key、优化器按`param × state key`复用，窗口在训练期间不会被归还。窗口耗尽会显式报错，需增大对应`region.*.size`或减少参与交换的模块/参数。
-- `region.*.size`是<strong>世界总量</strong>，不是单rank容量；单rank实际可用子窗口是它除以`LOCAL_WORLD_SIZE`后再向下2M对齐。
-- 每rank窗口的容积受单贡献者`max_dram_size`约束，per-rank预留量不能超过它。
+- `region.*.size`是<strong>世界总量</strong>，不是单rank容量；单rank实际可用子窗口是它除以`LOCAL_WORLD_SIZE`后再向下2MB对齐。
+- 每rank窗口的容积受单个contributor`max_dram_size`约束，per-rank预留量不能超过它。
 - 需保证Memfabric`server`/`daemon`侧的`store_url`、`world_size`、`data_op_type`、`rpc_port_base`等与本配置一致，否则`ralloc.initialize`/申请可能失败。
 - 未开启bigmemory的业务分支（`backend`保持`local`）自动回退到原有本地`pin_memory`卸载路径，行为保持不变。
 - 同一进程内所有业务共享一个池：不要单独关闭某个业务的store来释放池，池由`DramWindowPool`统一释放。

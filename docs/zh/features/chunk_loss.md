@@ -18,11 +18,11 @@ memory:
   chunk_loss_size: 512   # 每块处理的token数
 ```
 
-`chunk_loss_size` 是每块的序列 token 数，必须为正整数。字段校验在`FSDPTurboConfig.__post_init__`的`validate_chunk_loss_config`；chunk loss不能与head/root的recompute/swap_activation钩子叠加（启动时报错）。开启后模型前向按块计算lm_head与交叉熵，`logits=None`。
+`chunk_loss_size` 是每块的序列token数，必须为正整数，建议不超过4096，默认值为512。字段校验在`FSDPTurboConfig.__post_init__`的`validate_chunk_loss_config`中；chunk loss不能与head/root的recompute/swap_activation钩子叠加（启动时报错）。开启后模型前向按块计算lm_head与交叉熵，`logits=None`。
 
 ## 与上下文并行（CP）的关系
 
-Qwen3.8和Kimi K3的Chunk Loss均支持与CP组合。Kimi K3上超长序列（100k+）下推荐同时开启。CP前向（`fsdp_turbo/models/kimi/kimi_k3/kimi_k3_cp.py`）检测到
+Qwen3.8和Kimi K3的Chunk Loss均支持与CP组合。Kimi K3在超长序列（100k+）下推荐同时开启。CP前向（`fsdp_turbo/models/kimi/kimi_k3/kimi_k3_cp.py`）检测到
 `memory.chunk_loss`后走`cp_chunk_lm_loss`（`fsdp_turbo/distributed/context_parallel/loss.py`）：
 
 GLM-5.2的原生KV-AllGather在模型内完成label对齐，允许与`memory.chunk_loss`组合使用。

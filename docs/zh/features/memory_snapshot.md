@@ -30,7 +30,7 @@ run:
 | `dump_ranks` | 记录与落盘的全局 rank 列表；`null`缺省时全部 rank。显式空列表表示不落盘。未选中的 rank 无任何采集开销 |
 | `stacks` | 分配栈记录范围：`all`或`python` |
 | `max_entries` | 分配器历史条数上限；`null`表示不限。长跑建议配合采集窗口或显式调小 |
-| `mem_info` | 每步打印一行显存统计（当前/本步峰值/累计峰值 allocated 与 reserved，单位 GiB；每步开始重置峰值统计），独立于`enable`，可用于只做统计不开快照 |
+| `mem_info` | 每步打印一行显存统计（当前/本步峰值/累计峰值 allocated 与 reserved，单位GB；每步开始重置峰值统计），独立于`enable`，可用于只做统计不开快照 |
 
 例如`start_step: 1, end_step: 2`：记录第 1~2 步的分配器历史，在第 2 步结束于`dump_ranks`指定的 rank 上落盘**一份**快照后停止记录。
 
@@ -53,7 +53,7 @@ python tools/analyze_memory_snapshot.py 'memory_snapshot/rank*_error_*.pkl'
 
 ## OOM 陷阱（环境变量控制）
 
-除按窗口采集外，还提供"静默记录、只在真 OOM 时落档"的陷阱模式，通过环境变量控制（不在 YAML 配置内）：
+除按窗口采集外，还提供“静默记录、只在真OOM时落档”的陷阱模式，通过环境变量控制（不在 YAML 配置内）：
 
 | 环境变量 | 取值 | 说明 |
 |---|---|---|
