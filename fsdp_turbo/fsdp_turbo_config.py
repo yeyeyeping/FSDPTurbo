@@ -544,6 +544,7 @@ class SwapActivationPlanConfig:
     """
 
     apply_modules: List[str] = None
+    impl: Literal["legacy", "stash"] = "legacy"
 
 
 @dataclass
@@ -1459,15 +1460,30 @@ class FSDPTurboConfig:
                 raise ValueError("module_patches replacement must be callable or a dotted callable path.")
 
     def validate_swap_config(self) -> None:
-        """Normalize the swap plan and validate its CPU arena settings."""
+        """Normalize and validate the shared swap resources."""
         if isinstance(self.memory.swap_plan, dict):
             # Direct callers can pass a dict despite the normalized field type.
             self.memory.swap_plan = SwapPlanConfig(**self.memory.swap_plan)  # pylint: disable=not-a-mapping
-        swap_plan = self.memory.swap_plan
-        if swap_plan.cpu_arena_slab_size_mb is not None and swap_plan.cpu_arena_slab_size_mb <= 0:
-            raise ValueError("swap_plan.cpu_arena_slab_size_mb must be positive or null")
-        if swap_plan.cpu_arena_pool_policy not in ("all", "standard", "none"):
-            raise ValueError("swap_plan.cpu_arena_pool_policy must be all, standard or none")
+        plan = self.memory.swap_plan
+        if not isinstance(plan, SwapPlanConfig):
+            raise ValueError("memory.swap_plan must be a SwapPlanConfig.")
+        for name in ("capacity_mb", "keep_rate", "cpu_arena_slab_size_mb"):
+            value = getattr(plan, name)
+            if name == "cpu_arena_slab_size_mb" and value is None:
+                continue
+            if type(value) not in (int, float) or not math.isfinite(value):
+                raise ValueError(f"memory.swap_plan.{name} must be a finite number.")
+        if not 0.0 <= plan.keep_rate <= 1.0:
+            raise ValueError("memory.swap_plan.keep_rate must be in [0, 1].")
+        if plan.eviction_policy not in ("fifo", "belady", "size_order"):
+            raise ValueError("memory.swap_plan.eviction_policy must be 'fifo', 'belady', or 'size_order'.")
+        if plan.cpu_arena_slab_size_mb is not None and plan.cpu_arena_slab_size_mb <= 0:
+            raise ValueError("memory.swap_plan.cpu_arena_slab_size_mb must be positive or null.")
+        if plan.cpu_arena_pool_policy not in ("all", "standard", "none"):
+            raise ValueError("memory.swap_plan.cpu_arena_pool_policy must be 'all', 'standard' or 'none'.")
+        for name in ("pin_memory", "enable_prefetch"):
+            if not isinstance(getattr(plan, name), bool):
+                raise ValueError(f"memory.swap_plan.{name} must be a boolean.")
 
     def validate_recompute_config(self) -> None:
         """Normalize legacy lists and structured non-reentrant replay plans."""
@@ -1547,26 +1563,29 @@ class FSDPTurboConfig:
                 "chunk_batch_plan must specify chunk_arg_indexes or chunk_kwarg_names when chunk_batch is enabled."
             )
 
-    def validate_swap_activation_config(self):
+    def validate_swap_activation_config(self) -> None:
         """Normalize and validate swap-activation configuration.
 
         When the feature is off, ensure the plan is None so downstream code can
         treat a non-None plan as an enabled signal. When on, require a non-empty
         apply_modules list — matching no module would silently disable swap.
         """
+        if not isinstance(self.memory.swap_activation, bool):
+            raise ValueError("memory.swap_activation must be a boolean.")
         if not self.memory.swap_activation:
             self.memory.swap_activation_plan = None
             return
-        self.memory.swap_activation_plan = (
-            SwapActivationPlanConfig() if self.memory.swap_activation_plan is None else self.memory.swap_activation_plan
-        )
-        self.memory.swap_activation_plan.apply_modules = (
-            []
-            if self.memory.swap_activation_plan.apply_modules is None
-            else self.memory.swap_activation_plan.apply_modules
-        )
-        if not self.memory.swap_activation_plan.apply_modules:
+        activation_plan = self.memory.swap_activation_plan
+        if activation_plan is None or not activation_plan.apply_modules:
             raise ValueError("swap_activation_plan.apply_modules must not be empty when swap_activation is enabled.")
+        if not isinstance(activation_plan.apply_modules, list) or any(
+            not isinstance(pattern, str) or not pattern for pattern in activation_plan.apply_modules
+        ):
+            raise ValueError("swap_activation_plan.apply_modules must be a list of non-empty strings.")
+        if activation_plan.impl not in ("legacy", "stash"):
+            raise ValueError("swap_activation_plan.impl must be 'legacy' or 'stash'.")
+        if activation_plan.impl == "stash" and self.memory.swap_backend != "local":
+            raise ValueError("swap_activation_plan.impl='stash' requires memory.swap_backend='local'.")
 
     def validate_quantization_config(self) -> None:
         """Finalize quantization defaults and supported parallel combinations."""

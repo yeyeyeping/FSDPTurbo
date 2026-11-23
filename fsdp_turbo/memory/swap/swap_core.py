@@ -14,7 +14,7 @@
 """HBM<->DDR asynchronous swap in/out foundation (SwapCore).
 
 - SwapHandle: per-tensor HBM<->DDR lifecycle state machine with async copy support
-- SwapCache:  SwapHandle collection management, FIFO/Belady eviction + capacity
+- SwapCache:  SwapHandle collection management, FIFO/Belady/size-order eviction + capacity
   limits (hard capacity + soft limit) + hit/prefetch statistics
 
 Execution model: a single async path. Every copy is issued on the swap
@@ -45,10 +45,15 @@ import torch
 from dataclasses import dataclass
 from enum import Enum, auto
 from typing import TYPE_CHECKING, Optional, List
+from weakref import WeakValueDictionary
+
+from torch.multiprocessing.reductions import StorageWeakRef
 
 from .slab_arena import SlabArena, TensorBuffer
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from .quantizer import PayloadQuantizer
 
 
@@ -366,13 +371,28 @@ class SwapHandle:
         return tensor, delta
 
 
+@dataclass
+class SharedSwapHandle:
+    """Shared unquantized value, retained by consumers rather than the cache index.
+
+    Restore only through the cache that created it. All consumers must finish
+    before that cache is cleared; retaining this handle retains its restored tensor.
+    """
+
+    handle: SwapHandle
+    restored: torch.Tensor | None = None
+    ready_event: torch.Event | None = None
+
+
 class SwapCache:
-    """SwapHandle collection management: FIFO/Belady eviction + capacity
+    """SwapHandle collection management: FIFO/Belady/size-order eviction + capacity
     limits (hard capacity + soft limit) + hit/prefetch statistics
 
     Token model: the SwapHandle returned by put is the sole token for pop
     (and the cache key, so tenants need no numbering space).
     handle.id is a process-wide monotonic number for diagnostics.
+    put_shared/restore_shared additionally deduplicate unquantized saved values
+    across consumers, retaining their restored tensor in a SharedSwapHandle.
 
     Capacity semantics (capacity_bytes):
     - None: no capacity management (pass-through, nothing is evicted);
@@ -431,6 +451,7 @@ class SwapCache:
         self._cpu_arena = cpu_arena
         self._eviction_policy = eviction_policy
         self.handles: dict = {}  # insertion-ordered set of live handles (the key IS the entry)
+        self._shared_values: WeakValueDictionary[tuple, SharedSwapHandle] = WeakValueDictionary()
         self.hbm_bytes = 0
         self.ddr_bytes = 0
         # In-flight D2H copies as an insertion-ordered set (dict keys only):
@@ -491,33 +512,27 @@ class SwapCache:
         self._apply(handle.wait())
         self._d2h_in_flight.pop(handle, None)
 
-    def _evict_oldest(self) -> bool:
-        # belady (graph learned): evict the tensor used farthest in the future
-        # (unknown future pop position = "never used again"). Prefetched
-        # tensors are not protected: zero-cost REPLICATED eviction needs none.
-        # Otherwise FIFO (earliest stored).
-        if self._eviction_policy == "belady" and not self._is_first_iter and self._pop_step_for_put_idx:
+    def _evict_candidate(self) -> bool:
+        candidates = (handle for handle in self.handles if handle.can_offload())
+        if self._eviction_policy == "size_order":
+            candidate = max(candidates, key=SwapHandle.bytes, default=None)
+        elif self._eviction_policy == "belady" and not self._is_first_iter and self._pop_step_for_put_idx:
+            # Unknown future use has the lowest retention priority.
             candidate = None
             farthest = -1.0
-            for handle in self.handles:
-                if not handle.can_offload():
-                    continue
+            for handle in candidates:
                 put_idx = self._handle_to_put_idx.get(handle, -1)
                 step = self._pop_step_for_put_idx.get(put_idx, -1)
                 key = float('inf') if step < 0 else float(step)
                 if key > farthest:
                     farthest = key
                     candidate = handle
-            if candidate is not None:
-                self._evict(candidate)
-                return True
-
-        # Fallback: FIFO (dict insertion order = earliest stored)
-        for handle in self.handles:
-            if handle.can_offload():
-                self._evict(handle)
-                return True
-        return False
+        else:
+            candidate = next(candidates, None)
+        if candidate is None:
+            return False
+        self._evict(candidate)
+        return True
 
     def _evict(self, handle: SwapHandle) -> None:
         # REPLICATED handles evict copy-free (the slot image is still valid);
@@ -543,7 +558,7 @@ class SwapCache:
         maximizing async D2H overlap.
         """
         while self._projected_hbm_bytes() > self.soft_limit_bytes:
-            if self._evict_oldest():
+            if self._evict_candidate():
                 continue
             # Nothing evictable; wait for in-flight copies to lower the projection.
             if self._d2h_in_flight:
@@ -561,10 +576,85 @@ class SwapCache:
                 self._wait_oldest_d2h()
                 continue
             # Nothing in flight; only option is evict, then wait the copy.
-            if not self._evict_oldest():
+            if not self._evict_candidate():
                 break
             if self._d2h_in_flight:
                 self._wait_oldest_d2h()
+
+    def put_shared(self, tensor: torch.Tensor) -> SharedSwapHandle:
+        """Save an unquantized tensor, sharing identical storage/layout/version saves.
+
+        Consumers own the returned handle; the deduplication index is weak.
+        Source storage must remain immutable until all consumers finish, even
+        after D2H completes. The saved value is detached from the autograd graph.
+        """
+        # StorageWeakRef identifies the allocation without retaining its data
+        # or confusing a subsequently reused address with this storage.
+        key = (
+            StorageWeakRef(tensor.untyped_storage()),
+            tensor.device,
+            tensor.dtype,
+            tensor.storage_offset(),
+            tuple(tensor.shape),
+            tensor.stride(),
+            tensor._version,
+            tensor.is_conj(),
+            tensor.is_neg(),
+        )
+        saved = self._shared_values.get(key)
+        if saved is None:
+            saved = SharedSwapHandle(self.put(tensor.detach()))
+            self._shared_values[key] = saved
+        return saved
+
+    def restore_shared(
+        self,
+        saved: SharedSwapHandle,
+        *,
+        register_consumer: Callable[[SharedSwapHandle], bool] | None = None,
+    ) -> torch.Tensor:
+        """Restore a shared value once and order each read on the calling stream.
+
+        Repeated reads return the same tensor, whose lifetime belongs to the
+        consumers and is outside cache capacity accounting. Raises RuntimeError
+        if this cache was cleared before restoration. Do not mutate the result.
+
+        register_consumer may retain saved and return True to manage this read's
+        lifetime: call finish_shared_consumer with an event after its final use,
+        before releasing saved, including on failure. Otherwise record_stream
+        protects the read. Original-storage returns always use record_stream
+        because their allocation stream is unknown.
+        """
+        if saved.restored is None:
+            if saved.handle.state() is SwapState.HBM_ONLY:
+                # No DMA event orders this path after the producer's writes.
+                saved.handle._put_event.wait()
+            saved.restored = self.pop(saved.handle)
+            if saved.restored is None:
+                raise RuntimeError("SwapCache: shared tensor was cleared before restoration")
+        tensor = saved.restored
+        if tensor.device.type != "cpu":
+            if saved.ready_event is None:
+                # pop orders the load on the first consumer stream.
+                saved.ready_event = torch.accelerator.Event()
+                saved.ready_event.record()
+            else:
+                saved.ready_event.wait()
+            managed = register_consumer is not None and register_consumer(saved)
+            if not managed or not saved.handle._h2d_issued:
+                tensor.record_stream(torch.accelerator.current_stream())
+        return tensor
+
+    def finish_shared_consumer(self, saved: SharedSwapHandle, done_event: torch.Event) -> None:
+        """Order reuse of an H2D landing after a managed consumer's final read.
+
+        Record done_event after all reads on the current consumer stream and
+        retain saved until this call returns. The wait is device-side; repeated
+        consumers must each report completion. Original storage needs no extra
+        wait here since restore_shared already called record_stream for it.
+        """
+        if saved.handle._h2d_issued and saved.handle._put_stream != torch.accelerator.current_stream():
+            saved.handle._put_stream.wait_event(done_event)
 
     def put(self, tensor: torch.Tensor, quantizer: Optional[PayloadQuantizer] = None) -> SwapHandle:
         """Cache a payload, optionally quantizing on the calling stream without RNG or autograd.
@@ -686,11 +776,18 @@ class SwapCache:
             self._iter_stats[k] = 0
 
     def clear(self) -> None:
-        """end_iteration() + release all handles; keeps _transitions for reuse."""
+        """End the iteration and invalidate all handles; keep learned transitions.
+
+        Call only after all consumers finish, including shared restored values.
+        """
         self.end_iteration()
         for handle in self.handles:
             handle.clear()
         self.handles.clear()
+        for saved in self._shared_values.values():
+            saved.restored = None
+            saved.ready_event = None
+        self._shared_values.clear()
         self._d2h_in_flight.clear()
         self.hbm_bytes = 0
         self.ddr_bytes = 0

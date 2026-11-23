@@ -13,10 +13,13 @@ device.
 """
 
 import contextlib
+from collections import OrderedDict
+import weakref
 
 import torch
 
-from fsdp_turbo.memory.swap.swap_core import SwapHandle, SwapState
+from fsdp_turbo.memory.swap.slab_arena import SlabArena
+from fsdp_turbo.memory.swap.swap_core import SwapCache, SwapHandle, SwapState
 
 
 class _SpyEvent:
@@ -28,12 +31,21 @@ class _SpyEvent:
         self._state = state
         self.recorded_on = None
         self.wait_calls = []
+        self.synchronize_calls = 0
+        self.completed = False
 
     def record(self):
         self.recorded_on = self._state['cur']
 
     def wait(self):
         self.wait_calls.append(self._state['cur'])
+
+    def query(self):
+        return self.completed
+
+    def synchronize(self):
+        self.synchronize_calls += 1
+        self.completed = True
 
 
 class _SpyStream:
@@ -226,3 +238,166 @@ def test_consume_d2h_in_progress_settles_both_and_accounts(monkeypatch):
     assert handle._d2h_event.wait_calls == [consume, put_stream]
     assert handle.state() is SwapState.EMPTY
     assert (delta.hbm, delta.ddr) == (-64, -64)  # float32 zeros(16) = 64 B
+
+
+def _shared_cache(monkeypatch, capacity_bytes=0, **kwargs):
+    state = _patch_stream_layer(monkeypatch)
+    monkeypatch.setattr(torch.accelerator, 'is_available', lambda: True)
+    stream = _SpyStream('swap')
+    cache = SwapCache(
+        capacity_bytes=capacity_bytes,
+        h2d_stream=stream,
+        d2h_stream=stream,
+        cpu_arena=SlabArena.on_demand(pin_memory=False),
+        enable_prefetch=False,
+        **kwargs,
+    )
+    return cache, state
+
+
+def test_size_order_evicts_largest_payload_before_older_small_values(monkeypatch):
+    cache, _ = _shared_cache(monkeypatch, capacity_bytes=64, soft_limit_bytes=64, eviction_policy='size_order')
+    sources = [torch.arange(4.0), torch.arange(4.0), torch.arange(16.0)]
+    saved = [cache.put_shared(source) for source in sources]
+    assert [value.handle.state() for value in saved] == [SwapState.HBM_ONLY, SwapState.HBM_ONLY, SwapState.DDR_ONLY]
+    assert (cache.hbm_bytes, cache.ddr_bytes) == (32, 64)
+    for source, value in zip(sources, saved):
+        torch.testing.assert_close(cache.restore_shared(value), source)
+    assert (cache.hbm_bytes, cache.ddr_bytes) == (0, 0)
+
+
+def test_stash_size_changes_preserve_put_positions_and_prefetch(monkeypatch):
+    from fsdp_turbo.memory.act_stash import act_stash
+
+    cache, _ = _shared_cache(monkeypatch, capacity_bytes=64, eviction_policy='size_order')
+    cache.enable_prefetch = True
+    monkeypatch.setattr(act_stash, '_stashable', lambda tensor: True)
+    hooks = act_stash.ActStashHooks(cache)
+    for iteration, sizes in enumerate([(7, 9, 12), (9, 7, 12)]):
+        sources = [torch.arange(float(size)) for size in sizes]
+        saved = [hooks._pack(source) for source in sources]
+        assert all(value.handle in cache.handles for value in saved)
+        for source, value in reversed(list(zip(sources, saved))):
+            torch.testing.assert_close(hooks._unpack(value), source)
+        assert cache._iter_stats['put_cnt'] == cache._iter_stats['pop_cnt'] == 3
+        assert cache._iter_stats['prefetch_skip_unknown'] == 0
+        assert cache._iter_stats['prefetch_issued'] == (0 if iteration == 0 else 2)
+        assert (cache.hbm_bytes, cache.ddr_bytes) == (0, 0)
+        cache.clear()
+        assert cache._transitions == [2, 1, 0]
+
+
+def test_shared_restore_orders_each_consumer_stream(monkeypatch):
+    state = _patch_stream_layer(monkeypatch)
+    monkeypatch.setattr(torch.accelerator, 'is_available', lambda: True)
+    recorded_streams = []
+    monkeypatch.setattr(torch.Tensor, 'record_stream', lambda tensor, stream: recorded_streams.append(stream))
+    cache = SwapCache(h2d_stream=_SpyStream('swap'), cpu_arena=_FakeArena())
+    saved = cache.put_shared(torch.empty(8, device='meta'))
+    first = _SpyStream('first-consumer')
+    second = _SpyStream('second-consumer')
+    state['cur'] = first
+    restored = cache.restore_shared(saved)
+    state['cur'] = second
+    assert cache.restore_shared(saved) is restored
+    assert saved.handle._put_event.wait_calls == [first]
+    assert saved.ready_event.recorded_on is first
+    assert saved.ready_event.wait_calls == [second]
+    assert recorded_streams == [first, second]
+    assert cache._iter_stats['pop_cnt'] == 1
+
+
+def test_independent_stash_hooks_share_cache_saved_values(monkeypatch):
+    from fsdp_turbo.memory.act_stash import act_stash
+
+    cache, _ = _shared_cache(monkeypatch)
+    monkeypatch.setattr(act_stash, '_stashable', lambda tensor: True)
+    source = torch.randn(8, requires_grad=True)
+    reference = source.detach().clone().requires_grad_()
+    with act_stash.ActStashHooks(cache):
+        squared = source.square()
+    with act_stash.ActStashHooks(cache):
+        cubed = source.pow(3)
+    assert cache._iter_stats['put_cnt'] == 1
+    loss = (squared + cubed).sum()
+    for retain_graph in (True, False):
+        loss.backward(retain_graph=retain_graph)
+        (reference.square() + reference.pow(3)).sum().backward()
+    torch.testing.assert_close(source.grad, reference.grad)
+    assert cache._iter_stats['pop_cnt'] == 1
+
+
+def _device_shared_cache(monkeypatch, capacity_bytes=0):
+    state = _patch_stream_layer(monkeypatch)
+    monkeypatch.setattr(torch.accelerator, 'is_available', lambda: True)
+    recorded_streams = []
+    monkeypatch.setattr(torch.Tensor, 'record_stream', lambda tensor, stream: recorded_streams.append(stream))
+
+    def prepare_landing(buf):
+        buf.landing_allocated_on = state['cur']
+        return torch.empty(16, device='meta')
+
+    monkeypatch.setattr(_FakeBuf, 'prepare_landing', prepare_landing)
+    cache = SwapCache(
+        capacity_bytes=capacity_bytes,
+        h2d_stream=_SpyStream('swap'),
+        cpu_arena=_FakeArena(state),
+        enable_prefetch=False,
+    )
+    return cache, state, recorded_streams
+
+
+class _SpyNode:
+    def __init__(self):
+        self.metadata = {}
+        self.hooks = OrderedDict()
+
+    def register_hook(self, hook):
+        handle = torch.utils.hooks.RemovableHandle(self.hooks)
+        self.hooks[handle.id] = hook
+        return handle
+
+    def finish(self):
+        for hook in list(self.hooks.values()):
+            hook()
+
+
+def test_one_stash_node_tracks_each_consumer_stream(monkeypatch):
+    from fsdp_turbo.memory.act_stash.act_stash import ActStashHooks
+
+    cache, state, recorded_streams = _device_shared_cache(monkeypatch)
+    allocation_stream = state['cur']
+    saved = cache.put_shared(torch.empty(16, device='meta'))
+    node = _SpyNode()
+    monkeypatch.setattr(torch._C, '_current_autograd_node', lambda: node)
+    hooks = ActStashHooks(cache)
+    consumers = [_SpyStream('first-consumer'), _SpyStream('second-consumer')]
+    for stream in consumers:
+        state['cur'] = stream
+        restored = hooks._unpack(saved)
+    restored_ref = weakref.ref(restored)
+    del saved, restored
+    state['cur'] = _SpyStream('post-hook')
+    node.finish()
+    assert not recorded_streams
+    assert [event.recorded_on for event in allocation_stream.wait_event_calls] == consumers
+    assert restored_ref() is None
+    assert not node.metadata
+
+
+def test_real_autograd_nodes_report_each_retained_graph_read(monkeypatch):
+    from fsdp_turbo.memory.act_stash.act_stash import ActStashHooks
+
+    cache, state, recorded_streams = _device_shared_cache(monkeypatch)
+    allocation_stream = state['cur']
+    hooks = ActStashHooks(cache)
+    source = torch.empty(16, device='meta', requires_grad=True)
+    with torch.autograd.graph.saved_tensors_hooks(cache.put_shared, hooks._unpack):
+        loss = (source.square() + source.pow(3)).sum()
+    state['cur'] = _SpyStream('backward')
+    loss.backward(retain_graph=True)
+    assert len(allocation_stream.wait_event_calls) == 2
+    loss.backward()
+    assert len(allocation_stream.wait_event_calls) == 4
+    assert not recorded_streams
+    assert cache._iter_stats['put_cnt'] == cache._iter_stats['pop_cnt'] == 1

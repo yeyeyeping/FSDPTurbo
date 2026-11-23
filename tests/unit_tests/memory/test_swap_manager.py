@@ -1,11 +1,16 @@
-"""Pure-CPU tests for SwapPlanConfig validation and SwapManager's device-free
+"""Pure-CPU tests for swap configuration validation and SwapManager's device-free
 surface. SwapManager.get_cache() is deliberately NOT exercised here: cache
 construction fast-fails without a usable device.
 """
 
 import pytest
 
+from fsdp_turbo.fsdp_turbo_config import FSDPTurboConfig, MemoryConfig
 from fsdp_turbo.memory.swap.swap_manager import SwapManager, SwapPlanConfig
+
+
+def _validated_plan(**kwargs):
+    return FSDPTurboConfig(memory=MemoryConfig(swap_plan=kwargs)).memory.swap_plan
 
 
 class TestSwapPlanConfigDefaults:
@@ -21,24 +26,34 @@ class TestSwapPlanConfigDefaults:
 
 
 class TestSwapPlanConfigValidation:
+    @pytest.mark.parametrize('name,value', [('keep_rate', 1.5), ('eviction_policy', 'lru')])
+    def test_top_level_validates_preconstructed_plan(self, name, value):
+        plan = SwapPlanConfig()
+        setattr(plan, name, value)
+        with pytest.raises(ValueError, match=name):
+            FSDPTurboConfig(memory=MemoryConfig(swap_plan=plan))
+
     @pytest.mark.parametrize("bad_rate", [-0.1, 1.5])
     def test_keep_rate_out_of_range_raises(self, bad_rate):
         with pytest.raises(ValueError, match="keep_rate"):
-            SwapPlanConfig(keep_rate=bad_rate)
+            _validated_plan(keep_rate=bad_rate)
 
     @pytest.mark.parametrize("boundary", [0.0, 1.0])
     def test_keep_rate_boundaries_ok(self, boundary):
-        assert SwapPlanConfig(keep_rate=boundary).keep_rate == boundary
+        assert _validated_plan(keep_rate=boundary).keep_rate == boundary
 
     def test_eviction_policy_lru_rejected(self):
         with pytest.raises(ValueError, match="eviction_policy"):
-            SwapPlanConfig(eviction_policy="lru")
+            _validated_plan(eviction_policy="lru")
 
     def test_eviction_policy_belady_ok(self):
-        assert SwapPlanConfig(eviction_policy="belady").eviction_policy == "belady"
+        assert _validated_plan(eviction_policy="belady").eviction_policy == "belady"
 
     def test_eviction_policy_fifo_ok(self):
-        assert SwapPlanConfig(eviction_policy="fifo").eviction_policy == "fifo"
+        assert _validated_plan(eviction_policy="fifo").eviction_policy == "fifo"
+
+    def test_eviction_policy_size_order_ok(self):
+        assert _validated_plan(eviction_policy="size_order").eviction_policy == "size_order"
 
 
 class TestSwapManagerWithoutDevice:

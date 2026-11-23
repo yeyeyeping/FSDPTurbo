@@ -108,6 +108,10 @@ CPU Offload 开启时本地参数在 CPU 物化，否则在当前加速器物化
 
 `fsdp_implementation: native`使用PyTorch原生FSDP2；`fsdp_implementation: custom`使用FSDPTurbo自定义实现，提供更细的通信调度能力。
 
+自定义实现跨通信上下文共享AllGather拷出和梯度归约的完成事件队列，每个队列按最多2项在途操作限制host提交；达到上限时，host等待较早操作完成再提交下一项。AllGather队列跟踪已发起的拷出消费者，尚未被消费的参数预取仍由预取深度控制；归约队列覆盖ReduceScatter、可选AllReduce及后续除法和类型转换。该限制减少通信缓冲区积压，不构成模型总显存的硬上限。
+
+队列复用`fsdp_turbo.utils.inflight.InflightQueue`，同时服务于激活恢复预算。限流先查询事件，仅在仍有未完成操作且达到上限时同步host；单纯的`event.wait()`只建立设备执行依赖，无法阻止CPU继续提交，不能替代这里的提交限流。
+
 ## 断点续训
 
 通过`checkpoint`配置段控制权重与优化器状态的保存/恢复，详见[断点续训](./checkpoint_resume.md)。

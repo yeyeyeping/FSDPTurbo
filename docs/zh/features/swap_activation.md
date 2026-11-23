@@ -28,6 +28,8 @@ memory:
 | `swap_activation` | 激活值交换总开关 |
 | `swap_backend` | 卸载后端：`local`（默认，pinned CPU 内存）或 `bigmemory`（远端 DRAM 池，需同时配置顶层的 `dram_pool`） |
 | `swap_activation_plan.apply_modules` | 应用交换的模块列表，支持`model.layers.{*}`层级通配符。开启交换时该列表不能为空，否则启动报错 |
+| `swap_activation_plan.impl` | `legacy`使用上述`TensorSwapManager`，默认值为`legacy`；`stash`通过autograd保存张量的钩子接入共享交换缓存 |
+| `swap_plan.eviction_policy` | 共享缓存的驱逐策略：`fifo`（默认）、`belady`或`size_order`；`size_order`优先换出较大的payload，相同大小按保存顺序选择 |
 
 配置后由`FSDPTurbo`初始化流程自动应用，无需额外代码。选择`bigmemory`时，`dram_pool`的连接参数、`region.activation`容量与异步搬运细节见[远端内存池（Memfabric）卸载](./memfabric_remote_pool.md)。
 
@@ -41,6 +43,43 @@ memory:
 - D2H端点在本轮激活排空后释放，H2D端点在反向结束（layer 0）统一释放；激活值与优化器使用各自独立的store和方向表，端点在两者之间不会互相误释放。
 - 每rank的激活子窗口容量为 `region.activation.size // LOCAL_WORLD_SIZE` 后再向下2MB对齐；窗口耗尽会报错并提示增大该值。
 
+## Stash激活交换
+
+`stash`模式仅支持`memory.swap_backend: local`，与`bigmemory`组合会在配置初始化时报错；远端激活卸载请使用`legacy`模式。
+
+`stash`模式与重计算输入交换、算子重放复用同一个`SwapManager`和缓存，资源及驱逐策略统一由`memory.swap_plan`配置，模块范围由`swap_activation_plan.apply_modules`配置。资源配置在初始化时统一校验。
+
+所有满足交换条件的张量均进入缓存，不按大小跳过`put/pop`。使用`swap_plan.eviction_policy: size_order`时，缓存从当前可驱逐的句柄中选择payload字节数最大的一个，继续沿用现有的软阈值、容量限制和异步搬运流程；非连续张量按实际复制窗口计费，量化张量按量化后的payload计费。小张量仍参与容量管理，数量增多时也会被驱逐。该策略不会因张量跨步大小变化而增删保存序号；预取图仍依赖稳定的保存及首次读取顺序，动态控制流或去重关系变化仍可能降低预取效率。
+
+`keep_rate`决定软阈值，为0时每次保存都会立即发起换出，大小优先策略难以产生差异；希望保留小张量时，可设置大于0的保留比例。例如：
+
+```yaml
+memory:
+  swap_activation: true
+  swap_backend: local
+  swap_activation_plan:
+    impl: stash
+    apply_modules: ["model.layers.{*}"]
+  swap_plan:
+    capacity_mb: 1024
+    keep_rate: 0.5
+    eviction_policy: size_order
+```
+
+该策略同样作用于共享缓存中的重计算输入和算子重放payload。容量只覆盖缓存持有的payload，外部引用、量化元数据和已经恢复交给消费者的张量仍不构成模型总显存硬上限。
+
+`SwapCache.put_shared()`按storage、设备、dtype、偏移、形状、步长、版本及共轭/负值标志去重，`restore_shared()`仅在首次读取时恢复张量，后续读取复用恢复结果并等待对应流上的就绪事件。不同ActStashHooks只要使用同一个缓存即可共享保存值。该接口仅用于未量化张量；重计算输入交换也通过ActStashHooks使用共享接口，算子重放继续使用原有的一次性`put/pop`接口。
+
+去重索引使用弱引用，共享句柄由消费者持有，最后一个消费者释放后，恢复张量即可回收。恢复结果不计入缓存容量；ActStashHooks负责排除参数及不支持的张量，并通过反向节点的恢复预算限制已提交但尚未完成的消费者。保留计算图仍会保留恢复张量。
+
+恢复预算使用公共工具`InflightQueue`，与FSDP通信限流共用队列实现。队列先查询完成事件，仅在预算不足时阻塞host等待较早消费者完成；`event.wait()`只约束设备流上的后续执行，不限制CPU继续分配内存和提交任务，因此不能直接代替此处的host同步。数据搬运及内存复用的流依赖仍使用设备侧事件等待。
+
+H2D恢复张量的分配流由缓存掌握。ActStashHooks按反向节点和消费流登记共享句柄，在节点的post-hook中为各消费流记录完成事件，通过`SwapCache.finish_shared_consumer()`让分配流等待该事件，再释放对应引用，避免此路径依赖`record_stream`延迟回收。数据就绪事件仍用于保证各消费者读取前H2D已完成；消费完成事件则保护之后的内存复用，不逐节点阻塞CPU。生命周期跟踪不依赖容量限制，即使容量不设上限也仍然执行。异常导致post-hook未运行时，节点状态回收会在原消费流记录事件并建立相同的释放依赖。
+
+直接返回原storage时，保存流不一定是分配流，因此保留`record_stream`保护。没有活跃反向节点的直接读取也保留该保护；其他使用方只有通过`restore_shared(register_consumer=...)`登记生命周期、在所有读取提交后报告完成事件，并保持共享句柄存活到同步依赖建立后，才能使用H2D事件管理路径。该路径可能减少内存复用的不确定性，但同步位置也会影响计算与搬运重叠，显存和吞吐收益需在目标设备上验证。
+
+`BaseTrainer`在每次优化器更新并清空梯度后调用`FSDPTurbo.on_step_end()`，结束共享缓存的当前迭代。自定义训练循环也须在全部反向计算完成后调用一次该方法；缓存清理会失效共享句柄，保留的计算图不能跨越这个清理边界。
+
 ## 交换重计算边界输入
 
 通过`memory.recompute_plan.swap_inputs`交换`recompute_plan.apply_modules`指定的checkpoint边界输入。配置示例见 [激活重计算](./recompute.md)。
@@ -53,6 +92,7 @@ memory:
 
 ## 注意事项
 
+- 使用`stash`时，在所有保存张量的autograd消费者结束前，不得原地修改源张量或共享其storage的视图；即使D2H搬运已经完成，缓存仍可能返回源storage。
 - 交换会引入PCIe/网络数据搬运开销，需确保计算与搬运能有效重叠，否则可能降低吞吐。
 - 建议仅对激活显存占用大的模块（如decoder层）开启。
 - 可与重计算、CPU Offload等其他内存优化手段组合使用。

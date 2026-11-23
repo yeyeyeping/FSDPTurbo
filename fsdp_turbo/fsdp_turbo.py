@@ -303,8 +303,20 @@ class FSDPTurbo(torch.nn.Module):
             input_context=input_context,
         )
 
-    def apply_swap_activation_modules(self):
+    def apply_swap_activation_modules(self) -> None:
+        """Install the selected activation offload after recompute, before FSDP.
+
+        Stash shares the instance cache with checkpoint inputs and op replay.
+        Legacy keeps its existing implementation.
+        """
         if not self.config.memory.swap_activation:
+            return
+        plan = self.config.memory.swap_activation_plan
+        if plan.impl == "stash":
+            from fsdp_turbo.memory.act_stash.act_stash import apply_act_stash_modules
+
+            cache = self._get_swap_manager().get_cache("actstash")
+            self.model = apply_act_stash_modules(self.model, plan.apply_modules, cache)
             return
         from fsdp_turbo.memory.memfabric_adapter import get_activation_backend
         from fsdp_turbo.memory.swap_activation.swap_activation import (
@@ -318,6 +330,15 @@ class FSDPTurbo(torch.nn.Module):
         self.model = swap_activation_modules(
             self.model, self.config.memory.swap_activation_plan.apply_modules, backend=backend
         )
+
+    def on_step_end(self) -> None:
+        """Release shared swap resources after backwards and optimizer.zero_grad().
+
+        BaseTrainer calls this once per optimizer step. Custom training loops
+        must do the same; retained graphs must not cross this boundary.
+        """
+        if self.swap_manager is not None:
+            self.swap_manager.step_end()
 
     def _capture_tp_info_on_mx_linear(self):
         quantization_plan = self.config.quantization.quantization_plan

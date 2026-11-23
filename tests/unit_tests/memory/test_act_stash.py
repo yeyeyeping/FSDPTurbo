@@ -110,7 +110,7 @@ class TestPackUnpack:
         x_copy = x.clone()
 
         token = hooks._pack(x)
-        assert isinstance(token, SwapHandle)
+        assert isinstance(token.handle, SwapHandle)
         del x  # drop the last strong ref so eviction frees HBM for real
         out = hooks._unpack(token)
         assert torch.equal(out, x_copy)  # D2H/H2D copies are byte-exact
@@ -119,8 +119,10 @@ class TestPackUnpack:
         cache = _make_evicting_cache()
         hooks = ActStashHooks(cache)
         cpu_t = torch.randn(4, 4)
-        assert hooks._pack(cpu_t) is cpu_t
-        assert hooks._unpack(cpu_t) is cpu_t
+        token = hooks._pack(cpu_t)
+        assert token.data_ptr() == cpu_t.data_ptr()
+        assert torch.equal(token, cpu_t)
+        assert hooks._unpack(token) is token
         assert cache._iter_stats['put_cnt'] == 0
 
     def test_unpack_missing_token_raises(self):
@@ -128,8 +130,8 @@ class TestPackUnpack:
         cache = _make_evicting_cache()
         hooks = ActStashHooks(cache)
         token = hooks._pack(torch.randn(4, 4, device=_get_device()))
-        cache.pop(token)  # consume it; the handle leaves the storage
-        with pytest.raises(RuntimeError, match="missing from the swap cache"):
+        cache.pop(token.handle)  # consume it; the handle leaves the storage
+        with pytest.raises(RuntimeError, match="cleared before restoration"):
             hooks._unpack(token)
 
 

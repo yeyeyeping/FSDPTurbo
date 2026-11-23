@@ -323,19 +323,21 @@ class BaseTrainer:
             raise RuntimeError("dataloader is None. Override build_dataloader() to provide a dataloader.")
 
     def _on_optimizer_step(self) -> float:
-        """Clip gradients, step optimizer and scheduler, zero grads.
+        """Clip gradients, step optimizer and scheduler, zero grads, then clean up memory.
 
         Returns the gradient norm before clipping (for monitoring).
-        Override to inject custom logic between clipping and stepping.
+        Override to inject custom logic between clipping and stepping. Overrides
+        must call this method or invoke model.on_step_end() after zero_grad to
+        maintain stash iteration boundaries.
         """
         grad_norm = self._clip_grad_norm()
         self.optimizer.step()
         if self.lr_scheduler is not None:
             self.lr_scheduler.step()
         self.optimizer.zero_grad()
-        swap_manager = getattr(self.model, "swap_manager", None)
-        if swap_manager is not None:
-            swap_manager.step_end()
+        on_step_end = getattr(self.model, "on_step_end", None)
+        if on_step_end is not None:
+            on_step_end()
         return grad_norm
 
     def _on_log_step(

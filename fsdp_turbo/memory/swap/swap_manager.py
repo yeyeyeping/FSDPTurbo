@@ -40,7 +40,8 @@ class SwapPlanConfig:
     owned by the SwapManager. Memory features obtain the shared cache from
     the manager as pure tenants.
 
-    Validation lives in __post_init__, so every construction path is checked.
+    Validation lives in FSDPTurboConfig.__post_init__; standalone users must
+    finalize this plan through that configuration entry point before use.
 
     Execution is always asynchronous (swap stream + event ordering, no host
     block); hosts without a usable device fail fast at cache construction.
@@ -85,18 +86,12 @@ class SwapPlanConfig:
             "help": "Whether arena slabs use pinned (page-locked) memory. False is the escape hatch when host pinned memory is exhausted; non-pinned copies then execute synchronously (torch behavior)."
         },
     )
-    eviction_policy: Literal["fifo", "belady"] = field(
+    eviction_policy: Literal["fifo", "belady", "size_order"] = field(
         default="fifo",
         metadata={
-            "help": "Swap cache eviction policy: 'fifo' or 'belady'. With keep_rate=0 (default) every put evicts everything and the two policies are equivalent; belady matters when keep_rate > 0 (evict the farthest-future use)."
+            "help": "Swap cache eviction policy: 'fifo', 'belady' (farthest-future use), or 'size_order' (largest payload first, FIFO for ties). With keep_rate=0 (default), every put evicts immediately; use keep_rate > 0 to retain candidates for selection. All payloads remain subject to capacity."
         },
     )
-
-    def __post_init__(self):
-        if not (0.0 <= self.keep_rate <= 1.0):
-            raise ValueError(f"keep_rate must be in [0, 1], got {self.keep_rate}")
-        if self.eviction_policy not in ("fifo", "belady"):
-            raise ValueError(f"eviction_policy must be 'fifo' or 'belady', got {self.eviction_policy}")
 
 
 class SwapManager:

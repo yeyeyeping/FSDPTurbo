@@ -18,7 +18,7 @@
 # inherited state such as _all_gather_result and _post_reduce_event.
 # pylint: disable=attribute-defined-outside-init,access-member-before-definition
 import inspect
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch.profiler import record_function
@@ -42,6 +42,11 @@ from fsdp_turbo.distributed.fine_grained_fully_shard.state import (
     AllGatherState,
     ReduceScatterState,
 )
+from fsdp_turbo.utils.inflight import InflightQueue
+from fsdp_turbo.utils.log import print_rank
+
+if TYPE_CHECKING:
+    from torch.distributed.fsdp._fully_shard._fsdp_param_group import FSDPCommContext
 
 
 def _get_foreach_reduce_sig() -> inspect.Signature:
@@ -80,6 +85,16 @@ def _call_foreach_reduce(**kwargs: Any):
     return foreach_reduce(**filtered)
 
 
+def get_inflight_queue(comm_contexts: list["FSDPCommContext"], name: str) -> InflightQueue:
+    """Get or create a shared queue owned by the first communication context."""
+    owner = comm_contexts[0]
+    queue = getattr(owner, name, None)
+    if queue is None:
+        queue = InflightQueue()
+        setattr(owner, name, queue)
+    return queue
+
+
 class FSDPParamGroup(PyTorchFSDPParamGroup):
     """
     FSDPTurbo Extended FSDP Parameter Group
@@ -102,7 +117,18 @@ class FSDPParamGroup(PyTorchFSDPParamGroup):
         if "gradient_divide_factor" in _params and not hasattr(self, "gradient_divide_factor"):
             self.gradient_divide_factor = None
 
-    def wait_for_unshard(self):
+    def unshard(self, async_op: bool = False) -> None:
+        """Admit another all-gather after bounding older copy-out consumers.
+
+        The shared queue covers completed copy-outs across communication
+        contexts; configured prefetches still control not-yet-consumed gathers.
+        """
+        if self._all_gather_result is None and not self.is_unsharded and self.mesh_info.shard_mesh_size > 1:
+            all_gather_queue = get_inflight_queue(self.global_comm_ctx, "inflight_all_gathers")
+            all_gather_queue.wait_for_capacity(max_pending=2)
+        super().unshard(async_op)
+
+    def wait_for_unshard(self) -> None:
         """
         Waits for preceding All-Gather operations to complete before unsharding.
 
@@ -155,6 +181,8 @@ class FSDPParamGroup(PyTorchFSDPParamGroup):
         self._to_unsharded()
         all_gather_copy_out_event = self.device_handle.Event()
         all_gather_copy_out_event.record()
+        all_gather_queue = get_inflight_queue(self.global_comm_ctx, "inflight_all_gathers")
+        all_gather_queue.record(all_gather_copy_out_event, 0)
         if not async_op and self._training_state == TrainingState.FORWARD:
             # Defer free to allow for overlap of this copy-out with next
             # all-gather collective
@@ -165,7 +193,7 @@ class FSDPParamGroup(PyTorchFSDPParamGroup):
             self._wait_all_gather_streams_on_event(all_gather_copy_out_event)
         self._all_gather_result = None  # free unless saved in `all_gather_state`
 
-    def post_backward(self, *unused: Any) -> None:
+    def post_backward(self, *unused: object) -> None:
         """
         Custom post-backward logic for gradient reduction and resharding.
 
@@ -176,7 +204,7 @@ class FSDPParamGroup(PyTorchFSDPParamGroup):
         """
 
         if not compiled_autograd_enabled():
-            logger.debug("%s", self._with_fqn("FSDP::post_backward"))
+            print_rank(logger.debug, self._with_fqn("FSDP::post_backward"))
         self._training_state = TrainingState.POST_BACKWARD
         with record_function(self._with_fqn("FSDP::post_backward_accumulate")):
             for fsdp_param in self.fsdp_params:
@@ -242,6 +270,8 @@ class FSDPParamGroup(PyTorchFSDPParamGroup):
                 all_reduce_stream = self.comm_ctx.all_reduce_stream
 
             self._wait_for_post_backward()
+            reduce_queue = get_inflight_queue(self.global_comm_ctx, "inflight_reductions")
+            reduce_queue.wait_for_capacity(max_pending=2)
 
             # Pass a superset of all version-specific arguments; ``_call_foreach_reduce``
             # keeps only those the installed ``foreach_reduce`` actually accepts.
@@ -293,6 +323,8 @@ class FSDPParamGroup(PyTorchFSDPParamGroup):
             self.comm_ctx.reduce_scatter_state = ReduceScatterState(
                 reduce_scatter_input, reduce_scatter_event, self.hook_module
             )
+            # Post-reduce completion covers RS, optional AR, division and casts.
+            reduce_queue.record(self._post_reduce_event, 0)
             if all_reduce_input is not None:
                 if all_reduce_event is None:
                     raise AssertionError("all_reduce_event cannot be None.")

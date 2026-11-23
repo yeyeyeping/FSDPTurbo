@@ -102,6 +102,7 @@ MiniMax-M3.1-Flash的稀疏注意力与Lightning Indexer调优项通过`model.mi
 `FSDPTurboConfig.validate_quantization_config` 在初始化时完成校验并计算重计算标记。
 模型先量化，再通过 `expert_parallelize_modules` 包装独立的专家计算方法；
 标准 EP 无需二次量化。配置示例和限制见 [量化训练](../features/quantization.md)。
+设置`memory.swap_activation: true`并选择`memory.swap_activation_plan.impl: stash`，可通过`apply_modules`选择激活交换范围。所有可交换张量均进入共享缓存；设置`memory.swap_plan.eviction_policy: size_order`可在容量压力下优先换出大payload，小张量同样受容量管理。该策略与`fifo`（默认）、`belady`并列，需配合大于0的`keep_rate`保留候选张量以体现选择差异。该模式仅支持`memory.swap_backend: local`，与输入交换、算子重放共享`memory.swap_plan`配置的缓存，并由`FSDPTurbo.on_step_end()`统一结束迭代。详见[激活值交换](../features/swap_activation.md)。
 
 VP自动按行补齐，每个rank持有相同数量的物理行。输入ID范围为[0, num_embeddings)，DCP分片包含尾部填充行。
 
