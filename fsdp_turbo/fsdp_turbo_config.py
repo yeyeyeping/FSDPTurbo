@@ -54,6 +54,7 @@ class ModelConfig:
     use_sparse_flash_attn: bool = False
     use_fused_lightning_indexer: bool = False
     use_fused_lightning_indexer_loss: bool = False
+    # DSA indexer KL-loss coefficient (GLM-5.2); 0 disables the indexer loss.
     indexer_loss_coeff: float = 0.0
     track_indexer_kl_loss: bool = False
     use_fused_indexer_kl_loss: bool = True
@@ -249,7 +250,6 @@ class FSDPPlanConfig:
     num_to_backward_prefetch: Optional[int] = 0
     prefetch_wait_a2a: bool = False
     backward_prefetch_on_moe_input: bool = False
-
     # fsdp2 hook manager
     hook_modules: Optional[List[str]] = None
 
@@ -280,6 +280,10 @@ class CPPlanConfig:
     ulysses_function_patches: Optional[List[Dict[str, Any]]] = None
     kcp_function_patches: Optional[List[Dict[str, Any]]] = None
     kv_allgather_function_patches: List[Dict[str, Any]] = field(default_factory=list)
+    # Declare native KV-AllGather support for models that read the group from
+    # the parallel state instead of exposing set_context_parallel_group
+    # (e.g. GLM-5.2); no function patches are needed in that case.
+    kv_allgather_native: bool = False
     loss_function_patches: List[Dict[str, Any]] = field(default_factory=list)
     kda_backend: str = "kcp"  # hybrid_p2p selects the Hybrid P2P subclass path.
     mla_backend: str | None = None
@@ -675,7 +679,6 @@ class FSDPTurboConfig:
         recompute_patterns = (
             recompute_plan.apply_modules if isinstance(recompute_plan, RecomputePlanConfig) else recompute_plan
         )
-
         swap_plan = self.memory.swap_activation_plan
         swap_patterns = (swap_plan.apply_modules or []) if self.memory.swap_activation and swap_plan else []
         if any(
@@ -907,6 +910,24 @@ class FSDPTurboConfig:
             [] if self.distributed.tp_plan.sequence_parallel is None else self.distributed.tp_plan.sequence_parallel
         )
 
+    def _validate_native_kv_allgather_mesh(self) -> None:
+        """Validate the mesh constraints shared by native KV-AllGather paths."""
+        if self.distributed.kcp_parallel_size != 1:
+            raise ValueError(
+                "KV-AllGather context parallelism cannot be combined with KCP; "
+                f"got kcp_parallel_size={self.distributed.kcp_parallel_size}."
+            )
+        if self.distributed.tensor_parallel_size != 1:
+            raise ValueError(
+                "KV-AllGather context parallelism requires tensor_parallel_size == 1; "
+                f"got {self.distributed.tensor_parallel_size}."
+            )
+        if self.distributed.kda_p2p_parallel_size != 1:
+            raise ValueError(
+                "KV-AllGather context parallelism cannot be combined with KDA P2P; "
+                f"got kda_p2p_parallel_size={self.distributed.kda_p2p_parallel_size}."
+            )
+
     def _validate_tnd_cp_config(self) -> None:
         """Derive and validate packed-TND mode from the input layout.
 
@@ -1053,7 +1074,23 @@ class FSDPTurboConfig:
 
         # An enabled KV axis without wrappers requires the model's native API.
         # The CP entry verifies that API when the model is available.
-        if (
+        if self.distributed.cp_plan.kv_allgather_native and self.distributed.kv_allgather_parallel_size > 1:
+            # GLM-5.2 implements KV-AllGather inside the attention module and
+            # nests it with Ulysses on a 2-D CP mesh, so Ulysses may stay > 1.
+            self._validate_native_kv_allgather_mesh()
+            if self.data.batch_size != 1:
+                raise ValueError(
+                    "KV-AllGather context parallelism requires micro batch size 1 "
+                    f"(data.batch_size == 1); got {self.data.batch_size}."
+                )
+            cp_divisor = 2 * self.distributed.kv_allgather_parallel_size * ulysses_parallel_size
+            if self.data.max_seq_length % cp_divisor != 0:
+                raise ValueError(
+                    "KV-AllGather context parallelism requires data.max_seq_length to be divisible "
+                    f"by 2 * kv_allgather_parallel_size * ulysses_parallel_size ({cp_divisor}); "
+                    f"got {self.data.max_seq_length}."
+                )
+        elif (
             self.distributed.kv_allgather_parallel_size > 1
             and not self.distributed.cp_plan.kv_allgather_function_patches
             and not qwen_embedded_cp
@@ -1070,20 +1107,11 @@ class FSDPTurboConfig:
                 )
             ):
                 raise ValueError(
-                    "distributed.kv_allgather_parallel_size > 1: "
-                    "Native KV-AllGather CP without kv_allgather_function_patches "
-                    "cannot be combined with function or module patches."
+                    "Native KV-AllGather CP without function patches cannot be combined with other patches."
                 )
-            if any(
-                size != 1
-                for size in (
-                    ulysses_parallel_size,
-                    kcp_parallel_size,
-                    kda_p2p_parallel_size,
-                    self.distributed.tensor_parallel_size,
-                )
-            ):
-                raise ValueError("DeepSeek-V4.1 KV-AllGather requires Ulysses=KCP=TP=1 and kda_p2p_parallel_size=1.")
+            self._validate_native_kv_allgather_mesh()
+            if ulysses_parallel_size != 1:
+                raise ValueError("DeepSeek-V4.1 KV-AllGather requires ulysses_parallel_size == 1.")
             if self.memory.chunk_batch:
                 raise ValueError("DeepSeek-V4.1 CP does not support chunk_batch.")
             if self.data.sfa_layout == "TND":

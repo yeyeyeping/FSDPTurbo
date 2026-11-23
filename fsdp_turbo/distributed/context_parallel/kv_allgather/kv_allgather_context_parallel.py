@@ -40,6 +40,7 @@ if TYPE_CHECKING:
         """The normalized plan fields consumed by KV-AllGather."""
 
         kv_allgather_function_patches: Sequence[FunctionPatchSpec]
+        kv_allgather_native: bool
 
 
 _KV_ALLGATHER_FUNCTION_PATCH_TYPES = {
@@ -48,22 +49,33 @@ _KV_ALLGATHER_FUNCTION_PATCH_TYPES = {
 }
 
 
+def _uses_native_kv_allgather(model: _Model, cp_plan: _KVAllGatherPlan) -> bool:
+    """Whether the model implements KV-AllGather without function patches.
+
+    Native support is declared either by the plan (``kv_allgather_native``,
+    for models that read the process group from the parallel state) or by the
+    model exposing ``set_context_parallel_group`` (for models that need the
+    group injected).
+    """
+    return cp_plan.kv_allgather_native or callable(getattr(model, "set_context_parallel_group", None))
+
+
 def kv_allgather_context_parallelize_modules(
     model: _Model, cp_group: ProcessGroup, cp_plan: _KVAllGatherPlan
 ) -> _Model:
     """Configure native CP through the model API, or install legacy wrappers.
 
-    A model with ``set_context_parallel_group`` uses native CP; a model without
-    it needs function patches. Packed TND passes a runtime instead and is
-    exclusive with both, since either would split the batch twice.
+    Native support is the single criterion used by both the plan and the runtime.
+    Packed TND is handled before native model setup.
     """
     if getattr(cp_plan, "tnd_enabled", False):
         return install_tnd_context_parallel(model, cp_group, cp_plan)
-    set_group = getattr(model, "set_context_parallel_group", None)
-    if callable(set_group):
+    if _uses_native_kv_allgather(model, cp_plan):
         if cp_plan.kv_allgather_function_patches:
             raise ValueError("Native KV-AllGather CP cannot be combined with function patches.")
-        set_group(cp_group)
+        set_group = getattr(model, "set_context_parallel_group", None)
+        if callable(set_group):
+            set_group(cp_group)
         return model
     # Qwen4-Exp attention and GDN carry KV-AllGather in their class-forward
     # patches.  The Ulysses patch installer will bind the size-1 Ulysses group
@@ -74,7 +86,8 @@ def kv_allgather_context_parallelize_modules(
         return model
     if not cp_plan.kv_allgather_function_patches:
         raise TypeError(
-            "KV-AllGather CP requires model.set_context_parallel_group(group) or kv_allgather_function_patches."
+            "KV-AllGather CP requires model.set_context_parallel_group(group), "
+            "cp_plan.kv_allgather_native, or kv_allgather_function_patches."
         )
     apply_function_patch_specs(
         cp_plan.kv_allgather_function_patches,

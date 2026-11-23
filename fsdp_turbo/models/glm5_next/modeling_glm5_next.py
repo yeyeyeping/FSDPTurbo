@@ -79,7 +79,7 @@ from fsdp_turbo.ops.moe import grouped_matmul
 from fsdp_turbo.ops.quantize import swiglu
 from fsdp_turbo.ops.rms_norm import rms_norm
 from fsdp_turbo.ops.sinkhorn import hc_split_sinkhorn
-from fsdp_turbo.ops.sparse_attention import sparse_flash_attention
+from fsdp_turbo.ops.sparse_flash_attention import sparse_flash_attention
 from fsdp_turbo.utils.device import get_accelerator_name
 
 IS_NPU_AVAILABLE = get_accelerator_name() == "npu"
@@ -1562,7 +1562,9 @@ class Glm5NextTextAttention(nn.Module):
         if self.dsa_implementation == IMPL_SFA:
             # Fail at model build instead of deep in the first forward.
             try:
-                from fsdp_turbo.ops.npu.sparse_flash_attention import sparse_flash_attention_npu
+                from fsdp_turbo.ops.sparse_flash_attention.sparse_flash_attention_ascendc import (
+                    sparse_flash_attention_npu,
+                )
             except ImportError as err:
                 _KERNEL_IMPORT_ERROR["sparse_flash_attention"] = err
                 sparse_flash_attention_npu = None

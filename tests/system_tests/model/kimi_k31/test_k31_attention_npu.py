@@ -70,7 +70,7 @@ def _sparse_inputs(accelerator, query_heads, sequence):
 
 @pytest.mark.parametrize("query_heads, sequence", [(32, 128), (96, 2112)], ids=["dense-32-heads", "sparse-96-heads"])
 def test_sparse_mla_against_reference(accelerator, query_heads, sequence):
-    from fsdp_turbo.ops.sparse_attention import sparse_flash_attention
+    from fsdp_turbo.ops.sparse_flash_attention import sparse_flash_attention
 
     inputs, _, indices = _sparse_inputs(accelerator, query_heads, sequence)
     keys = indices.squeeze(2)
@@ -128,9 +128,9 @@ def test_sparse_mla_96_head_nondeterministic_pipeline(accelerator):
 
 def test_indexer_kl_against_reference(accelerator):
     """Check the original TorchNPU KL path on its supported 32-head contract."""
-    from fsdp_turbo.ops.cpu.lightning_indexer import lightning_indexer_kl_loss_cpu
     from fsdp_turbo.ops.lightning_indexer import lightning_indexer_kl_loss
-    from fsdp_turbo.ops.sparse_attention import sparse_flash_attention
+    from fsdp_turbo.ops.lightning_indexer.lightning_indexer_eager import lightning_indexer_kl_loss_eager
+    from fsdp_turbo.ops.sparse_flash_attention import sparse_flash_attention
 
     inputs, index_inputs, indices = _sparse_inputs(accelerator, 32, 128)
     query, key, query_rope, key_rope = inputs
@@ -150,7 +150,7 @@ def test_indexer_kl_against_reference(accelerator):
         *index_inputs, *[item.detach() for item in inputs], indices, actual[1], actual[2], 192**-0.5
     )
     reference_index = [item.detach().cpu().requires_grad_() for item in index_inputs]
-    expected_loss = lightning_indexer_kl_loss_cpu(
+    expected_loss = lightning_indexer_kl_loss_eager(
         *reference_index, *[item.detach().cpu() for item in inputs], indices.cpu(), expected[1], expected[2], 192**-0.5
     )
     torch.testing.assert_close(loss.cpu(), expected_loss, rtol=0.05, atol=1e-5)

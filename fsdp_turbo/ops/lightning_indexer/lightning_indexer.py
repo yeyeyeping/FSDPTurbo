@@ -35,15 +35,35 @@ def fused_lightning_indexer(
 
 
 def lightning_indexer_topk(
-    query: torch.Tensor, key: torch.Tensor, weights: torch.Tensor, topk: int, cu_seqlens: torch.Tensor | None = None
-) -> torch.Tensor:
+    query: torch.Tensor,
+    key: torch.Tensor,
+    weights: torch.Tensor,
+    topk: int,
+    cu_seqlens: torch.Tensor | None = None,
+    *,
+    position_ids: torch.Tensor | None = None,
+    attention_mask: torch.Tensor | None = None,
+    return_scores: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Return causal, document-local indices with -1 padding.
 
     Without boundaries Q/K/weights use BSND/BSD/BSN. With int32
     ``cu_seqlens=[0,...,T]`` they use TND/TD/TN and indices are [T,1,K].
     Weights include all score scaling. TND inputs contain no padding tokens.
+
+    ``position_ids`` shifts each query's causal bound for prefix attention
+    (KV-AllGather), and ``attention_mask`` masks padded keys on the reference
+    path. The fused kernel derives the causal bound from the query/key lengths
+    and has no padding-mask input, so a mask selects the reference path.
+    ``return_scores`` also returns the selected indexer scores. Backend
+    selection follows ``register_op`` (override it with the ``ops`` config).
     """
-    return dispatch_op("lightning_indexer_topk", query, key, weights, topk, cu_seqlens, device_type=query.device.type)
+    kwargs = {
+        "position_ids": position_ids,
+        "attention_mask": attention_mask,
+        "return_scores": return_scores,
+    }
+    return dispatch_op("lightning_indexer_topk", query, key, weights, topk, cu_seqlens, **kwargs)
 
 
 def lightning_indexer_kl_loss(
@@ -52,21 +72,29 @@ def lightning_indexer_kl_loss(
     weights: torch.Tensor,
     query: torch.Tensor,
     key: torch.Tensor,
-    query_rope: torch.Tensor,
-    key_rope: torch.Tensor,
-    indices: torch.Tensor,
-    maximum: torch.Tensor,
-    denominator: torch.Tensor,
-    scale: float,
+    query_rope: torch.Tensor | None = None,
+    key_rope: torch.Tensor | None = None,
+    indices: torch.Tensor | None = None,
+    maximum: torch.Tensor | None = None,
+    denominator: torch.Tensor | None = None,
+    scale: float = 1.0,
     cu_seqlens: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Mean sparse teacher KL with gradients only on indexer Q/K/weights.
 
     Optional boundaries select unpadded TND inputs as in ``lightning_indexer_topk``;
     teacher Q/K use TND, statistics use [T,H], and the mean covers all T queries.
+
+    ``key_index``/``indices`` accept both the ``[B,S,D]``/``[B,S,K]`` and the
+    singleton ``[B,S,1,D]``/``[B,S,1,K]`` layouts. The fused kernel requires the
+    main-attention softmax statistics (``maximum``/``denominator``) and the RoPE
+    tensors; when they are absent, the portable reference implementation is
+    used instead. Backend selection follows ``register_op`` (override it with
+    the ``ops`` config).
     """
-    return dispatch_op(
-        "lightning_indexer_kl_loss",
+    if indices is None:
+        raise ValueError("lightning_indexer_kl_loss requires the selected top-k indices.")
+    args = (
         query_index,
         key_index,
         weights,
@@ -79,8 +107,8 @@ def lightning_indexer_kl_loss(
         denominator,
         scale,
         cu_seqlens,
-        device_type=query_index.device.type,
     )
+    return dispatch_op("lightning_indexer_kl_loss", *args)
 
 
 def lightning_indexer_score(

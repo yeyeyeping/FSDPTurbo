@@ -1,0 +1,200 @@
+# ============================================================
+# GLM-5.2 744B (glm_moe_dsa) FSDP2 Training Configuration
+#        — 512k sequence, 128 NPUs (16 nodes x 8 NPUs) —
+# ============================================================
+# Model: 78 layers, hidden=6144, 64 heads (MLA: kv_lora_rank=512,
+#        qk_nope=192, qk_rope=64, v_head=256), 256 routed experts
+#        (top-8, sigmoid routing) + 1 shared expert, DSA sparse
+#        attention indexer on every layer (index_topk=2048,
+#        full/shared pattern from index_topk_freq)
+# Weight: ~1.5 TB bf16
+#
+# The default layout assumes world size 128 = 16 nodes x 8 NPUs:
+#   fsdp=128          dense weights sharded across all 128 ranks
+#                     -> dp = 128/(fsdp*tp) = 1
+#   kv_allgather=64   CP=64, per-rank local sequence 524288/64 = 8192
+#                     -> data = 128/(kvallgather*ulysses) = 2
+#   ep=64             256 experts / 64 = 4 local experts per rank
+#   efsdp=2           each expert further sharded across 2 ranks
+#                     -> edp = 128/(efsdp*ep) = 1
+#   ulysses=1         KV-AllGather CP only, no Ulysses exchange
+# ============================================================
+# --- Model Configuration ---
+model:
+  model_name_or_path: "./GLM-5.2"
+  tokenizer_name_or_path: "./GLM-5.2"
+  torch_dtype: "bf16"
+  # Build from config with random init by default; set true to load weight
+  # shards from model_name_or_path (./GLM-5.2 currently has no shards).
+  load_pretrained_weights: false
+  # MLA-absorbed sparse attention via CANN SparseFlashAttention
+  # (eager expanded-attention fallback elsewhere).
+  use_sparse_flash_attn: true
+  # CANN lightning indexer for the DSA top-k selection.
+  use_fused_lightning_indexer: true
+  # DSA indexer KL-loss coefficient (0 disables the indexer loss).
+  indexer_loss_coeff: 0.0
+  # MoE experts on the fused grouped-matmul pipeline.
+  use_grouped_expert_matmul: true
+# --- Optimizer Configuration ---
+optimizer:
+  optimizer_type: "AdamW"
+  weight_decay: 0.0
+  adam_beta1: 0.9
+  adam_beta2: 0.99
+  adam_epsilon: 1.0e-8
+  lr: 1.25e-6
+  warmup_ratio: 0.0
+  lr_scheduler_type: "CosineAnnealingLR"
+  min_lr: 1.25e-7
+  clip_grad: 1.0
+  clip_grad_norm_type: 2.0
+# --- Run Configuration ---
+run:
+  seed: 42
+  max_steps: 2000
+  num_train_epochs: 1000
+  gradient_accumulation_steps: 1
+  logging_steps: 1
+  profile:
+    enabled: false
+    wait_steps: 1
+    warmup_steps: 1
+    active_steps: 1
+    repeat: 1
+    skip_first: 3
+    output_dir: "./profile"
+    record_shapes: false
+    profile_memory: false
+    with_stack: false
+  # Device memory snapshot collection (0-based micro steps; the window is
+  # inclusive on both ends).
+  memory_snapshot:
+    enable: false         # record allocator history from start_step and dump at end_step
+    start_step: 0
+    end_step: 0           # the single dump step; without it one snapshot per step from start_step
+    save_path: ./memory_snapshot   # None -> <checkpoint.output_dir>/memory_snapshot
+    dump_ranks: [0]       # ranks that record and dump; null/omitted -> all ranks
+    stacks: all           # allocation stack scope: all / python
+    max_entries: null     # allocator history entry cap; null -> unbounded
+    mem_info: false       # per-step memory stats line (independent of enable)
+# --- Checkpoint Configuration ---
+checkpoint:
+  output_dir: "./output/glm5_2"
+  save_steps: 500
+  strict: true
+  save_optim: true
+  load_optim: true
+  resume_from_checkpoint: null
+# --- Data Configuration ---
+data:
+  dataset_path: "./data/len_524288/data.jsonl"
+  dataset_config: null
+  text_column: "text"
+  split: "train"
+  batch_size: 1
+  max_seq_length: 524288
+  num_workers: 8
+  pin_memory: true
+  shuffle: false
+  is_multimodal: false
+# --- Distributed Configuration ---
+# World=128 (16x8). Mesh resolution:
+#   dp*fsdp*tp                     = 1*128*1 = 128
+#   edp*efsdp*ep                   = 1*2*64 = 128
+#   data*kvallgather*ulysses*ctp   = 2*64*1*1 = 128
+# kv_allgather=64 gives each rank 524288/64 = 8192 local tokens.
+# ep=64 gives 4 local experts per rank; efsdp=2 shards each expert
+# across 2 ranks. ulysses=1 keeps CP on the KV-AllGather path only.
+distributed:
+  fully_shard_parallel_size: 128
+  tensor_parallel_size: 1
+  ulysses_parallel_size: 1
+  kv_allgather_parallel_size: 64
+  expert_parallel_size: 64
+  expert_fully_shard_parallel_size: 2
+  expert_data_parallel_size: 1
+  # --- FSDP Plan ---
+  fsdp_plan:
+    ignored_modules: []
+    apply_modules:
+      model.layers.{*}:
+        {}
+      model.embed_tokens:
+        {}
+      lm_head:
+        {}
+    param_dtype: "bf16"
+    reduce_dtype: "fp32"
+    # Keep unit outputs uncased: the hidden states are already bf16 and the
+    # root unit would otherwise also cast the fp32 loss tensor to bf16
+    # (output_dtype casts every tensor in the returned output).
+    output_dtype: null
+    cast_forward_inputs: true
+    num_to_forward_prefetch: 1
+    num_to_backward_prefetch: 1
+    hook_modules:
+      - model.layers.{*}
+    fsdp_implementation: "native"
+  # --- Tensor Parallel Plan ---
+  # MLA head projections need a model-specific sharder; keep TP off and
+  # shard through FSDP/EP instead.
+  tp_plan:
+    colwise_parallel: []
+    rowwise_parallel: []
+    sequence_parallel: []
+  # --- Context Parallel Plan ---
+  # The Ulysses head/sequence exchange is implemented natively inside
+  # Glm52Attention, so only the CP-aware causal-LM loss is patched. An empty
+  # ulysses_function_patches list is the explicit opt-out for the native path.
+  cp_plan:
+    ulysses_function_patches: []
+    # GLM-5.2 implements KV-AllGather CP natively in Glm52Attention, so no
+    # function patches are installed; this flag is required to enable it.
+    kv_allgather_native: true
+    kv_allgather_function_patches: []
+    loss_function_patches:
+      - target_functions:
+          - transformers.loss.loss_utils.ForCausalLMLoss
+        type: causal_lm_loss
+  # --- Expert Parallel Plan ---
+  ep_plan:
+    apply_modules:
+      - model.layers.{*}.mlp.experts
+    dispatcher: "all2all"
+    # Debug: replace the router's top-k selection with a deterministic
+    # round-robin route (equal weights, balanced per expert). Requires
+    # expert_parallel_size > 1.
+    fixed_router: false
+    apply_efsdp_modules:
+      - model.layers.{*}.mlp.experts
+# --- Memory Configuration ---
+# Basic memory capabilities wired for GLM-5.2:
+#   recompute        — decoder layers rerun in backward (verified: loss and
+#                      per-parameter gradients identical to the eager run,
+#                      including the DSA indexer KL loss)
+#   swap_activation  — layer activations offloaded to host between the
+#                      forward and backward passes (NPU streams; requires
+#                      real devices)
+# The FSDP forward/backward prefetch (num_to_forward_prefetch /
+# num_to_backward_prefetch in fsdp_plan) overlaps the next layer's
+# all-gather with the current layer's compute; the layer execution order
+# matches the wrapped-module order, so the default wiring applies.
+memory:
+  recompute: true
+  recompute_plan:
+    - model.layers.{*}
+  # Chunked cross-entropy: streams [chunk_loss_size, vocab] logits instead of
+  # materializing [local_seq, vocab]; required at 1M scale. Supported together
+  # with context parallelism (labels are globally shifted and normalized across
+  # the CP group).
+  chunk_loss: false
+  chunk_loss_size: 1024
+  chunk_batch: false
+  swap_activation: true
+  swap_activation_plan:
+    apply_modules:
+      - model.layers.{*}
+# --- Quantization Configuration ---
+quantization:
+  quantization_plan: null

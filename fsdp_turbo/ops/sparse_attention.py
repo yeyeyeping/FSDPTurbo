@@ -16,6 +16,7 @@
 import torch
 
 from fsdp_turbo.ops import dispatch_op
+from fsdp_turbo.ops.sparse_flash_attention import sparse_flash_attention  # noqa: F401
 
 
 def indexed_sparse_attention(
@@ -78,48 +79,3 @@ __all__ = ["indexed_sparse_attention", "sparse_flash_attention"]
 # rightDownCausal: the causal triangle anchored at the bottom right, matching
 # the NPU operator's sparse_mode=3.
 SFA_SPARSE_MODE_CAUSAL = 3
-
-
-def sparse_flash_attention(
-    query,
-    key,
-    value,
-    topk_indices,
-    softmax_scale,
-    rope_head_dim=0,
-    query_rope=None,
-    key_rope=None,
-    sparse_mode=SFA_SPARSE_MODE_CAUSAL,
-    *,
-    cu_seqlens: torch.Tensor | None = None,
-    return_softmax_stats: bool = False,
-) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Attend over the indexer's selected keys without building a dense mask.
-
-    query is the absorbed [B, S, N, kv_lora_rank]; key/value the shared latent
-    [B, KV, 1, kv_lora_rank]; topk_indices [B, S, topk] with -1 for unused slots.
-    ``S <= KV`` is the KV-AllGather prefix (causal suffix of the key sequence,
-    indices carry global positions). int32 ``cu_seqlens=[0,...,T]`` switches
-    Q/K/V, RoPE and per-sequence indices to unpadded TND; requested stats are
-    returned detached in FP32, shaped [B,S,H] (BSND) or [T,H] (TND).
-    """
-    options = {}
-    if cu_seqlens is not None or return_softmax_stats:
-        options = dict(
-            cu_seqlens=cu_seqlens,
-            return_softmax_stats=return_softmax_stats,
-            device_type=query.device.type,
-        )
-    return dispatch_op(
-        "sparse_flash_attention",
-        query,
-        key,
-        value,
-        topk_indices,
-        softmax_scale,
-        rope_head_dim=rope_head_dim,
-        query_rope=query_rope,
-        key_rope=key_rope,
-        sparse_mode=sparse_mode,
-        **options,
-    )

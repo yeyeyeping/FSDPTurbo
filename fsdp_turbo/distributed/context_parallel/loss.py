@@ -21,6 +21,7 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
+from fsdp_turbo.distributed.context_parallel.batch import split_tensor_to_cp_group
 from .sequence_partition import SequencePartitionPlan, pad_tensor_to_length
 
 
@@ -130,6 +131,7 @@ def cp_compute_lm_loss(
     ignore_index: int = -100,
     zigzag: bool = False,
     *,
+    balanced_kv: bool = False,
     shift_labels: Optional[torch.Tensor] = None,
     **kwargs: object,
 ) -> torch.Tensor:
@@ -150,11 +152,15 @@ def cp_compute_lm_loss(
         )
 
     if shift_labels is None:
-        # Shift on the complete sequence before padding to the model's length.
         shift_labels = _shift_and_shard_labels(labels, None, ignore_index)
     shift_labels = pad_tensor_to_length(shift_labels, seq_dim, global_logits_length, ignore_index)
-    partition = SequencePartitionPlan(global_logits_length, dist.get_world_size(group), dist.get_rank(group), zigzag)
-    labels = partition.pad_and_shard_tensor(shift_labels, dim=seq_dim, pad_value=ignore_index)
+    if balanced_kv:
+        labels = split_tensor_to_cp_group(shift_labels, group, dim=seq_dim, pad_value=ignore_index)
+    else:
+        partition = SequencePartitionPlan(
+            global_logits_length, dist.get_world_size(group), dist.get_rank(group), zigzag
+        )
+        labels = partition.pad_and_shard_tensor(shift_labels, dim=seq_dim, pad_value=ignore_index)
     if labels.shape != logits.shape[:-1]:
         raise ValueError(
             "CP loss label/logit shape mismatch after complete-sequence shift and split: "
@@ -250,7 +256,7 @@ def cp_chunk_lm_loss(
 
 
 def get_cp_causal_lm_loss_fn(
-    fn: Callable[..., torch.Tensor], group: dist.ProcessGroup, *, zigzag: bool = False
+    fn: Callable[..., torch.Tensor], group: dist.ProcessGroup, *, zigzag: bool = False, balanced_kv: bool = False
 ) -> Callable[..., torch.Tensor]:
     """Wrap a Transformers-style loss for CP-local logits and complete labels."""
 
@@ -271,6 +277,7 @@ def get_cp_causal_lm_loss_fn(
             num_items_in_batch=num_items_in_batch,
             ignore_index=ignore_index,
             zigzag=zigzag,
+            balanced_kv=balanced_kv,
             shift_labels=shift_labels,
             **kwargs,
         )

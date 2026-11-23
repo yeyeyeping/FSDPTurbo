@@ -168,6 +168,78 @@ Turbo示例从`model.config_path`指向的模型JSON读取长序列分块参数�
 
 Ascend 950PR&950DT系列产品的BSND CP还可开启`use_fused_compressor`、`use_fused_clipped_swiglu`和`use_fused_vision_flash_attn`。mHC通过顶层`ops.mhc_pre_sinkhorn_premix: Ascend C`和`ops.mhc_post: ascendc`选择Ascend C实现。
 
+## Ulysses × KV-AllGather组合（GLM-5.2）
+
+GLM-5.2在`Glm52Attention`内原生实现了KV-AllGather，并支持与Ulysses组合。三种模式共用一套配置：
+
+| 模式 | 配置 | 说明 |
+|---|---|---|
+| 仅Ulysses | `kv_allgather_parallel_size: 1`，`ulysses_parallel_size: U` | 现有路径；每rank持有连续序列分片，Q做head/seq all-to-all |
+| 仅KV-AllGather | `kv_allgather_parallel_size: K`，`ulysses_parallel_size: 1` | 扁平kvallgather；每rank持有两段macro chunk，只gather KV |
+| 组合 | `kv_allgather_parallel_size: K`，`ulysses_parallel_size: U` | 先Ulysses all-to-all，再跨K轴gather KV |
+
+组合模式示例（8机64卡、512k、CP=32）：
+
+```yaml
+distributed:
+  fully_shard_parallel_size: 64
+  kv_allgather_parallel_size: 16
+  ulysses_parallel_size: 2
+  expert_parallel_size: 32
+  cp_plan:
+    kv_allgather_native: true
+    ulysses_function_patches: []
+    kv_allgather_function_patches: []
+```
+
+### 平衡嵌套切分
+
+记`S`为全局序列长度，`K=kv_allgather_parallel_size`，`U=ulysses_parallel_size`：
+
+```
+s = S / (2K)      # macro chunk长度
+m = s / U         # micro chunk长度（每rank两段）
+约束：S % (2*K*U) == 0
+```
+
+rank`(k,u)`本地持有macro`k`和`2K-1-k`的第`u`个micro chunk：
+
+```
+[ k*s + u*m : k*s + (u+1)*m ]
+[ (2K-1-k)*s + u*m : (2K-1-k)*s + (u+1)*m ]
+```
+
+Ulysses阶段：Q在U组内做head/seq all-to-all；KV沿U组all-gather，得到两个连续macro块。KV-AllGather阶段：每个Ulysses组沿K轴all-gather，按`[0,2,...,2K-2,2K-1,...,1]`重排回全局顺序。随后每个macro块用自己的因果前缀做稀疏注意力和DSA top-k：
+
+```
+macro c的查询范围: [c*s, (c+1)*s)
+KV前缀:            [0, (c+1)*s)
+query_offset = c*s
+```
+
+这样每个rank的注意力工作量与`k`无关（各rank相等），避免连续切分下最坏`2K-1`倍的负载不均。
+
+### 约束与注意事项
+
+- 仅支持causal、定长、无padding；`S % (2*K*U) == 0`。
+- `data.batch_size`必须为1；`tensor_parallel_size`必须为1。
+- 不能与KCP同时开启。
+- `num_attention_heads % U == 0`。
+- 需要`use_sparse_flash_attn: true`；KV-AllGather路径走MLA-absorbed的prefix-KV稀疏注意力。
+- 原生实现无需`kv_allgather_function_patches`：GLM-5.2通过`cp_plan.kv_allgather_native: true`声明；其他模型实现`set_context_parallel_group(group)`即可（实现该方法时会注入CP group）。
+- 若开启`indexer_loss_coeff > 0`，建议`U ∈ {1, 2}`：此时`H/U`为64或32，fused indexer KL loss kernel支持；`U=4`时`H/U=16`会退回eager fallback，长序列显存开销较大。
+- 参考配置：`examples/glm5_2/config.yaml`（纯KV-AllGather）；组合模式同时设置`kv_allgather_parallel_size > 1`与`ulysses_parallel_size > 1`即可。
+
+## 注意事项
+
+- **序列长度对齐**：`max_seq_length`应能被CP度整除（`ulysses_parallel_size`与`kcp_parallel_size`中大于1的那个），避免序列切分时出现不等长片段。
+- **DeepSeek-V4 compressor CP单轴限制**：使用`compressor_full_attention`或`compressor_full_attention_transposed`时，`kv_allgather_parallel_size`和`ulysses_parallel_size`仅允许一个大于1，另一个必须为1；双轴同时启用会在配置阶段报错。DeepSeek-V4 attention 的 mask/compressor/attention 语义位于 `fsdp_turbo/models/deepseek/deepseek_v4/context_parallel.py`；CP 通信侧通过 `fsdp_turbo/distributed/context_parallel/patch.py` 中的通用 capability installer 接入，通用 CP attention wrapper 不直接承载模型实现。若启用了该计划但模型中没有 Transformers `DeepseekV4Attention`，初始化会显式报错。KCP 暂不支持该 DeepSeek-V4 compressor attention 适配，配置阶段会拒绝该组合。
+- **数据加载**：CP不改变数据加载方式，仍由各DP rank加载完整样本，序列切分在模型forward内完成。
+- **Qwen3.8和Kimi K3的Chunk Loss均支持CP**：CP下可同时设置`memory.chunk_loss: true`，Kimi K3此时损失走`cp_chunk_lm_loss`分块路径，不物化`[local_seq, vocab]`全量logits（1M序列、CP=8、vocab≈160k时约200 GB/rank，分块后降至~2 GB）。模型forward自带CP chunk loss路径的模型（如GLM-5.3-Flash）无需额外开关，该能力由模型代码决定，详见[分块损失计算](./chunk_loss.md)。
+- **与微批次切分互斥**：开启CP后不能同时配置`memory.chunk_batch`，启动时会显式报错拒绝该组合，详见[微批次切分](./chunk_batch.md)。
+- **典型长序列配置**：对于32k+ 长序列训练，建议`ulysses_parallel_size=2~4`，配合重计算与FSDP2使用。
+- **KCP**：`kcp_parallel_size>1`启用（与Ulysses互斥）；KDA跨rank传递递推状态，MLA/DSA在支持吸收的模型上走KV-AllGather（需`dsa_implementation: "sfa"`），dense等无法吸收时回退Ulysses，详见上文与Kimi K3示例README。
+
 ## DeepSeek-V4.1 packed-TND上下文并行
 
 DeepSeek-V4.1支持两种上下文并行，二者互斥，由输入布局决定：

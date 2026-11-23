@@ -3,7 +3,9 @@ import torch
 
 from fsdp_turbo.ops import registry
 from fsdp_turbo.ops.registry import get_op
-from fsdp_turbo.ops.sparse_attention import indexed_sparse_attention, sparse_flash_attention
+from fsdp_turbo.ops.sparse_attention import indexed_sparse_attention
+from fsdp_turbo.ops.sparse_flash_attention import sparse_flash_attention
+from fsdp_turbo.ops.sparse_flash_attention.sparse_flash_attention_eager import sparse_flash_attention_eager
 
 
 def _reference_sparse_flash_attention(query, key, value, topk_indices, softmax_scale, query_rope=None, key_rope=None):
@@ -51,8 +53,8 @@ def _reference_indexed_sparse_attention(
     return output.to(query.dtype)
 
 
-def test_sparse_flash_attention_has_cpu_fallback():
-    assert get_op('sparse_flash_attention', 'cpu').__name__ == 'sparse_flash_attention_torch'
+def test_sparse_flash_attention_has_eager_fallback():
+    assert registry._BACKEND_REGISTRY['sparse_flash_attention']['eager']['*'] is sparse_flash_attention_eager
 
 
 def test_indexed_sparse_attention_has_cpu_fallback():
@@ -68,7 +70,7 @@ def test_sparse_flash_attention_cpu_matches_reference():
     value = torch.randn(batch_size, kv_length, 1, head_dim)
     topk_indices = torch.randint(0, kv_length, (batch_size, sequence_length, topk_size))
 
-    output = get_op('sparse_flash_attention', 'cpu')(query, key, value, topk_indices, 0.2)
+    output = sparse_flash_attention_eager(query, key, value, topk_indices, 0.2)
 
     expected = _reference_sparse_flash_attention(query, key, value, topk_indices, 0.2)
     torch.testing.assert_close(output, expected, rtol=1e-5, atol=1e-6)
@@ -81,12 +83,12 @@ def test_sparse_flash_attention_cpu_masks_negative_indices():
     value = torch.randn(1, 5, 1, 4)
     topk_indices = torch.tensor([[[2, -1, 4, -1]]])
 
-    output = get_op('sparse_flash_attention', 'cpu')(query, key, value, topk_indices, 0.2)
+    output = sparse_flash_attention_eager(query, key, value, topk_indices, 0.2)
 
     expected = _reference_sparse_flash_attention(query, key, value, topk_indices, 0.2)
     torch.testing.assert_close(output, expected, rtol=1e-5, atol=1e-6)
     clamped_indices = topk_indices.clamp_min(0)
-    clamped_output = get_op('sparse_flash_attention', 'cpu')(query, key, value, clamped_indices, 0.2)
+    clamped_output = sparse_flash_attention_eager(query, key, value, clamped_indices, 0.2)
     assert not torch.allclose(output, clamped_output)
 
 
@@ -112,7 +114,7 @@ def test_sparse_flash_attention_cpu_supports_query_prefix_of_kv():
         ]
     ).unsqueeze(0)
 
-    output = get_op('sparse_flash_attention', 'cpu')(query, key, value, topk_indices, 0.2)
+    output = sparse_flash_attention_eager(query, key, value, topk_indices, 0.2)
 
     expected = _reference_sparse_flash_attention(query, key, value, topk_indices.long(), 0.2)
     torch.testing.assert_close(output, expected, rtol=1e-5, atol=1e-6)
@@ -128,9 +130,7 @@ def test_sparse_flash_attention_cpu_applies_rope():
     key_rope = torch.randn(1, 5, 1, rope_head_dim)
     topk_indices = torch.randint(0, 5, (1, 2, 3))
 
-    output = get_op('sparse_flash_attention', 'cpu')(
-        query, key, value, topk_indices, 0.2, rope_head_dim, query_rope, key_rope
-    )
+    output = sparse_flash_attention_eager(query, key, value, topk_indices, 0.2, rope_head_dim, query_rope, key_rope)
 
     expected = _reference_sparse_flash_attention(query, key, value, topk_indices, 0.2, query_rope, key_rope)
     torch.testing.assert_close(output, expected, rtol=1e-5, atol=1e-6)
@@ -144,15 +144,38 @@ def test_sparse_flash_attention_wrapper_forwards_semantic_arguments(monkeypatch)
         return 'output'
 
     monkeypatch.setattr(torch.accelerator, 'current_accelerator', lambda: torch.device('cpu'))
-    monkeypatch.setitem(registry._OPERATOR_REGISTRY['sparse_flash_attention'], 'cpu', fake_sparse_flash_attention)
+    monkeypatch.setitem(registry._BACKEND_REGISTRY['sparse_flash_attention']['eager'], '*', fake_sparse_flash_attention)
+    registry._CALLABLE_CACHE.pop('sparse_flash_attention', None)
 
     sparse_flash_attention('q', 'k', 'v', 'idx', 0.2)
     result = sparse_flash_attention('q', 'k', 'v', 'idx', 0.2, rope_head_dim=64, query_rope='qr', key_rope='kr')
 
     assert result == 'output'
     assert calls == [
-        (('q', 'k', 'v', 'idx', 0.2), {'rope_head_dim': 0, 'query_rope': None, 'key_rope': None, 'sparse_mode': 3}),
-        (('q', 'k', 'v', 'idx', 0.2), {'rope_head_dim': 64, 'query_rope': 'qr', 'key_rope': 'kr', 'sparse_mode': 3}),
+        (
+            ('q', 'k', 'v', 'idx', 0.2),
+            {
+                'rope_head_dim': 0,
+                'query_rope': None,
+                'key_rope': None,
+                'sparse_mode': 3,
+                'cu_seqlens': None,
+                'return_softmax_stats': False,
+                'query_offset': None,
+            },
+        ),
+        (
+            ('q', 'k', 'v', 'idx', 0.2),
+            {
+                'rope_head_dim': 64,
+                'query_rope': 'qr',
+                'key_rope': 'kr',
+                'sparse_mode': 3,
+                'cu_seqlens': None,
+                'return_softmax_stats': False,
+                'query_offset': None,
+            },
+        ),
     ]
 
 

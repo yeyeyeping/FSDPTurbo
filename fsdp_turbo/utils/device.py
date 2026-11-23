@@ -80,7 +80,7 @@ def set_accelerator_compatible() -> str:
     """Set up ``torch.accelerator`` to delegate to the detected device backend.
 
     Automatically detects the available accelerator in the following order:
-    1. NPU (Huawei Ascend) — if ``torch_npu`` is importable
+    1. NPU (Huawei Ascend) — if ``torch_npu`` is importable and reports a device
     2. CUDA (NVIDIA GPU) — if ``torch.cuda.is_available()``
 
     Returns:
@@ -91,16 +91,23 @@ def set_accelerator_compatible() -> str:
     """
     try:
         import torch_npu  # noqa: F401
+
+        # Bootstrap exception: torch.accelerator is installed by this function,
+        # so the backend availability must be probed directly here.
+        npu_available = torch.npu.is_available()
+    except ImportError:
+        npu_available = False
+
+    if npu_available:
         from torch_npu.contrib import transfer_to_npu  # noqa: F401
 
         fallback_module = torch.npu
         backend = "hccl"
-    except ImportError:
-        if torch.cuda.is_available():
-            fallback_module = torch.cuda
-            backend = "nccl"
-        else:
-            raise RuntimeError("No available accelerator (NPU/CUDA).")
+    elif torch.cuda.is_available():
+        fallback_module = torch.cuda
+        backend = "nccl"
+    else:
+        raise RuntimeError("No available accelerator (NPU/CUDA).")
 
     accelerator_module = types.ModuleType('torch.accelerator')
     accelerator_module.__doc__ = f'Fallback accelerator module that delegates to {fallback_module}'
@@ -146,8 +153,8 @@ def get_accelerator_name():
     """Return the name of the detected accelerator backend.
 
     Detects the available accelerator by attempting to import ``torch_npu``:
-    - If ``torch_npu`` is importable, returns ``"npu"``.
-    - Otherwise, returns ``"cuda"``.
+    - If ``torch_npu`` is importable and ``torch.npu.is_available()``, returns ``"npu"``.
+    - Otherwise, returns ``"cuda"`` when CUDA is available.
 
     Returns:
         str: ``"npu"`` for Huawei Ascend (via torch_npu), or ``"cuda"`` for NVIDIA GPU.
@@ -155,8 +162,11 @@ def get_accelerator_name():
     try:
         import torch_npu  # noqa: F401
 
-        return "npu"
+        # Bootstrap exception: see set_accelerator_compatible.
+        if torch.npu.is_available():
+            return "npu"
     except ImportError:
-        if torch.cuda.is_available():
-            return "cuda"
-        raise RuntimeError("No available accelerator (NPU/CUDA).")
+        pass
+    if torch.cuda.is_available():
+        return "cuda"
+    raise RuntimeError("No available accelerator (NPU/CUDA).")

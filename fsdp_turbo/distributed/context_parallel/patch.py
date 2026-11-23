@@ -306,12 +306,13 @@ def apply_cp_loss_patches(
     group: ProcessGroup,
     *,
     zigzag: bool = False,
+    balanced_kv: bool = False,
 ) -> None:
     """Install causal-LM loss targets once on the complete CP group."""
     apply_function_patch_specs(
         specs,
         group,
-        {CAUSAL_LM_LOSS: partial(get_cp_causal_lm_loss_fn, zigzag=zigzag)},
+        {CAUSAL_LM_LOSS: partial(get_cp_causal_lm_loss_fn, zigzag=zigzag, balanced_kv=balanced_kv)},
         label="CP",
     )
 

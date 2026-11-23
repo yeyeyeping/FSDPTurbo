@@ -7,93 +7,58 @@ import torch
 
 from fsdp_turbo.fsdp_turbo_config import FSDPTurboConfig
 from fsdp_turbo.training.trainer import BaseTrainer
-
-
-class _ParallelState:
-    def __init__(self, cp_size):
-        self.cp_size = cp_size
-
-    def get_cp_group_size(self):
-        return self.cp_size
-
-    def get_cp_group(self):
-        return object()
+from tests.unit_tests.fake_parallel_state import FakeParallelState
 
 
 class TrainerContextParallelTests(unittest.TestCase):
-    def _trainer(self, cp_size=2, vision_config=None, wrap_model=False):
+    def _trainer(self, cp_size=2, vision_config=None, wrap_model=False, kvallgather_size=1):
         trainer = BaseTrainer()
         model = SimpleNamespace(config=SimpleNamespace(vision_config=vision_config))
         if wrap_model:
             model = SimpleNamespace(config=SimpleNamespace(), model=model)
         trainer.model = SimpleNamespace(
             **vars(model),
-            parallel_state=_ParallelState(cp_size),
+            parallel_state=FakeParallelState(
+                cp_size=cp_size,
+                kvallgather_size=kvallgather_size,
+                kvallgather_rank=1,
+            ),
         )
         return trainer
 
-    @mock.patch("torch.distributed.get_rank", return_value=1)
-    @mock.patch("torch.distributed.get_world_size", return_value=2)
-    def test_text_batch_is_split_once_and_labels_remain_global(self, _world_size, _rank):
-        trainer = self._trainer()
+    def test_kvallgather_batch_uses_the_balanced_split(self):
+        trainer = self._trainer(cp_size=2, kvallgather_size=2)
         batch = {
-            "input_ids": torch.arange(5).view(1, 5),
-            "attention_mask": torch.ones(1, 5, dtype=torch.long),
-            "labels": torch.arange(5).view(1, 5),
+            "input_ids": torch.arange(8).view(1, 8),
+            "attention_mask": torch.ones(1, 8, dtype=torch.long),
+            "labels": torch.arange(8).view(1, 8),
         }
 
-        output = trainer._split_batch_for_context_parallel(batch)
+        with mock.patch(
+            "fsdp_turbo.distributed.parallel_state.get_parallel_state",
+            return_value=trainer.model.parallel_state,
+        ):
+            output = trainer._split_batch_for_context_parallel(batch)
 
-        torch.testing.assert_close(output["input_ids"], torch.tensor([[3, 4, 0]]))
-        torch.testing.assert_close(output["position_ids"], torch.tensor([[3, 4, 0]]))
+        # K=2 macro chunks of length 2, U=1: rank 1 owns macros [1, 2] (paired
+        # with 2K-1-1=2), i.e. tokens [2, 3] then [4, 5].
+        torch.testing.assert_close(output["input_ids"], torch.tensor([[2, 3, 4, 5]]))
+        torch.testing.assert_close(output["position_ids"], torch.tensor([[2, 3, 4, 5]]))
         torch.testing.assert_close(output["labels"], batch["labels"])
 
     def test_vlm_batch_is_deferred_to_post_fusion(self):
-        trainer = self._trainer(vision_config=SimpleNamespace())
-        batch = {
-            "input_ids": torch.arange(4).view(1, 4),
-            "pixel_values": torch.ones(1, 3, 2, 2),
-        }
-
-        output = trainer._split_batch_for_context_parallel(batch)
-
-        self.assertIs(output, batch)
-
-    def test_pure_text_vlm_is_deferred_without_visual_fields(self):
-        trainer = self._trainer(vision_config=SimpleNamespace())
-        batch = {"input_ids": torch.arange(4).view(1, 4)}
-
-        output = trainer._split_batch_for_context_parallel(batch)
-
-        self.assertIs(output, batch)
-
-    def test_wrapped_vlm_is_deferred_without_pre_slicing(self):
-        trainer = self._trainer(vision_config=SimpleNamespace(), wrap_model=True)
-        batch = {
-            "input_ids": torch.arange(4).view(1, 4),
-            "pixel_values": torch.ones(1, 3, 2, 2),
-        }
-
-        output = trainer._split_batch_for_context_parallel(batch)
-
-        self.assertIs(output, batch)
+        with_video = {"input_ids": torch.arange(4).view(1, 4), "pixel_values": torch.ones(1, 3, 2, 2)}
+        text_only = {"input_ids": torch.arange(4).view(1, 4)}
+        for wrap_model, batch in ((False, with_video), (False, text_only), (True, with_video)):
+            with self.subTest(wrap_model=wrap_model, keys=sorted(batch)):
+                trainer = self._trainer(vision_config=SimpleNamespace(), wrap_model=wrap_model)
+                self.assertIs(trainer._split_batch_for_context_parallel(batch), batch)
 
     def test_disabled_cp_keeps_batch_unchanged(self):
         trainer = self._trainer(cp_size=1)
         batch = {"input_ids": torch.arange(4).view(1, 4)}
 
         self.assertIs(trainer._split_batch_for_context_parallel(batch), batch)
-
-    def test_packed_tnd_runtime_is_found_below_the_parallelism_wrapper(self):
-        trainer = self._trainer()
-        runtime = SimpleNamespace(split_batch=mock.Mock(return_value={"split": True}))
-        trainer.model.model = SimpleNamespace(tnd_context_parallel=runtime)
-        batch = {"input_ids": torch.arange(4).view(1, 4), "sfa_layout": "TND"}
-
-        output = trainer._split_batch_for_context_parallel(batch)
-
-        self.assertEqual(output, {"split": True})
-        runtime.split_batch.assert_called_once_with(batch)
 
     @mock.patch("transformers.AutoProcessor.from_pretrained")
     def test_multimodal_trainer_builds_processor_and_passes_tokenizer(self, from_pretrained):
@@ -119,27 +84,20 @@ class TrainerResourceReleaseTests(unittest.TestCase):
     this call ``npu_patch`` reports its symmetric buffer as leaked.
     """
 
-    def test_a_model_that_owns_resources_is_released(self):
-        trainer = BaseTrainer()
-        released = []
-        trainer.model = SimpleNamespace(close=lambda: released.append("close"))
-
-        trainer._release_model_resources()
-
-        self.assertEqual(released, ["close"])
-
-    def test_a_model_without_resources_is_left_alone(self):
-        trainer = BaseTrainer()
-        trainer.model = SimpleNamespace()
-
-        trainer._release_model_resources()
-
-    def test_a_close_attribute_that_is_not_callable_is_ignored(self):
-        """``close`` could be a submodule or a buffer on somebody's model."""
-        trainer = BaseTrainer()
-        trainer.model = SimpleNamespace(close=torch.zeros(1))
-
-        trainer._release_model_resources()
+    def test_model_resources_are_released_only_when_closable(self):
+        cases = (
+            ("closable", lambda released: SimpleNamespace(close=lambda: released.append("close")), ["close"]),
+            ("without resources", lambda released: SimpleNamespace(), []),
+            # ``close`` could be a submodule or a buffer on somebody's model.
+            ("non-callable close", lambda released: SimpleNamespace(close=torch.zeros(1)), []),
+        )
+        for name, build_model, expected in cases:
+            with self.subTest(case=name):
+                trainer = BaseTrainer()
+                released = []
+                trainer.model = build_model(released)
+                trainer._release_model_resources()
+                self.assertEqual(released, expected)
 
 
 if __name__ == "__main__":

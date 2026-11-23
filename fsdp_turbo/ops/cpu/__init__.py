@@ -51,11 +51,10 @@ from fsdp_turbo.ops.cpu.qsa import qsa_compress_block_keys_cpu, qsa_reference_ma
 from fsdp_turbo.ops.cpu.rms_norm import rms_norm_cpu
 from fsdp_turbo.ops.cpu.rope import rope_torch
 from fsdp_turbo.ops.cpu.sinkhorn import hc_split_sinkhorn_cpu
-from fsdp_turbo.ops.cpu.sparse_attention import indexed_sparse_attention_torch, sparse_flash_attention_torch
+from fsdp_turbo.ops.cpu.sparse_attention import indexed_sparse_attention_torch
 from fsdp_turbo.ops.cpu.situ_glu import situ_glu_cpu
 from fsdp_turbo.ops.cpu.flash_attn import flash_attention_cpu
 from fsdp_turbo.ops.cpu.rotary_mul import rotary_mul_cpu
-from fsdp_turbo.ops.cpu.lightning_indexer import lightning_indexer_topk_cpu, lightning_indexer_kl_loss_cpu
 from fsdp_turbo.ops.cpu.tilekernels_engram import tilekernels_engram_gate_cpu
 
 from fsdp_turbo.ops.cpu.sparse_indexer_loss import sparse_indexer_gradient_torch
@@ -63,8 +62,6 @@ from fsdp_turbo.ops.cpu.sparse_indexer_loss import sparse_indexer_gradient_torch
 from fsdp_turbo.ops.cpu.vision_flash_attention import fused_vision_flash_attention_cpu
 
 __all__ = [
-    'lightning_indexer_topk_cpu',
-    'lightning_indexer_kl_loss_cpu',
     'lightning_indexer_cpu',
     'indexer_kl_loss_cpu',
     'selected_attention_cpu',
@@ -112,7 +109,6 @@ __all__ = [
     'rope_torch',
     'hc_split_sinkhorn_cpu',
     'indexed_sparse_attention_torch',
-    'sparse_flash_attention_torch',
     'mx_to_block_mx_quant_cpu',
     'situ_glu_cpu',
     'flash_attention_cpu',

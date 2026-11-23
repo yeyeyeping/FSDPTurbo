@@ -16,6 +16,8 @@ import torch
 import torch.distributed as dist
 from torch.distributed._functional_collectives import all_gather_tensor_autograd
 
+from fsdp_turbo.distributed.context_parallel.batch import load_balanced_chunk_ids
+
 
 def kv_allgather(
     input_: torch.Tensor,
@@ -41,6 +43,77 @@ def kv_allgather(
         return input_
 
     return all_gather_tensor_autograd(input_.contiguous(), gather_dim=gather_dim, group=process_group)
+
+
+def regroup_macro_blocks(tensor: torch.Tensor, seq_dim: int, ulysses_size: int, micro_len: int) -> torch.Tensor:
+    """Turn the interleaved Ulysses gather order into two contiguous macro blocks.
+
+    After an all-to-all/all-gather over ``U`` ranks, each rank's local
+    ``[macro A micro || macro B micro]`` contributions arrive rank-major as
+    ``[A_0, B_0, A_1, B_1, ...]``.  Viewing that sequence as
+    ``[U, 2, micro_len]`` and swapping the first two axes yields
+    ``[A_0, ..., A_(U-1), B_0, ..., B_(U-1)]``.
+    """
+    seq_dim %= tensor.dim()
+    expected = 2 * ulysses_size * micro_len
+    if tensor.size(seq_dim) != expected:
+        raise ValueError(
+            f"regroup_macro_blocks expects sequence length {expected} "
+            f"(2 * {ulysses_size} * {micro_len}); got {tensor.size(seq_dim)}."
+        )
+    shape = tensor.shape
+    view = tensor.reshape(shape[:seq_dim] + (ulysses_size, 2, micro_len) + shape[seq_dim + 1 :])
+    view = view.transpose(seq_dim, seq_dim + 1)
+    return view.reshape(shape[:seq_dim] + (expected,) + shape[seq_dim + 1 :])
+
+
+def interleave_macro_blocks(tensor: torch.Tensor, seq_dim: int, ulysses_size: int, micro_len: int) -> torch.Tensor:
+    """Inverse of :func:`regroup_macro_blocks` for the output all-to-all."""
+    seq_dim %= tensor.dim()
+    expected = 2 * ulysses_size * micro_len
+    if tensor.size(seq_dim) != expected:
+        raise ValueError(
+            f"interleave_macro_blocks expects sequence length {expected} "
+            f"(2 * {ulysses_size} * {micro_len}); got {tensor.size(seq_dim)}."
+        )
+    shape = tensor.shape
+    view = tensor.reshape(shape[:seq_dim] + (2, ulysses_size, micro_len) + shape[seq_dim + 1 :])
+    view = view.transpose(seq_dim, seq_dim + 1)
+    return view.reshape(shape[:seq_dim] + (expected,) + shape[seq_dim + 1 :])
+
+
+def gather_kv_axis_and_reorder(
+    tensor: torch.Tensor,
+    kv_group: dist.ProcessGroup,
+    seq_dim: int,
+    kv_size: int,
+) -> torch.Tensor:
+    """All-gather the KV axis and reorder the paired chunks to global order.
+
+    Each rank contributes two chunks (``[A_k, B_k]``, total ``2s``).  The
+    KV-axis all-gather therefore lays them out as
+    ``[M_0, M_(2K-1), M_1, M_(2K-2), ...]``; ``load_balanced_chunk_ids``
+    selects the global order ``[M_0, ..., M_(2K-1)]``.
+    """
+    seq_dim %= tensor.dim()
+    local_seq = tensor.size(seq_dim)
+    if local_seq % 2 != 0:
+        raise ValueError(f"KV-AllGather expects an even local sequence length; got {local_seq}.")
+    chunk_len = local_seq // 2
+    gathered = kv_allgather(tensor, kv_group, gather_dim=seq_dim)
+    shape = gathered.shape
+    view = gathered.reshape(shape[:seq_dim] + (2 * kv_size, chunk_len) + shape[seq_dim + 1 :])
+    ids = load_balanced_chunk_ids(kv_size, device=gathered.device)
+    view = view.index_select(seq_dim, ids)
+    return view.reshape(shape[:seq_dim] + (kv_size * local_seq,) + shape[seq_dim + 1 :])
+
+
+__all__ = [
+    "kv_allgather",
+    "regroup_macro_blocks",
+    "interleave_macro_blocks",
+    "gather_kv_axis_and_reorder",
+]
 
 
 def get_kv_allgather_context():

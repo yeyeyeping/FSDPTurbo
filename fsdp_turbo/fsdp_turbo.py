@@ -132,12 +132,7 @@ class FSDPTurbo(torch.nn.Module):
             return
         ulysses_enabled = self.config.distributed.ulysses_parallel_size > 1
         kcp_enabled = self.config.distributed.kcp_parallel_size > 1
-        # Qwen4-Exp class-forward patches own both the QSA/Ulysses layout and
-        # the KV-AllGather path.  Install them for pure KV-AllGather runs as
-        # well (Ulysses size 1); the size-1 Ulysses group makes its all-to-all
-        # a no-op while the flattened CP group still spans KV ranks.
         cp_enabled = self.parallel_state.get_cp_group_size() > 1
-        # Packed TND installs even at one KV rank; other CP modes need >1.
         if cp_plan.tnd_enabled or self.parallel_state.get_kvallgather_group_size() > 1:
             self.model = kv_allgather_context_parallelize_modules(
                 self.model,
@@ -164,7 +159,11 @@ class FSDPTurbo(torch.nn.Module):
         # Attention wrappers compose on their own axes. A causal-LM loss must
         # instead see the complete context-parallel domain and is installed once.
         if self.parallel_state.get_cp_group_size() > 1 and cp_plan.loss_function_patches:
-            apply_cp_loss_patches(cp_plan.loss_function_patches, self.parallel_state.get_cp_group())
+            apply_cp_loss_patches(
+                cp_plan.loss_function_patches,
+                self.parallel_state.get_cp_group(),
+                balanced_kv=cp_plan.kv_allgather_native and self.parallel_state.get_kvallgather_group_size() > 1,
+            )
 
     def apply_ep_modules(self) -> None:
         """Install EP and pass quantization metadata to its framework-owned setup."""

@@ -734,7 +734,18 @@ class BaseTrainer:
         if self._is_vlm_model():
             return batch
 
-        from fsdp_turbo.distributed.context_parallel.batch import split_sequence_batch
+        from fsdp_turbo.distributed.context_parallel.batch import (
+            split_sequence_batch,
+            split_sequence_batch_balanced,
+        )
+
+        if parallel_state.get_kvallgather_group_size() > 1:
+            return split_sequence_batch_balanced(
+                batch,
+                group=parallel_state.get_cp_group(),
+                sequence_keys=("input_ids", "attention_mask", "mm_token_type_ids"),
+                build_position_ids=True,
+            )
 
         cp_plan = self.config.distributed.cp_plan if self.config is not None else None
         return split_sequence_batch(

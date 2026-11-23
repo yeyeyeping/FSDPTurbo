@@ -343,7 +343,7 @@ class _AllToAll(torch.autograd.Function):
             tuple: The gradient of the input with respect to the loss and `None` for other arguments.
         """
         grad_output = _all_to_all(grad_output, ctx.process_group, ctx.gather_dim, ctx.scatter_dim, ctx.scatter_size)
-        return (grad_output, None, None, None, None, None)
+        return (grad_output, None, None, None, None)
 
 
 def _split(

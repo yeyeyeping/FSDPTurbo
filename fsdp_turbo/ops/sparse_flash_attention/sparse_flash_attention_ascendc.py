@@ -26,7 +26,9 @@ import logging
 import torch
 import torch_npu
 
-from fsdp_turbo.ops.registry import get_op, register_op
+from fsdp_turbo.ops.registry import register_op
+
+from .sparse_flash_attention_eager import sparse_flash_attention_eager
 from fsdp_turbo.utils.log import log_warning_once
 
 logger = logging.getLogger(__name__)
@@ -163,8 +165,8 @@ class SparseFlashAttentionFunction(torch.autograd.Function):
         )
 
 
-@register_op("sparse_flash_attention", "npu")
-def _sparse_flash_attention_npu(
+@register_op("sparse_flash_attention", "ascendc", devices=("npu",))
+def sparse_flash_attention_ascendc(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
@@ -177,6 +179,7 @@ def _sparse_flash_attention_npu(
     *,
     cu_seqlens: torch.Tensor | None = None,
     return_softmax_stats: bool = False,
+    query_offset: int | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Attention over the indexer's top-k keys, without a dense mask.
 
@@ -185,13 +188,22 @@ def _sparse_flash_attention_npu(
     ``S <= KV`` is a KV-AllGather prefix aligned to the key end by
     ``sparse_mode=3``; TND inputs and stats requests use CANN SFA/SFAG.
     """
+    if query_offset is not None:
+        if cu_seqlens is not None:
+            raise ValueError("query_offset is not supported for TND inputs.")
+        if query_offset + query.shape[1] != key.shape[1]:
+            raise ValueError(
+                "sparse_flash_attention expects the query block to be the suffix of the key prefix "
+                f"(query_offset={query_offset}, query_length={query.shape[1]}, "
+                f"key_length={key.shape[1]})."
+            )
     use_cann = cu_seqlens is not None or return_softmax_stats
     if not use_cann and not _HAS_TORCH_NPU_SFA:
         log_warning_once(
             logger,
             "Operator 'sparse_flash_attention' not available for device 'npu', falling back to CPU implementation",
         )
-        return get_op("sparse_flash_attention", "cpu")(
+        return sparse_flash_attention_eager(
             query,
             key,
             value,
@@ -201,6 +213,7 @@ def _sparse_flash_attention_npu(
             query_rope,
             key_rope,
             sparse_mode,
+            query_offset=query_offset,
         )
     if not use_cann and query.shape[-1] != SFA_QK_HEAD_DIM:
         raise NotImplementedError(
@@ -264,7 +277,7 @@ def _sparse_flash_attention_npu(
 
 # GLM uses this export to check availability of the legacy torch_npu path.
 # The registered dispatcher also supports CANN-only installations.
-sparse_flash_attention_npu = _sparse_flash_attention_npu if _HAS_TORCH_NPU_SFA else None
+sparse_flash_attention_npu = sparse_flash_attention_ascendc if _HAS_TORCH_NPU_SFA else None
 
 
-__all__ = ["sparse_flash_attention_npu"]
+__all__ = ["sparse_flash_attention_ascendc", "sparse_flash_attention_npu"]

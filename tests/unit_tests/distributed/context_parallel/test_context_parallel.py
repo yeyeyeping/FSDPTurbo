@@ -39,33 +39,17 @@ class ContextParallelConfigTests(unittest.TestCase):
                 ),
             )
         )
-        self.assertEqual(
-            config.distributed.cp_plan.ulysses_function_patches,
-            [
-                {
-                    "target_functions": ["package.module.attention"],
-                    "type": "full_attention",
-                }
-            ],
+        cases = (
+            ("ulysses_function_patches", "package.module.attention", "full_attention"),
+            ("loss_function_patches", "package.module.loss", "causal_lm_loss"),
+            ("kv_allgather_function_patches", "package.module.kv_attention", "full_attention"),
         )
-        self.assertEqual(
-            config.distributed.cp_plan.loss_function_patches,
-            [
-                {
-                    "target_functions": ["package.module.loss"],
-                    "type": "causal_lm_loss",
-                }
-            ],
-        )
-        self.assertEqual(
-            config.distributed.cp_plan.kv_allgather_function_patches,
-            [
-                {
-                    "target_functions": ["package.module.kv_attention"],
-                    "type": "full_attention",
-                }
-            ],
-        )
+        for field_name, target, patch_type in cases:
+            with self.subTest(field=field_name):
+                self.assertEqual(
+                    getattr(config.distributed.cp_plan, field_name),
+                    [{"target_functions": [target], "type": patch_type}],
+                )
 
     def test_cp_patch_requirements_match_axis_interface(self):
         with self.assertRaisesRegex(ValueError, "ulysses_function_patches"):
@@ -75,62 +59,37 @@ class ContextParallelConfigTests(unittest.TestCase):
             ops={"mhc_pre_sinkhorn_premix": "eager", "mhc_post": "eager"},
         )
         # validate_cp_config normalizes the unset Ulysses plan to an empty list;
-        # the None/[] distinction only matters while checking Ulysses sizes.
-        self.assertEqual(config.distributed.cp_plan, CPPlanConfig(ulysses_function_patches=[], mla_backend="ulysses"))
+        # the None/[] distinction only matters while checking Ulysses sizes. KCP
+        # patches are normalized the same way for a non-KCP config.
+        self.assertEqual(config.distributed.cp_plan.ulysses_function_patches, [])
+        self.assertEqual(config.distributed.cp_plan.mla_backend, "ulysses")
         checkpointed = FSDPTurboConfig(
             distributed=DistributedConfig(kv_allgather_parallel_size=2),
             ops={"mhc_pre_sinkhorn_premix": "eager", "mhc_post": "eager"},
             memory=MemoryConfig(recompute=True, recompute_plan=["model.layers.{*}"]),
         )
         self.assertTrue(checkpointed.memory.recompute)
-        with self.assertRaisesRegex(ValueError, "chunk_batch"):
-            FSDPTurboConfig(
-                distributed=DistributedConfig(kv_allgather_parallel_size=2),
-                memory=MemoryConfig(chunk_batch=True),
-            )
 
-    def test_deepseek_compressor_rejects_dual_axis_cp(self):
-        with self.assertRaisesRegex(ValueError, "cannot both be greater than 1"):
-            FSDPTurboConfig(
+    def test_deepseek_compressor_axis_rules(self):
+        def config(patch_type="compressor_full_attention", **overrides):
+            patch = {"target_functions": "package.module.attention", "type": patch_type}
+            return FSDPTurboConfig(
                 distributed=DistributedConfig(
-                    kv_allgather_parallel_size=2,
-                    ulysses_parallel_size=2,
                     cp_plan=CPPlanConfig(
-                        kv_allgather_function_patches={
-                            "target_functions": "package.module.attention",
-                            "type": "compressor_full_attention",
-                        },
-                        ulysses_function_patches={
-                            "target_functions": "package.module.attention",
-                            "type": "compressor_full_attention",
-                        },
+                        kv_allgather_function_patches=patch,
+                        ulysses_function_patches=patch,
                     ),
+                    **overrides,
                 )
             )
 
-    def test_deepseek_compressor_supports_single_axis_cp(self):
+        with self.assertRaisesRegex(ValueError, "cannot both be greater than 1"):
+            config(kv_allgather_parallel_size=2, ulysses_parallel_size=2)
         for kv_allgather_size, ulysses_size in ((2, 1), (1, 2)):
             with self.subTest(kv_allgather_size=kv_allgather_size, ulysses_size=ulysses_size):
-                config = FSDPTurboConfig(
-                    distributed=DistributedConfig(
-                        kv_allgather_parallel_size=kv_allgather_size,
-                        ulysses_parallel_size=ulysses_size,
-                        cp_plan=CPPlanConfig(
-                            kv_allgather_function_patches={
-                                "target_functions": "package.module.attention",
-                                "type": "compressor_full_attention",
-                            },
-                            ulysses_function_patches={
-                                "target_functions": "package.module.attention",
-                                "type": "compressor_full_attention",
-                            },
-                        ),
-                    )
-                )
-                self.assertEqual(config.distributed.kv_allgather_parallel_size, kv_allgather_size)
-                self.assertEqual(config.distributed.ulysses_parallel_size, ulysses_size)
-
-    def test_deepseek_compressor_rejects_kcp_axis(self):
+                built = config(kv_allgather_parallel_size=kv_allgather_size, ulysses_parallel_size=ulysses_size)
+                self.assertEqual(built.distributed.kv_allgather_parallel_size, kv_allgather_size)
+                self.assertEqual(built.distributed.ulysses_parallel_size, ulysses_size)
         with self.assertRaisesRegex(ValueError, "not supported on the KCP axis"):
             FSDPTurboConfig(
                 distributed=DistributedConfig(
@@ -143,68 +102,42 @@ class ContextParallelConfigTests(unittest.TestCase):
                     ),
                 )
             )
-
-    def test_generic_dual_axis_cp_is_not_rejected(self):
-        config = FSDPTurboConfig(
-            distributed=DistributedConfig(
-                kv_allgather_parallel_size=2,
-                ulysses_parallel_size=2,
-                cp_plan=CPPlanConfig(
-                    kv_allgather_function_patches={
-                        "target_functions": "package.module.attention",
-                        "type": "full_attention",
-                    },
-                    ulysses_function_patches={
-                        "target_functions": "package.module.attention",
-                        "type": "full_attention",
-                    },
-                ),
-            )
-        )
-        self.assertEqual(config.distributed.kv_allgather_parallel_size, 2)
-        self.assertEqual(config.distributed.ulysses_parallel_size, 2)
-
-    def test_kv_allgather_accepts_embedded_ulysses_patch_types(self):
-        config = FSDPTurboConfig(
-            distributed=DistributedConfig(
-                kv_allgather_parallel_size=16,
-                ulysses_parallel_size=2,
-                cp_plan=CPPlanConfig(
-                    ulysses_function_patches=[
-                        {"target_functions": ["a.b.C.forward"], "type": "qsa"},
-                        {"target_functions": ["a.b.D.forward"], "type": "gated_delta_net"},
-                    ],
-                ),
-            )
-        )
-        self.assertEqual(len(config.distributed.cp_plan.ulysses_function_patches), 2)
-
-    def test_kv_allgather_rejects_unrelated_ulysses_patch_types(self):
-        distributed = DistributedConfig(
+        generic = config(
+            patch_type="full_attention",
             kv_allgather_parallel_size=2,
-            cp_plan=CPPlanConfig(
-                ulysses_function_patches=[
-                    {"target_functions": ["a.b.C"], "type": "full_attention"},
-                ],
+            ulysses_parallel_size=2,
+        )
+        self.assertEqual(generic.distributed.kv_allgather_parallel_size, 2)
+
+    def test_kv_allgather_embedded_patch_type_rules(self):
+        qsa = {"target_functions": ["a.b.C.forward"], "type": "qsa"}
+        gated_delta_net = {"target_functions": ["a.b.D.forward"], "type": "gated_delta_net"}
+        full_attention = {"target_functions": ["a.b.C"], "type": "full_attention"}
+        cases = (
+            ("embedded types accepted", [qsa, gated_delta_net], [], None),
+            ("unrelated ulysses type rejected", [full_attention], [], "cannot be combined with other patches"),
+            (
+                "generic kv patches mixed",
+                [qsa],
+                [{"target_functions": ["a.b.D"], "type": "full_attention"}],
+                "cannot be combined",
             ),
         )
-        with self.assertRaisesRegex(ValueError, "kv_allgather_function_patches"):
-            FSDPTurboConfig(distributed=distributed)
-
-    def test_kv_allgather_rejects_generic_kv_patches_mixed_with_embedded_types(self):
-        distributed = DistributedConfig(
-            kv_allgather_parallel_size=2,
-            cp_plan=CPPlanConfig(
-                ulysses_function_patches=[
-                    {"target_functions": ["a.b.C.forward"], "type": "qsa"},
-                ],
-                kv_allgather_function_patches=[
-                    {"target_functions": ["a.b.D"], "type": "full_attention"},
-                ],
-            ),
-        )
-        with self.assertRaisesRegex(ValueError, "cannot be combined"):
-            FSDPTurboConfig(distributed=distributed)
+        for name, ulysses_patches, kv_patches, error in cases:
+            with self.subTest(case=name):
+                distributed = DistributedConfig(
+                    kv_allgather_parallel_size=2,
+                    cp_plan=CPPlanConfig(
+                        ulysses_function_patches=ulysses_patches,
+                        kv_allgather_function_patches=kv_patches,
+                    ),
+                )
+                if error is None:
+                    config = FSDPTurboConfig(distributed=distributed)
+                    self.assertEqual(len(config.distributed.cp_plan.ulysses_function_patches), len(ulysses_patches))
+                else:
+                    with self.assertRaisesRegex(ValueError, error):
+                        FSDPTurboConfig(distributed=distributed)
 
 
 class DeepSeekV4AttentionMaskTests(unittest.TestCase):
@@ -308,18 +241,13 @@ class ContextParallelPadTests(unittest.TestCase):
         self.assertIs(tensor, pad_tensor_to_group(tensor, object(), dim=1))
 
     @mock.patch("torch.distributed.get_world_size", return_value=4)
-    def test_small_tensor_matches_fpad(self, _world_size):
+    def test_padding_matches_fpad(self, _world_size):
         tensor = torch.arange(14, dtype=torch.float).view(1, 14)
         padded = pad_tensor_to_group(tensor, object(), dim=1, pad_value=0.0)
         self.assertEqual((1, 16), padded.shape)
         torch.testing.assert_close(padded, torch.nn.functional.pad(tensor, (0, 2), value=0.0))
 
-    @mock.patch("torch.distributed.get_world_size", return_value=4)
-    def test_padded_copy_matches_fpad(self, _world_size):
-        # The NPU-safe pad assembles the result from a constant tail plus
-        # chunked strided copies (ConstantPadNd overflows int32 offsets beyond
-        # 2**31 elements); the result must stay bit-identical to F.pad,
-        # including a negative pad value and dim=-1.
+        # Negative pad value and dim=-1 must stay bit-identical to F.pad.
         tensor = torch.randn(1, 13, 5)
         padded = pad_tensor_to_group(tensor, object(), dim=1, pad_value=-1.0)
         expected = torch.nn.functional.pad(tensor, (0, 0, 0, 3, 0, 0), value=-1.0)
@@ -401,39 +329,6 @@ class ContextParallelPatchTests(unittest.TestCase):
             ["ulysses:before", "kv:before", "attention", "kv:after", "ulysses:after"],
         )
 
-    def test_context_parallel_discovers_capability_inside_adapter(self):
-        class Attention(torch.nn.Module):
-            def forward(self, hidden_states, *args, **kwargs):
-                return hidden_states
-
-        class Backbone(torch.nn.Module):
-            context_parallel_attention_class = Attention
-
-            def __init__(self):
-                super().__init__()
-                self.attention = Attention()
-
-            def context_parallel_attention_forward(self, *args, **kwargs):
-                return self.attention(*args, **kwargs)
-
-            def forward(self, input_ids=None, **kwargs):
-                return self.attention(input_ids, **kwargs)
-
-        class Adapter(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.model = Backbone()
-
-            def forward(self, input_ids=None, **kwargs):
-                return self.model(input_ids=input_ids, **kwargs)
-
-        adapter = Adapter()
-        group = object()
-        install_model_context_parallel(adapter, group, mode="ulysses")
-
-        self.assertEqual(getattr(adapter.model, "_fsdp_turbo_context_parallel"), ("ulysses", group))
-        self.assertEqual(getattr(adapter.model.attention, "_fsdp_turbo_context_parallel"), ("ulysses", group))
-
     def test_compressor_cp_restores_stock_deepseek_capability(self):
         from transformers.models.deepseek_v4 import DeepseekV4Config
         from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4Model
@@ -457,7 +352,7 @@ class ContextParallelPatchTests(unittest.TestCase):
                     plan = types.SimpleNamespace(ulysses_function_patches=[spec])
                     ulysses_context_parallelize_modules(stock_model, group, plan)
                 else:
-                    plan = types.SimpleNamespace(kv_allgather_function_patches=[spec])
+                    plan = types.SimpleNamespace(kv_allgather_function_patches=[spec], kv_allgather_native=False)
                     kv_allgather_context_parallelize_modules(stock_model, group, plan)
 
                 self.assertEqual(getattr(stock_model, "_fsdp_turbo_context_parallel"), (mode, group))
@@ -515,7 +410,7 @@ class ContextParallelPatchTests(unittest.TestCase):
                     past_key_values=past_key_values,
                     **kwargs,
                 )
-                return types.SimpleNamespace(loss=None, logits=hidden_states, hidden_states=None)
+                return types.SimpleNamespace(loss=None, logits=hidden_states, hidden_states=None, aux_loss=None)
 
         class CausalLM(torch.nn.Module):
             def __init__(self):

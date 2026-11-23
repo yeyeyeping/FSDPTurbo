@@ -166,9 +166,9 @@ def test_native_dsa_packing_logits_kl_and_gradients(accelerator, lengths, query_
 @pytest.mark.parametrize("deterministic", [False, True])
 def test_native_96_head_kl_matches_cpu_reference(accelerator, packed, deterministic):
     """PR14709 KL must match independent FP32 loss/gradients in both layouts."""
-    from fsdp_turbo.ops.cpu.lightning_indexer import lightning_indexer_kl_loss_cpu
     from fsdp_turbo.ops.lightning_indexer import lightning_indexer_topk, lightning_indexer_kl_loss
-    from fsdp_turbo.ops.sparse_attention import sparse_flash_attention
+    from fsdp_turbo.ops.lightning_indexer.lightning_indexer_eager import lightning_indexer_kl_loss_eager
+    from fsdp_turbo.ops.sparse_flash_attention import sparse_flash_attention
 
     previous_deterministic = torch.are_deterministic_algorithms_enabled()
     try:
@@ -199,7 +199,7 @@ def test_native_96_head_kl_matches_cpu_reference(accelerator, packed, determinis
             *index_inputs, *attention_inputs, indices, maximum, denominator, 192**-0.5, boundaries
         )
         reference_index = [tensor.detach().float().cpu().requires_grad_() for tensor in index_inputs]
-        reference_loss = lightning_indexer_kl_loss_cpu(
+        reference_loss = lightning_indexer_kl_loss_eager(
             *reference_index,
             *[tensor.float().cpu() for tensor in attention_inputs],
             indices.cpu(),

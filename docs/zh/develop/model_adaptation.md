@@ -118,6 +118,7 @@ distributed:
 
 - Ulysses：在`cp_plan`中显式声明`ulysses_function_patches: []`（如GLM-5.3-Flash）；完全不写该键且`ulysses_parallel_size > 1`时校验报错。
 - KCP：设置`kcp_parallel_size > 1`，并保持`kcp_function_patches: []`（如GLM-5.3-Flash：MLA/DSA层走KV-AllGather + 矩阵吸收，KDA层走KCP状态并行）；完全不写该键且`kcp_parallel_size > 1`时校验报错。
+- 原生KV-AllGather：设置`distributed.kv_allgather_parallel_size > 1`，并在`cp_plan`中声明`kv_allgather_native: true`（如GLM-5.2）；模型在attention内完成KV gather，可与`ulysses_parallel_size > 1`组合，无需`kv_allgather_function_patches`。
 
 ### 专家并行（MoE模型，可选）
 

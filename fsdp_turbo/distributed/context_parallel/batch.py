@@ -76,6 +76,144 @@ def split_tensor_to_group(tensor, group, dim: int = 1):
     return shard.contiguous()
 
 
+def load_balanced_chunk_ids(cp_size: int, device: torch.device | str | None = None) -> torch.Tensor:
+    """Reorder ids for an all-gathered ``[2 * cp_size, chunk]`` KV buffer.
+
+    With ``cp_size = P`` each rank contributes two chunks
+    ``[C_r, C_(2P-1-r)]``.  The rank-major all-gather layout is therefore
+    ``[C0, C_(2P-1), C1, C_(2P-2), ...]``; selecting with these ids returns
+    the global order ``[C0, C1, ..., C_(2P-1)]``.
+    """
+    if isinstance(cp_size, bool) or not isinstance(cp_size, int) or cp_size < 1:
+        raise ValueError(f"cp_size must be a positive integer; got {cp_size!r}.")
+    ids = torch.empty(2 * cp_size, dtype=torch.long, device=device)
+    ranks = torch.arange(cp_size, dtype=torch.long, device=device)
+    ids[:cp_size] = 2 * ranks
+    ids[cp_size:] = 2 * cp_size - 2 * ranks - 1
+    return ids
+
+
+def balanced_cp_indices(
+    seq_len: int,
+    kv_size: int,
+    ulysses_size: int,
+    kv_rank: int,
+    ulysses_rank: int,
+    device: torch.device | str | None = None,
+) -> torch.Tensor:
+    """Global token indices owned by a rank under the nested 2-D split.
+
+    ``K`` macro chunks of length ``s = seq_len / (2K)`` are paired
+    ``(k, 2K-1-k)``; inside each macro the ``U`` Ulysses ranks own contiguous
+    micro chunks of length ``m = s / U``.  The returned order is
+    ``[macro A micro, macro B micro]``, matching the local tensor layout.
+    """
+    if isinstance(kv_size, bool) or not isinstance(kv_size, int) or kv_size < 1:
+        raise ValueError(f"kv_size must be a positive integer; got {kv_size!r}.")
+    if isinstance(ulysses_size, bool) or not isinstance(ulysses_size, int) or ulysses_size < 1:
+        raise ValueError(f"ulysses_size must be a positive integer; got {ulysses_size!r}.")
+    if not 0 <= kv_rank < kv_size:
+        raise ValueError(f"kv_rank must be in [0, {kv_size}); got {kv_rank}.")
+    if not 0 <= ulysses_rank < ulysses_size:
+        raise ValueError(f"ulysses_rank must be in [0, {ulysses_size}); got {ulysses_rank}.")
+
+    divisor = 2 * kv_size * ulysses_size
+    if seq_len % divisor != 0:
+        raise ValueError(
+            f"The sequence length ({seq_len}) must be divisible by 2 * kv_size * ulysses_size ({divisor})."
+        )
+    macro_len = seq_len // (2 * kv_size)
+    micro_len = macro_len // ulysses_size
+    first = kv_rank * macro_len + ulysses_rank * micro_len
+    second = (2 * kv_size - 1 - kv_rank) * macro_len + ulysses_rank * micro_len
+    offsets = torch.arange(micro_len, dtype=torch.long, device=device)
+    return torch.cat((first + offsets, second + offsets))
+
+
+def split_tensor_to_cp_group(
+    tensor: torch.Tensor, group: dist.ProcessGroup, dim: int = 1, pad_value: int | float = 0
+) -> torch.Tensor:
+    """Split a complete tensor over the active CP topology.
+
+    When KV-AllGather is enabled the nested balanced split is used (labels,
+    positions and model inputs all need the same selection); otherwise the
+    existing contiguous split is kept, including its padding behaviour.
+    """
+    from fsdp_turbo.distributed.parallel_state import get_parallel_state
+
+    parallel_state = get_parallel_state()
+    kv_size = parallel_state.get_kvallgather_group_size()
+    if kv_size > 1:
+        dim %= tensor.dim()
+        ulysses_size = parallel_state.get_ulysses_group_size()
+        index = balanced_cp_indices(
+            tensor.size(dim),
+            kv_size,
+            ulysses_size,
+            parallel_state.get_kvallgather_rank(),
+            parallel_state.get_ulysses_rank(),
+            device=tensor.device,
+        )
+        return tensor.index_select(dim, index)
+
+    return split_tensor_to_group(pad_tensor_to_group(tensor, group, dim, pad_value), group, dim)
+
+
+def split_sequence_batch_balanced(
+    batch: dict[str, object],
+    group: dist.ProcessGroup,
+    split_dim: int = 1,
+    pad_values: dict[str, int] | None = None,
+    *,
+    sequence_keys: tuple[str, ...] = ("input_ids", "attention_mask", "mm_token_type_ids"),
+    build_position_ids: bool = False,
+) -> dict[str, object]:
+    """Split inputs with the nested balanced ``K x U`` KV-AllGather layout.
+
+    Every rank receives the micro chunk ``u`` of macro chunks ``k`` and
+    ``2K-1-k`` (local order ``[A || B]``).  Labels stay complete; the loss
+    performs the global shift and uses :func:`split_tensor_to_cp_group` so the
+    label layout matches the local logits.
+    """
+    from fsdp_turbo.distributed.parallel_state import get_parallel_state
+
+    parallel_state = get_parallel_state()
+    kv_size = parallel_state.get_kvallgather_group_size()
+    ulysses_size = parallel_state.get_ulysses_group_size()
+    if kv_size <= 1:
+        raise ValueError("split_sequence_batch_balanced requires kv_allgather_parallel_size > 1.")
+
+    batch = dict(batch)
+    input_ids = batch["input_ids"]
+    if build_position_ids and not isinstance(batch.get("position_ids"), torch.Tensor):
+        seq_len = input_ids.size(split_dim)
+        batch["position_ids"] = (
+            torch.arange(seq_len, device=input_ids.device).unsqueeze(0).expand(input_ids.size(0), -1)
+        )
+
+    seq_len = input_ids.size(split_dim)
+    index = balanced_cp_indices(
+        seq_len,
+        kv_size,
+        ulysses_size,
+        parallel_state.get_kvallgather_rank(),
+        parallel_state.get_ulysses_rank(),
+        device=input_ids.device,
+    )
+    for key in set(sequence_keys):
+        value = batch.get(key)
+        if not isinstance(value, torch.Tensor) or value.dim() <= split_dim:
+            continue
+        if value.size(split_dim) != seq_len:
+            continue
+        batch[key] = value.index_select(split_dim, index)
+
+    position_ids = batch.get("position_ids")
+    if isinstance(position_ids, torch.Tensor) and position_ids.size(-1) == seq_len:
+        batch["position_ids"] = position_ids.index_select(-1, index)
+    return batch
+
+
 def split_sequence_batch(
     batch: Mapping[str, object],
     group: dist.ProcessGroup,

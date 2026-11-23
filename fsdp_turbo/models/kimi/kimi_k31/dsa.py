@@ -25,7 +25,7 @@ from torch.nn import functional as F
 
 from fsdp_turbo.ops.flash_attn import flash_attention_forward
 from fsdp_turbo.ops.lightning_indexer import lightning_indexer_topk, lightning_indexer_kl_loss
-from fsdp_turbo.ops.sparse_attention import sparse_flash_attention
+from fsdp_turbo.ops.sparse_flash_attention import sparse_flash_attention
 from .configuration_kimi_k31 import KimiLinearConfig
 from .modeling_kimi_k31 import KimiK31ForConditionalGeneration as KimiK31BaseForConditionalGeneration
 from .modeling_kimi_linear import (

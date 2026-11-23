@@ -25,18 +25,29 @@ from fsdp_turbo.ops import (
     compressor,
     lightning_indexer,
     mhc,
+    sparse_flash_attention,
     sparse_flash_mla,
     sparse_lightning_indexer_kl_loss_grad,
 )
+from fsdp_turbo.utils.device import get_accelerator_name
 
 try:
-    import fsdp_turbo.ops.npu  # noqa: F401
-except ImportError:
-    pass
-try:
-    import fsdp_turbo.ops.cuda  # noqa: F401
-except ImportError:
-    pass
+    accelerator_name = get_accelerator_name()
+except RuntimeError:
+    # CPU-only environments keep the legacy "try both optional backends"
+    # behaviour so CPU unit tests do not depend on a device.
+    accelerator_name = None
+
+if accelerator_name in (None, 'npu'):
+    try:
+        import fsdp_turbo.ops.npu  # noqa: F401
+    except ImportError:
+        pass
+if accelerator_name in (None, 'cuda'):
+    try:
+        import fsdp_turbo.ops.cuda  # noqa: F401
+    except ImportError:
+        pass
 
 __all__ = [
     'register_op',
@@ -47,6 +58,7 @@ __all__ = [
     'block_sparse_attention',
     'compressor',
     'lightning_indexer',
+    'sparse_flash_attention',
     'sparse_flash_mla',
     'sparse_lightning_indexer_kl_loss_grad',
     'mhc',

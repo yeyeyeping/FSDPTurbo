@@ -67,7 +67,6 @@ from fsdp_turbo.ops.npu.vision_flash_attention import fused_vision_flash_attenti
 from fsdp_turbo.ops.npu.hf32_linear import hf32_linear_npu
 from fsdp_turbo.ops.npu.flash_attn import flash_attention_npu
 from fsdp_turbo.ops.npu.rotary_mul import rotary_mul_npu
-from fsdp_turbo.ops.npu.lightning_indexer import lightning_indexer_topk_npu, lightning_indexer_kl_loss_npu
 from fsdp_turbo.ops.npu.sparse_indexer_loss import sparse_indexer_gradient_npu
 
 _logger = logging.getLogger(__name__)
@@ -98,14 +97,8 @@ try:
     from fsdp_turbo.ops.npu.lightning_indexer_score import lightning_indexer_score_npu
 except ImportError:  # triton is optional; the package must still load without it
     lightning_indexer_score_npu = None
-try:
-    from fsdp_turbo.ops.npu.sparse_flash_attention import sparse_flash_attention_npu
-except ImportError:  # depends on the torch_npu wheel exposing the SFA op
-    sparse_flash_attention_npu = None
 
 __all__ = [
-    'lightning_indexer_topk_npu',
-    'lightning_indexer_kl_loss_npu',
     'lightning_indexer_npu',
     'indexer_kl_loss_npu',
     'selected_attention_npu',
@@ -153,7 +146,6 @@ __all__ = [
     'qsa_compress_block_keys_npu',
     'hc_split_sinkhorn_npu',
     'lightning_indexer_score_npu',
-    'sparse_flash_attention_npu',
     'mx_to_block_mx_quant_npu',
     'get_float4_dtype',
     'get_hifloat8_dtype',

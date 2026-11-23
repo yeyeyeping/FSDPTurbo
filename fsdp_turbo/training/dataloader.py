@@ -94,15 +94,7 @@ def build_dataloader(data_cfg, tokenizer=None, processor=None, *, cp_size: int =
             data_cfg=data_cfg,
         )
     else:
-        # Local file paths need an explicit builder name; HF hub datasets
-        # are loaded by name. Every local file keeps the historical
-        # json-builder routing (json/jsonl/txt alike); parquet is the one
-        # extension routed to its own builder.
-        if _is_local_file(data_cfg.dataset_path):
-            builder = "parquet" if str(data_cfg.dataset_path).lower().endswith(".parquet") else "json"
-            dataset = load_dataset(builder, data_files=data_cfg.dataset_path, split=data_cfg.split)
-        else:
-            dataset = load_dataset(data_cfg.dataset_path, data_cfg.dataset_config, split=data_cfg.split)
+        dataset = _load_text_dataset(data_cfg)
         dataset = _process_text_dataset(dataset, data_cfg, tokenizer) if tokenizer is not None else dataset
         collate_fn = None
 
@@ -211,6 +203,53 @@ def _is_local_jsonl(dataset_path):
         and os.path.isfile(dataset_path)
         and str(dataset_path).lower().endswith((".jsonl", ".jsonlines"))
     )
+
+
+_LOCAL_FILE_BUILDERS = {
+    ".json": "json",
+    ".jsonl": "json",
+    ".jsonlines": "json",
+    ".parquet": "parquet",
+    ".csv": "csv",
+    ".txt": "text",
+}
+
+
+def _load_text_dataset(data_cfg):
+    """Load a text dataset from a local file, directory, or hub dataset name.
+
+    ``load_dataset`` cannot infer a packaged builder from a bare local file
+    path, so local files are routed through the builder matching their
+    extension with explicit ``data_files``, the same style the multimodal
+    branch uses. Directories and hub dataset names keep the plain call.
+    """
+    from datasets import load_dataset
+
+    path = data_cfg.dataset_path
+    if isinstance(path, (str, os.PathLike)) and os.path.isfile(path):
+        suffix = os.path.splitext(str(path))[1].lower()
+        if suffix not in _LOCAL_FILE_BUILDERS:
+            raise ValueError(
+                f"Unsupported local data file {str(path)!r}; expected one of: "
+                + ", ".join(sorted(_LOCAL_FILE_BUILDERS))
+            )
+        if suffix == ".parquet":
+            # The text path only reads ``text_column``. Selecting it up front
+            # avoids materializing unrelated nested columns, which are large
+            # and are not readable with every pyarrow build
+            # ("Index not in dictionary bounds").
+            try:
+                return load_dataset(
+                    "parquet",
+                    data_files=path,
+                    split=data_cfg.split,
+                    columns=[data_cfg.text_column],
+                )
+            except TypeError:
+                # Older datasets releases do not expose ParquetConfig.columns.
+                pass
+        return load_dataset(_LOCAL_FILE_BUILDERS[suffix], data_files=path, split=data_cfg.split)
+    return load_dataset(path, data_cfg.dataset_config, split=data_cfg.split)
 
 
 class _LocalJsonlMultimodalDataset(torch.utils.data.Dataset):

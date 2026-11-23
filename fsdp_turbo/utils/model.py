@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Shared model-construction helpers for examples and system tests."""
+"""Shared model-construction and tensor-layout helpers for examples and system tests."""
 
 import logging
 
@@ -106,6 +106,28 @@ def set_num_hidden_layers(model_config, num_hidden_layers):
     raise ValueError("Cannot find num_hidden_layers in model config.")
 
 
+def split_kv_b_proj_weight(module: torch.nn.Module) -> tuple[torch.Tensor, torch.Tensor]:
+    """Split the fused MLA ``kv_b_proj`` weight into absorbed key/value weights.
+
+    ``kv_b_proj.weight`` is ``[num_heads * (qk_nope_head_dim + v_head_dim),
+    kv_lora_rank]``. Returns two ``[num_heads, *, kv_lora_rank]`` views so the
+    gradients of both accumulate back into the single parameter.
+    """
+    from torch.distributed.tensor import DTensor
+
+    weight = module.kv_b_proj.weight
+    if isinstance(weight, DTensor):
+        # Under FSDP2 the parameter is unsharded before forward, so this is a
+        # plain tensor by the time we get here. Reshaping a still-sharded
+        # DTensor would silently mix rows across heads, so refuse instead.
+        raise NotImplementedError(
+            "MLA absorbed attention needs an unsharded kv_b_proj.weight, but it is "
+            f"still a DTensor with placements {weight.placements}."
+        )
+    weight = weight.view(module.num_heads, module.qk_nope_head_dim + module.v_head_dim, module.kv_lora_rank)
+    return torch.split(weight, [module.qk_nope_head_dim, module.v_head_dim], dim=1)
+
+
 def convert_model_dtype(model, dtype):
     """Cast all model parameters and buffers to ``dtype`` in place.
 
@@ -154,3 +176,32 @@ def init_submodule_weights(submodule, name="submodule"):
                 nn.init.ones_(module.weight)
             if module.bias is not None:
                 nn.init.zeros_(module.bias)
+
+
+def _dense_strides(shape: tuple[int, ...]) -> tuple[int, ...]:
+    """Row-major (C-order) strides for ``shape``."""
+    strides = []
+    running = 1
+    for size in reversed(shape):
+        strides.append(running)
+        running *= size
+    return tuple(reversed(strides))
+
+
+def canonical_contiguous(tensor: torch.Tensor) -> torch.Tensor:
+    """Return ``tensor`` with canonical contiguous strides.
+
+    ``Tensor.contiguous()`` only materializes a dense copy when PyTorch reports
+    the tensor as non-contiguous. Slices that only shrink a size-1 outer
+    dimension stay "contiguous" for PyTorch even though their strides still
+    span the parent tensor, and CANN kernels inspect the raw strides and reject
+    that layout (e.g. ``key only support non-contiguous tensor on the 0-axis
+    with PA_BSND layout``). Compare the full stride tuple so every such view is
+    densified.
+    """
+    tensor = tensor.contiguous()
+    if tensor.dim() == 0 or tensor.numel() == 0:
+        return tensor
+    if tensor.stride() == _dense_strides(tensor.shape):
+        return tensor
+    return tensor.reshape(-1).clone().view(tensor.shape)
