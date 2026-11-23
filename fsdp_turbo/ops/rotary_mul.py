@@ -16,7 +16,12 @@ import torch
 from fsdp_turbo.ops import dispatch_op
 
 
-def rotary_mul(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+def rotary_mul(
+    x: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    use_eager: bool = False,
+) -> torch.Tensor:
     """Apply rotary position embedding multiply with automatic device dispatch.
 
     Computes ``x * cos + rotate_half(x) * sin`` using the fused NPU
@@ -27,8 +32,11 @@ def rotary_mul(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.T
         x: Query or key tensor.
         cos: Cosine component of rotary embedding.
         sin: Sine component of rotary embedding.
+        use_eager: If False, dispatch by ``x.device.type``. If True, use the CPU
+            eager implementation.
 
     Returns:
         Rotated tensor.
     """
-    return dispatch_op('rotary_mul', x, cos, sin, device_type=x.device.type)
+    device_type = 'cpu' if use_eager else x.device.type
+    return dispatch_op('rotary_mul', x, cos, sin, device_type=device_type)

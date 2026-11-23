@@ -20,7 +20,14 @@ from fsdp_turbo.ops.registry import (
     set_ops_backend_config,
 )
 import fsdp_turbo.ops.cpu
-from fsdp_turbo.ops import compressor, lightning_indexer, mhc, sparse_flash_mla, sparse_lightning_indexer_kl_loss_grad
+from fsdp_turbo.ops import (
+    block_sparse_attention,
+    compressor,
+    lightning_indexer,
+    mhc,
+    sparse_flash_mla,
+    sparse_lightning_indexer_kl_loss_grad,
+)
 
 try:
     import fsdp_turbo.ops.npu  # noqa: F401
@@ -37,6 +44,7 @@ __all__ = [
     'dispatch_op',
     'set_ops_backend_config',
     '_OPERATOR_REGISTRY',
+    'block_sparse_attention',
     'compressor',
     'lightning_indexer',
     'sparse_flash_mla',

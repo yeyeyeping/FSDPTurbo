@@ -1,0 +1,148 @@
+# ============================================================
+# MiniMax-M3.1-Flash / MiniMax-M3.1-Flash Training Configuration
+# ============================================================
+
+# --- Model Configuration ---
+model:
+  # BF16 weights in HuggingFace format. See README.md for how to prepare them.
+  model_name_or_path: "/path/to/MiniMax-M3.1-Flash-bf16"
+  tokenizer_name_or_path: "/path/to/MiniMax-M3.1-Flash-bf16"
+  torch_dtype: "bf16"
+  # flash_attention_2 | minimax_m3_msa | sdpa | eager.
+  # minimax_m3_msa needs a CANN build that provides minimax_sparse_attention_split_kv.
+  attn_implementation: "flash_attention_2"
+  # Parsed and validated by the MiniMax model integration, not by FSDPTurboConfig.
+  minimax_plan:
+    index_chunk_size: 2048
+    enable_skip_fa_indexer: false
+    enable_fa_build_block_mask: false
+    enable_msa_fast_opt: true
+    enable_indexer_bf16: false
+    msa_direct_fwd_cache_layer_num: 0
+    index_topk_blocks: null
+
+# --- Optimizer Configuration ---
+optimizer:
+  optimizer_type: "AdamW"
+  weight_decay: 0.0
+  adam_beta1: 0.9
+  adam_beta2: 0.95
+  adam_epsilon: 1e-8
+  lr: 1.0e-5
+  warmup_ratio: 0.0
+  lr_scheduler_type: "CosineAnnealingLR"
+  min_lr: 1.0e-6
+  clip_grad: 1.0
+  clip_grad_norm_type: 2.0
+
+# --- Run Configuration ---
+run:
+  seed: 42
+  max_steps: 10
+  num_train_epochs: 1
+  gradient_accumulation_steps: 1
+  logging_steps: 1
+  profile:
+    enabled: false
+    wait_steps: 0
+    warmup_steps: 0
+    active_steps: 10
+    repeat: 1
+    skip_first: 0
+    output_dir: "./profile"
+    record_shapes: false
+    profile_memory: false
+    with_stack: false
+  # Device memory snapshot collection (0-based micro steps; the window is
+  # inclusive on both ends).
+  memory_snapshot:
+    enable: false        # true: record allocator history from start_step and dump at end_step
+    start_step: 1
+    end_step: 2          # the single dump step; without it one snapshot per step from start_step
+    save_path: ./memory_snapshot  # None -> <checkpoint.output_dir>/memory_snapshot
+    dump_ranks: [0]      # ranks that record and dump; null/omitted -> all ranks
+    stacks: all          # allocation stack scope: all / python
+    max_entries: null    # allocator history entry cap; null -> unbounded
+    mem_info: false      # per-step memory stats line (independent of enable)
+
+# --- Checkpoint Configuration ---
+checkpoint:
+  output_dir: "./output/minimax_m3_1_flash"
+  save_steps: 1000
+  strict: true
+  save_optim: true
+  load_optim: true
+  resume_from_checkpoint: null
+
+# --- Data Configuration ---
+data:
+  dataset_path: "./data/multimodal_data.json"
+  dataset_config: null
+  text_column: "text"
+  image_column: "images"
+  conversation_column: "messages"
+  split: "train"
+  batch_size: 1
+  # 2048 keeps the demo run small; the 16K production config is maintained in FSDPTraining.
+  max_seq_length: 2048
+  num_workers: 4
+  pin_memory: true
+  shuffle: false
+  is_multimodal: true
+
+# --- Distributed Configuration ---
+distributed:
+  fully_shard_parallel_size: 8
+  tensor_parallel_size: 1
+  ulysses_parallel_size: 1
+  # MiniMax-M3.1-Flash has 128 routed experts; the EP size must divide 128.
+  expert_parallel_size: 8
+  expert_fully_shard_parallel_size: 1
+
+  # --- FSDP Plan ---
+  fsdp_plan:
+    ignored_modules: []
+    apply_modules:
+      # The vision tower is one FSDP unit: it avoids one small all-gather per layer.
+      model.vision_tower:
+        {}
+      model.multi_modal_projector:
+        {}
+      model.language_model.embed_tokens:
+        {}
+      model.language_model.layers.{*}:
+        {}
+      lm_head:
+        {}
+    param_dtype: "bf16"
+    reduce_dtype: "fp32"
+    output_dtype: "bf16"
+    cast_forward_inputs: true
+    num_to_forward_prefetch: 1
+    num_to_backward_prefetch: 1
+    hook_modules:
+      - model.language_model.layers.{*}
+    fsdp_implementation: "native"
+
+  # --- Expert Parallel Plan ---
+  ep_plan:
+    apply_modules:
+      - model.language_model.layers.{*}.mlp.experts
+    dispatcher: "all2all"
+    use_fused_ops: true
+    apply_efsdp_modules:
+      - model.language_model.layers.{*}.mlp.experts
+    # Duplicates hot experts onto idle EP ranks (all2all / allgather only).
+    enable_ep_balance: false
+    max_dup_experts_num: 2
+
+# --- Memory Configuration ---
+memory:
+  recompute: true
+  recompute_plan:
+    - model.language_model.layers.{*}
+    - model.vision_tower.layers.{*}
+
+# --- Quantization Configuration ---
+quantization:
+  quantization_plan: null

@@ -43,6 +43,32 @@ def test_reference_gradcheck():
     assert torch.autograd.gradcheck(lambda value: clipped_swiglu(value, 2.0), (x,))
 
 
+def test_public_interface_supports_minimax_parameters():
+    """The semantic entry point accepts MiniMax's alpha and up-half bias."""
+    x = torch.randn(2, 3, 8, dtype=torch.float32, requires_grad=True)
+    actual = clipped_swiglu(x, 7.0, dim=-1, alpha=1.702, bias=1.0)
+    gate, up = x.chunk(2, dim=-1)
+    gate = gate.clamp(max=7.0)
+    up = up.clamp(min=-7.0, max=7.0)
+    expected = (up + 1.0) * gate * torch.sigmoid(gate * 1.702)
+    torch.testing.assert_close(actual, expected)
+
+    actual.square().sum().backward()
+    assert x.grad is not None
+
+
+def test_public_interface_supports_non_last_dimension():
+    """The gate/up split follows the requested dimension."""
+    x = torch.randn(2, 8, 3, dtype=torch.float32, requires_grad=True)
+    actual = clipped_swiglu(x, 7.0, dim=1, alpha=1.702, bias=1.0)
+    gate, up = x.chunk(2, dim=1)
+    gate = gate.clamp(max=7.0)
+    up = up.clamp(min=-7.0, max=7.0)
+    expected = (up + 1.0) * gate * torch.sigmoid(gate * 1.702)
+    torch.testing.assert_close(actual, expected)
+    assert actual.shape == (2, 4, 3)
+
+
 @pytest.mark.parametrize("shape", [(0, 16), (2, 0, 16), (3, 0)])
 def test_empty_input_preserves_autograd(shape):
     """
@@ -124,6 +150,61 @@ def test_cann_backward_binding_compatibility(monkeypatch):
     backend._ClippedSwiglu.apply(x, 10.0).sum().backward()
     assert calls == [dict(group_index=None, dim=-1, alpha=1.0, limit=10.0, bias=0.0, interleaved=False, clamp_mode=0)]
     assert ops.backward is kernel
+
+
+def test_minimax_moe_clipped_swiglu_npu_dispatch(monkeypatch):
+    """
+    Author: tichang
+    Date: 2026-11-11
+    Description: MiniMax MoE clipped_swiglu dispatches alpha=1.702, limit=7.0, bias=1.0 to CANN NPU kernel.
+    Remarks: Synthetic tensors; no checkpoint or dataset required.
+    """
+    backend = pytest.importorskip("fsdp_turbo.ops.npu.clipped_swiglu")
+    from fsdp_turbo.ops.moe import eager_clipped_swiglu
+
+    fwd_calls = []
+    bwd_calls = []
+
+    def fake_forward(x, **kwargs):
+        fwd_calls.append(kwargs)
+        return eager_clipped_swiglu(x, dim=kwargs["dim"], swiglu_alpha=kwargs["alpha"], swiglu_limit=kwargs["limit"])
+
+    def fake_backward(grad_y, x, **kwargs):
+        bwd_calls.append(kwargs)
+        x_ref = x.detach().clone().requires_grad_(True)
+        with torch.enable_grad():
+            y_ref = eager_clipped_swiglu(
+                x_ref,
+                dim=kwargs["dim"],
+                swiglu_alpha=kwargs["alpha"],
+                swiglu_limit=kwargs["limit"],
+            )
+        y_ref.backward(grad_y)
+        return x_ref.grad
+
+    ops = SimpleNamespace(forward=fake_forward, backward=fake_backward)
+    monkeypatch.setattr(backend, "_get_clipped_swiglu_ops", lambda: ops)
+
+    x = torch.tensor([[8.0, -8.0, 2.0, -2.0]], dtype=torch.float32, requires_grad=True)
+    out = backend._ClippedSwiglu.apply(x, 7.0, 1.702, 1.0, -1)
+    out.sum().backward()
+
+    expected_kwargs = dict(
+        group_index=None,
+        dim=-1,
+        alpha=1.702,
+        limit=7.0,
+        bias=1.0,
+        interleaved=False,
+        clamp_mode=0,
+    )
+    assert fwd_calls == [expected_kwargs]
+    assert bwd_calls == [expected_kwargs]
+    x_eager = x.detach().clone().requires_grad_(True)
+    y_eager = eager_clipped_swiglu(x_eager, dim=-1, swiglu_alpha=1.702, swiglu_limit=7.0)
+    y_eager.sum().backward()
+    torch.testing.assert_close(out, y_eager)
+    torch.testing.assert_close(x.grad, x_eager.grad)
 
 
 def test_unrelated_backward_errors_are_not_hidden(monkeypatch):

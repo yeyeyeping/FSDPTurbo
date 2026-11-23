@@ -53,6 +53,9 @@ if __name__ == "__main__":
 
 ## 配置并行计划
 
+模型专属配置可直接写在`model`段；加载时，`ModelConfig`未声明的键会自动
+挂载为实例属性，由模型适配代码自行解析和校验。
+
 ### 确定模块名
 
 通过`model.named_modules()`查看模型的模块路径，FSDPTurbo的各类plan均基于模块名匹配，支持通配符：
@@ -159,3 +162,15 @@ torchrun \
 
 - 先用`--num-hidden-layers`（若模型支持）裁剪层数，在小规模并行配置下验证前反向打通。
 - 对比单卡/单机与多机配置的loss曲线，确认并行引入无精度异常。
+
+## 仓库内模型注册
+
+需要覆盖Transformers原生实现时，模型代码放在`fsdp_turbo/models/<模型系列>/<模型结构>/`，并在包的`__init__.py`中导出注册函数。例如：
+
+```python
+from fsdp_turbo.models.minimax.minimax_m3_1_flash import register_minimax_m3_1_flash
+
+register_minimax_m3_1_flash()
+```
+
+训练框架只保留薄封装和训练编排，不应复制完整建模实现。

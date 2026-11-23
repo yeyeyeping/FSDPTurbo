@@ -14,12 +14,17 @@
 
 """Reference clipped SwiGLU, also usable on accelerator tensors."""
 
+import torch
 import torch.nn.functional as F
 
 from fsdp_turbo.ops.registry import register_op
 
 
 @register_op("clipped_swiglu", "cpu")
-def clipped_swiglu_cpu(x, limit):
-    gate, up = x.chunk(2, dim=-1)
-    return F.silu(gate.clamp(max=limit)) * up.clamp(min=-limit, max=limit)
+def clipped_swiglu_cpu(x, limit, alpha=1.0, bias=0.0, dim=-1):
+    gate, up = x.chunk(2, dim=dim)
+    gate = gate.clamp(max=limit)
+    up = up.clamp(min=-limit, max=limit)
+    if alpha == 1.0 and bias == 0.0:
+        return F.silu(gate) * up
+    return (up + bias) * gate * torch.sigmoid(gate * alpha)

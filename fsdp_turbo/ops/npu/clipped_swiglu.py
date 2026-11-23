@@ -23,6 +23,8 @@ from torch.autograd.function import once_differentiable
 
 from fsdp_turbo.ops.registry import register_op
 
+_SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+
 
 @lru_cache(maxsize=1)
 def _get_clipped_swiglu_ops():
@@ -38,19 +40,31 @@ def _get_clipped_swiglu_ops():
         ) from error
 
 
-def _operator_args(limit):
-    # CANN defaults describe GPT-OSS, whereas DeepSeek uses ordinary SiLU,
-    # no linear bias, contiguous halves, and clipping before activation.
-    return dict(group_index=None, dim=-1, alpha=1.0, limit=limit, bias=0.0, interleaved=False, clamp_mode=0)
+def _operator_args(limit, alpha=1.0, bias=0.0, dim=-1):
+    # CANN defaults describe GPT-OSS, whereas DeepSeek uses ordinary SiLU
+    # (alpha=1.0, bias=0.0) and MiniMax uses alpha=1.702, bias=1.0 with
+    # contiguous halves and clipping before activation.
+    return dict(
+        group_index=None,
+        dim=int(dim),
+        alpha=float(alpha),
+        limit=float(limit),
+        bias=float(bias),
+        interleaved=False,
+        clamp_mode=0,
+    )
 
 
 class _ClippedSwiglu(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, limit):
+    def forward(ctx, x, limit, alpha=1.0, bias=0.0, dim=-1):
         ops = _get_clipped_swiglu_ops()
         ctx.save_for_backward(x)
         ctx.limit = limit
-        return ops.forward(x, **_operator_args(limit))
+        ctx.alpha = alpha
+        ctx.bias = bias
+        ctx.dim = dim
+        return ops.forward(x, **_operator_args(limit, alpha=alpha, bias=bias, dim=dim))
 
     @staticmethod
     @once_differentiable
@@ -58,7 +72,7 @@ class _ClippedSwiglu(torch.autograd.Function):
         (x,) = ctx.saved_tensors
         ops = _get_clipped_swiglu_ops()
         grad_y = grad_output.contiguous()
-        kwargs = _operator_args(ctx.limit)
+        kwargs = _operator_args(ctx.limit, alpha=ctx.alpha, bias=ctx.bias, dim=ctx.dim)
         try:
             grad_x = ops.backward(grad_y, x, **kwargs)
         except TypeError as error:
@@ -71,12 +85,12 @@ class _ClippedSwiglu(torch.autograd.Function):
             implementation = module._clipped_swiglu_grad
             grad_x = implementation(grad_y, x, **kwargs)
             ops.backward = implementation
-        return grad_x, None
+        return grad_x, None, None, None, None
 
 
 @register_op("clipped_swiglu", "npu")
-def clipped_swiglu_npu(x, limit):
-    if x.device.type != "npu" or x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+def clipped_swiglu_npu(x, limit, alpha=1.0, bias=0.0, dim=-1):
+    if x.device.type != "npu" or x.dtype not in _SUPPORTED_DTYPES:
         raise ValueError("Fused clipped SwiGLU requires FP16, BF16 or FP32 NPU tensors")
     # Keep the original, unclipped input for the backward clamp masks.
-    return _ClippedSwiglu.apply(x.contiguous(), limit)
+    return _ClippedSwiglu.apply(x.contiguous(), limit, alpha, bias, dim)

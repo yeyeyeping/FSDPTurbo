@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 
 import torch
 from fsdp_turbo.ops import dispatch_op
+from fsdp_turbo.ops.clipped_swiglu import clipped_swiglu as clipped_swiglu_activation
 
 if TYPE_CHECKING:
     from torchao.mxfp8 import MXFP8LinearConfig
@@ -307,19 +308,24 @@ def clamp_swiglu(inputs, dim=-1, fused=True, limit=0.0):
 
 
 def eager_clipped_swiglu(inputs, dim=-1, swiglu_alpha=1.702, swiglu_limit=7.0):
-    """MiniMax clipped SwiGLU eager"""
-    if dim < 0:
-        dim = inputs.dim() + dim
-    if inputs.numel() == 0 or inputs.shape[dim] % 2 != 0:
-        raise ValueError("clipped_swiglu input dim must be even and non-empty")
-    if swiglu_limit < 0:
-        raise ValueError(f"swiglu_limit must be >= 0, got {swiglu_limit}")
-
-    gate, up = torch.chunk(inputs, 2, dim=dim)
-    gate = gate.clamp(max=swiglu_limit)
-    up = up.clamp(min=-swiglu_limit, max=swiglu_limit)
-    return (up + 1.0) * gate * torch.sigmoid(gate * swiglu_alpha)
+    """Run the eager reference for clipped SwiGLU with an up-half bias of one."""
+    return clipped_swiglu_activation(
+        inputs,
+        swiglu_limit,
+        dim=dim,
+        alpha=swiglu_alpha,
+        bias=1.0,
+        use_eager=True,
+    )
 
 
 def clipped_swiglu(inputs, dim=-1, fused=True, swiglu_alpha=1.702, swiglu_limit=7.0):
-    return eager_clipped_swiglu(inputs, dim=dim, swiglu_alpha=swiglu_alpha, swiglu_limit=swiglu_limit)
+    """Dispatch clipped SwiGLU with an up-half bias of one."""
+    return clipped_swiglu_activation(
+        inputs,
+        swiglu_limit,
+        dim=dim,
+        alpha=swiglu_alpha,
+        bias=1.0,
+        use_eager=not fused,
+    )

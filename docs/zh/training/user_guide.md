@@ -94,6 +94,8 @@ Kimi K3的Hybrid P2P通过`distributed.cp_plan.kda_backend: hybrid_p2p`开启，
 开启 `memory.recompute` 后，可在 `memory.recompute_plan` 中使用模块列表或结构化配置。
 使用算子重放时，通过 `op_replay_scopes` 指定缓存范围和可选的 `quantizer`，并通过 `memory.swap_plan` 配置交换容量和预取。详见 [激活重计算](../features/recompute.md)。
 设置`memory.recompute_plan.swap_inputs: true`可交换`apply_modules`指定的checkpoint边界输入。输入交换和算子重放共用`memory.swap_plan`。详见 [激活重计算](../features/recompute.md)。
+MiniMax-M3.1-Flash的稀疏注意力与Lightning Indexer调优项通过`model.minimax_plan`配置，包含`index_chunk_size`（默认`2048`，必须为正整数）、`enable_msa_fast_opt`（默认`true`）、`enable_skip_fa_indexer`（默认`false`）、`enable_fa_build_block_mask`（默认`false`）、`enable_indexer_bf16`（默认`false`）、`msa_direct_fwd_cache_layer_num`（默认`0`）及可选`index_topk_blocks`（默认`null`，设置时按模型上限截断）。
+
 量化通过 `quantization.quantization_plan.converters` 选择，例如
 `quantize.linear.w4a16`、`quantize.moe.w4a16`。W4A16 固定使用
 `block_size: 32`，专家权重布局由 `extra_args.weight_layout` 指定。
