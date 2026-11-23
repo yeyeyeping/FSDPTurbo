@@ -20,6 +20,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from torch.distributed.tensor import DTensor
 
+from .vocab_sparse_grad import host_row_lookup
 from .comm import alltoallv, alltoallv_with_gradient_divide_factor
 
 
@@ -77,15 +78,19 @@ def vocab_parallel_embedding_forward(
         if vocab_start <= module.padding_idx < vocab_start + local_vocab_size:
             local_padding_idx = module.padding_idx - vocab_start
 
-    local_embeddings = F.embedding(
-        received_ids,
-        local_weight,
-        padding_idx=local_padding_idx,
-        max_norm=module.max_norm,
-        norm_type=module.norm_type,
-        scale_grad_by_freq=module.scale_grad_by_freq,
-        sparse=module.sparse,
-    )
+    ledger = getattr(module.weight, "_vp_row_grad", None)
+    if ledger is not None:
+        local_embeddings = host_row_lookup(local_weight, received_ids, ledger)
+    else:
+        local_embeddings = F.embedding(
+            received_ids,
+            local_weight,
+            padding_idx=local_padding_idx,
+            max_norm=module.max_norm,
+            norm_type=module.norm_type,
+            scale_grad_by_freq=module.scale_grad_by_freq,
+            sparse=module.sparse,
+        )
     output_dtype = module._vp_output_dtype
     if output_dtype is not None and local_embeddings.dtype != output_dtype:
         local_embeddings = local_embeddings.to(dtype=output_dtype)

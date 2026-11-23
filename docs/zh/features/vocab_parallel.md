@@ -51,3 +51,13 @@ VP使用独立的`vdp/vfsdp/vp` mesh，可与专家并行共存。`FSDPTurbo`在
 - **显存估算**：以~51B参数（bf16）的PLE表为例，`vp=8, vfsdp=1`时每卡约12.8GB参数量及对应优化器状态。
 
 VP自动按行补齐，每个rank持有相同数量的物理行。输入ID范围为[0, num_embeddings)，DCP分片包含尾部填充行。
+
+设置`distributed.vp_plan.host_by_cpu: true`可将不使用`padding_idx`的可训练词表及Adam状态保留在主机。V-FSDP大小为1，VP切行，VDP复制相同的窗口，VP与VDP大小的乘积等于进程总数。副本在裁剪或更新前按行汇总梯度。各rank应从相同权重分片或恢复DCP；meta表按嵌入层的标准正态分布初始化。查表仍使用all-to-all，Trainer自动对命中行应用SparseAdam，并将稀疏梯度计入全局裁剪。未命中行的权重及状态保持原值，该更新不对词表应用AdamW权重衰减。
+
+SparseAdam复用PyTorch稀疏更新公式，动量通过`zeros_like(param)`创建，dtype与词表参数一致，与MM保持一致。
+
+### 优化器职责
+
+`optimizer/cpu_sparse_optimizer.py`中的`VocabSparseAdam`更新主机词表的有效行并维护动量；`distributed/vocab_parallel/vocab_optimizer.py`中的`VocabOptimizer`组合已有dense优化器与稀疏优化器，统一提供调度器参数组、清梯度和DCP接口。`training/trainer.py`负责按参数类型创建它们。组合器本身不实现更新公式，也不额外创建CPU线程。仅有主机词表时直接使用`VocabSparseAdam`；未启用主机词表时仍使用原优化器。
+
+`VocabOptimizer`仅作为VP内部的临时组合器，不从包入口导出；未来框架提供通用`MultiOptimizer`后，应切换到通用实现并删除该临时组合器。

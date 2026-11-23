@@ -17,6 +17,7 @@ from typing import Set, List, Any, Optional
 
 import torch
 from torch.distributed.device_mesh import DeviceMesh
+from torch.distributed.tensor import DTensor
 from torch.distributed.fsdp import CPUOffloadPolicy, FSDPModule, MixedPrecisionPolicy, OffloadPolicy
 from torch.distributed._composable_state import _get_module_state
 from torch.distributed.fsdp._fully_shard._fsdp_common import TrainingState
@@ -119,6 +120,8 @@ def _move_unmanaged_ignored_modules(model, ignored_modules, device):
             continue
         for tensor in (*module.parameters(recurse=False), *module.buffers(recurse=False)):
             if tensor.is_meta or tensor in protected_tensors or tensor in moved_tensors:
+                continue
+            if isinstance(tensor, DTensor) and tensor.device_mesh.device_type == "cpu":
                 continue
             tensor.data = tensor.data.to(device)
             moved_tensors.add(tensor)

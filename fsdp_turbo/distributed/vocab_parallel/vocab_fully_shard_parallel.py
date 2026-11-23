@@ -48,7 +48,7 @@ from fsdp_turbo.utils.str_match import module_name_match
 logger = logging.getLogger(__name__)
 
 
-def is_vfsdp_enabled(vfsdp_mesh) -> bool:
+def is_vfsdp_enabled(vfsdp_mesh: torch.distributed.DeviceMesh) -> bool:
     """Return whether the vocabulary HSDP mesh spans multiple devices."""
     return int(vfsdp_mesh.mesh.numel()) > 1
 
@@ -69,13 +69,23 @@ def get_vfsdp_modules(modules: torch.nn.Module, plan: VPPlanConfig):
 
 def vocab_fully_shard_modules(
     model: torch.nn.Module,
-    vfsdp_mesh,
+    vfsdp_mesh: torch.distributed.DeviceMesh,
     vp_plan: VPPlanConfig,
     fsdp_plan: FSDPPlanConfig,
 ) -> torch.nn.Module:
-    vfsdp_modules = get_vfsdp_modules(model, vp_plan)
+    """Wrap device vocabulary shards in FSDP, or configure division for host/singleton VP.
 
-    if not is_vfsdp_enabled(vfsdp_mesh):
+    A two-dimensional mesh must order replication before sharding (VDP, V-FSDP).
+    All vocabulary ranks must call this with the same module plan.
+    """
+    if vp_plan.host_by_cpu:
+        from .vocab_parallel import get_vp_modules
+
+        vfsdp_modules = get_vp_modules(model, vp_plan)
+    else:
+        vfsdp_modules = get_vfsdp_modules(model, vp_plan)
+
+    if vp_plan.host_by_cpu or not is_vfsdp_enabled(vfsdp_mesh):
         # ---- V-FSDP singleton (no FSDP sharding) branch ----
         # The pure-VP parameters stay outside ancestor FSDP units because
         # validate_vp_config added the patterns to fsdp_plan.ignored_modules;

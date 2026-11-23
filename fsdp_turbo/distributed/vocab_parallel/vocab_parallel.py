@@ -26,12 +26,14 @@ import types
 
 import torch
 from torch.distributed import DeviceMesh
-from torch.distributed.tensor import DTensor, Shard, distribute_tensor
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.tensor import DTensor, Replicate, Shard, distribute_tensor
 
 from fsdp_turbo.fsdp_turbo_config import VPPlanConfig
 from fsdp_turbo.utils.log import print_rank
 from fsdp_turbo.utils.str_match import module_name_match
 
+from .vocab_sparse_grad import VocabRowGrad
 from .vp_dispatcher import vocab_parallel_embedding_forward
 
 logger = logging.getLogger(__name__)
@@ -76,6 +78,15 @@ def vocab_parallelize_modules(
     vp_rank = torch.distributed.get_rank(vp_group)
     vp_size = torch.distributed.get_world_size(vp_group)
 
+    host_mesh = None
+    replica_group = None
+    if plan.host_by_cpu:
+        replicas = torch.distributed.get_world_size() // vp_size
+        host_mesh = init_device_mesh("cpu", (replicas, 1, vp_size), mesh_dim_names=("vdp", "vfsdp", "vp"))
+        if host_mesh.get_local_rank("vp") != vp_rank:
+            raise ValueError("Host VP requires the same rank ordering as the vdp/vfsdp/vp vocabulary mesh.")
+        replica_group = host_mesh.get_group("vdp")
+
     for module in get_vp_modules(model, plan):
         if isinstance(module.weight, DTensor):
             raise RuntimeError("[Vocabulary Parallel] Embedding weight is already distributed.")
@@ -88,7 +99,35 @@ def vocab_parallelize_modules(
         local_rows = (module.num_embeddings + vp_size - 1) // vp_size
         start = vp_rank * local_rows
         weight = module.weight.detach()
-        if weight.device.type != vp_mesh.device_type and not weight.is_meta:
+        if host_mesh is not None:
+            if module.padding_idx is not None or not module.weight.requires_grad:
+                raise ValueError("Host VP requires a trainable embedding without padding_idx.")
+            local_weight = torch.empty(
+                (local_rows, module.embedding_dim),
+                device="cpu",
+                dtype=weight.dtype,
+                pin_memory=vp_mesh.device_type != "cpu",
+            )
+            valid = max(0, min(local_rows, module.num_embeddings - start))
+            if weight.is_meta:
+                seed = torch.empty((), dtype=torch.int64).random_().item()
+                generator = torch.Generator().manual_seed(seed ^ vp_rank)
+                torch.nn.init.normal_(local_weight[:valid], generator=generator)
+            else:
+                local_weight[:valid].copy_(weight.narrow(0, min(start, module.num_embeddings), valid))
+            local_weight[valid:].zero_()
+            if replicas > 1:
+                source = torch.distributed.get_global_rank(replica_group, 0)
+                torch.distributed.broadcast(local_weight, src=source, group=replica_group)
+            distributed_weight = DTensor.from_local(
+                local_weight,
+                host_mesh,
+                [Replicate(), Replicate(), Shard(0)],
+                run_check=False,
+                shape=torch.Size((local_rows * vp_size, module.embedding_dim)),
+                stride=(module.embedding_dim, 1),
+            )
+        elif weight.device.type != vp_mesh.device_type and not weight.is_meta:
             # Transfer only rows owned by this rank, including any physical tail padding.
             valid = max(0, min(local_rows, module.num_embeddings - start))
             local_weight = weight.narrow(0, min(start, module.num_embeddings), valid)
@@ -111,6 +150,10 @@ def vocab_parallelize_modules(
             "weight",
             torch.nn.Parameter(distributed_weight, requires_grad=module.weight.requires_grad),
         )
+        if host_mesh is not None:
+            module.weight._vp_row_grad = VocabRowGrad(
+                local_weight.shape, vp_group, replica_group if replicas > 1 else None
+            )
         module._vp_vocab_start_index = start
         module._vp_vocab_end_index = start + local_rows
         # V-FSDP normally applies the global gradient divisor during its

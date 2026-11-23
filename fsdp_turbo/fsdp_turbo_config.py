@@ -449,6 +449,7 @@ class VPPlanConfig:
     # defaults to world size, matching the FSDP gradient averaging applied to
     # dense parameters.
     gradient_divide_factor: Optional[float] = None
+    host_by_cpu: bool = False
 
 
 @dataclass
@@ -1359,6 +1360,8 @@ class FSDPTurboConfig:
                 "distributed.vp_plan requires distributed.vocab_parallel_size > 1; "
                 "remove vp_plan to use the frozen CPU-offload path."
             )
+        if not isinstance(vp_plan.host_by_cpu, bool):
+            raise ValueError("distributed.vp_plan.host_by_cpu must be a boolean.")
         if not vp_plan.apply_modules:
             raise ValueError("distributed.vp_plan.apply_modules must not be empty when vp_plan is set.")
         if vp_plan.apply_vfsdp_modules is None:
@@ -1377,6 +1380,9 @@ class FSDPTurboConfig:
                 self.distributed.vocab_data_parallel_size * self.distributed.vocab_parallel_size
             )
 
+        if vp_plan.host_by_cpu and self.distributed.vocab_fully_shard_parallel_size != 1:
+            raise ValueError("host_by_cpu requires singleton V-FSDP.")
+
         fsdp_plan = self.distributed.fsdp_plan
         # V-FSDP patterns are managed by VP / V-FSDP instead of the FSDP plan
         # (apply_modules is a pattern -> plan dict).
@@ -1388,10 +1394,13 @@ class FSDPTurboConfig:
         # With singleton V-FSDP (vdp * vfsdp == 1) the pure-VP parameters must
         # stay outside ancestor FSDP units; otherwise fully_shard takes
         # ownership of them.
-        if self.distributed.vocab_data_parallel_size * self.distributed.vocab_fully_shard_parallel_size == 1:
+        if (
+            vp_plan.host_by_cpu
+            or self.distributed.vocab_data_parallel_size * self.distributed.vocab_fully_shard_parallel_size == 1
+        ):
             if fsdp_plan.ignored_modules is None:
                 fsdp_plan.ignored_modules = []
-            for pattern in vp_plan.apply_vfsdp_modules:
+            for pattern in vp_plan.apply_modules if vp_plan.host_by_cpu else vp_plan.apply_vfsdp_modules:
                 if pattern not in fsdp_plan.ignored_modules:
                     fsdp_plan.ignored_modules.append(pattern)
 

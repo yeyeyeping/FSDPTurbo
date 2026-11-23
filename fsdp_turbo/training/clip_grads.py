@@ -160,6 +160,16 @@ def compute_grad_norm(
     grouped_host_grads = defaultdict(list)  # host local shards (cpu_offload)
     grouped_groups = {}
     for p in parameters:
+        ledger = getattr(p, "_vp_row_grad", None)
+        if ledger is not None:
+            gradient = ledger.pending()
+            value = torch.zeros((), device=dev)
+            if gradient is not None and gradient._nnz():
+                value = torch.linalg.vector_norm(gradient.values(), ord=norm_type).to(dev)
+            signature = (id(ledger.group),)
+            grouped_grads[signature].append(value)
+            grouped_groups[signature] = (ledger.group,)
+            continue
         grad = p.grad
         if grad is None:
             continue
@@ -267,6 +277,12 @@ def clip_grad_by_norm(
     host_grads = []  # (local_host_g, grad) for offloaded grads
 
     for p in parameters:
+        ledger = getattr(p, "_vp_row_grad", None)
+        if ledger is not None:
+            gradient = ledger.pending()
+            if gradient is not None:
+                gradient.values().mul_(clip_coeff)
+            continue
         if p.grad is None:
             continue
         grad = p.grad
@@ -350,7 +366,7 @@ def clip_grad_norm(
 
     # FSDP models provide their own clip_grad_norm_ which correctly handles
     # sharded parameters and avoids unnecessary all-gathers.
-    if hasattr(model, "clip_grad_norm_"):
+    if hasattr(model, "clip_grad_norm_") and not any(hasattr(p, "_vp_row_grad") for p in model.parameters()):
         total_norm = model.clip_grad_norm_(max_norm, norm_type)
         return total_norm.item() if isinstance(total_norm, torch.Tensor) else float(total_norm)
 

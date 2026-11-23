@@ -1,0 +1,90 @@
+"""SparseAdam updates on the owner-local rows of vocabulary DTensors."""
+
+from collections.abc import Callable, Iterable
+
+import torch
+from torch.optim import _functional as optim_functional
+from torch.distributed.checkpoint.state_dict import StateDictOptions, get_state_dict, set_state_dict
+from torch.distributed.tensor import DTensor
+
+
+class VocabSparseAdam(torch.optim.Optimizer):
+    """Update coalesced vocabulary rows with moments matching the weight's dtype and mesh."""
+
+    def __init__(self, params: Iterable[DTensor], *, lr: float, betas: tuple[float, float], eps: float) -> None:
+        super().__init__(params, dict(lr=lr, betas=betas, eps=eps))
+
+    def _moments(self, param):
+        state = self.state[param]
+        if not state:
+            state.update(step=0, exp_avg=torch.zeros_like(param), exp_avg_sq=torch.zeros_like(param))
+        return state
+
+    @torch.no_grad()
+    def step(self, closure: Callable | None = None) -> torch.Tensor | None:
+        """Apply one bias-corrected Adam update to each active owner-local row."""
+        with torch.enable_grad():
+            loss = closure() if closure is not None else None
+        for group in self.param_groups:
+            beta1, beta2 = group["betas"]
+            for param in group["params"]:
+                grad = param._vp_row_grad.pending()
+                if grad is None:
+                    continue
+                state = self._moments(param)
+                state["step"] += 1
+                optim_functional.sparse_adam(
+                    [param.to_local()],
+                    [grad],
+                    [state["exp_avg"].to_local()],
+                    [state["exp_avg_sq"].to_local()],
+                    [state["step"]],
+                    lr=group["lr"],
+                    beta1=beta1,
+                    beta2=beta2,
+                    eps=group["eps"],
+                    maximize=False,
+                )
+        return loss
+
+    def zero_grad(self, set_to_none: bool = True) -> None:
+        """Clear pending rows across all microbatches."""
+        super().zero_grad(set_to_none=set_to_none)
+        for group in self.param_groups:
+            for param in group["params"]:
+                param._vp_row_grad.clear()
+
+    def prepare_checkpoint(self) -> None:
+        """Materialize sharded moments so DCP can restore a fresh optimizer."""
+        for group in self.param_groups:
+            for param in group["params"]:
+                self._moments(param)
+
+    def dcp_state_dict(self, model: torch.nn.Module) -> dict:
+        """Export model and optimizer shards for vocabulary-only training."""
+        self.prepare_checkpoint()
+        model_state, optim_state = get_state_dict(model, self)
+        return {"model": model_state, "optim": optim_state}
+
+    def load_dcp_state_dict(self, state_dict: dict, model: torch.nn.Module, *, strict: bool) -> None:
+        """Restore distributed state into a vocabulary-only optimizer."""
+        self.prepare_checkpoint()
+        set_state_dict(
+            model,
+            self,
+            model_state_dict=state_dict["model"],
+            optim_state_dict=state_dict["optim"],
+            options=StateDictOptions(strict=strict),
+        )
+
+    def state_dict(self) -> dict:
+        """Provide moment shards even when DCP requests a fresh restore template."""
+        self.prepare_checkpoint()
+        return super().state_dict()
+
+    def load_state_dict(self, state_dict: dict) -> None:
+        """Restore moments and defaults omitted by distributed optimizer checkpoints."""
+        super().load_state_dict(state_dict)
+        for current in self.param_groups:
+            for name, default in self.defaults.items():
+                current.setdefault(name, default)

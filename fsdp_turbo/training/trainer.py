@@ -562,8 +562,11 @@ class BaseTrainer:
         # into the same _foreach_mul_ batch and raises "mixed torch.Tensor and
         # DTensor". Split them so every foreach bucket is homogeneous; the
         # hyperparameters stay identical, so the two groups train the same.
-        dtensor_params, plain_params = [], []
+        dtensor_params, plain_params, vocab_params = [], [], []
         for param in self.model.parameters():
+            if hasattr(param, "_vp_row_grad"):
+                vocab_params.append(param)
+                continue
             if type(param) is DTensor:  # pylint: disable=unidiomatic-typecheck
                 dtensor_params.append(param)
             else:
@@ -574,6 +577,12 @@ class BaseTrainer:
         if plain_params:
             param_groups.append({"params": plain_params})
 
+        if vocab_params:
+            from fsdp_turbo.distributed.vocab_parallel.vocab_sparse_optimizer import VocabSparseAdam
+
+            sparse = VocabSparseAdam(vocab_params, lr=kwargs["lr"], betas=kwargs["betas"], eps=kwargs["eps"])
+            if not param_groups:
+                return sparse
         optimizer = OptimizerFactory.create(
             self.config.optimizer.optimizer_type,
             param_groups,
@@ -581,6 +590,10 @@ class BaseTrainer:
         )
         hook_optimizer_step(self.model, optimizer)
         self._register_optimizer_states_prefetch(optimizer)
+        if vocab_params:
+            from fsdp_turbo.distributed.vocab_parallel.vocab_optimizer import VocabOptimizer
+
+            return VocabOptimizer(optimizer, sparse)
         return optimizer
 
     def _register_optimizer_states_prefetch(self, optimizer):

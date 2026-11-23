@@ -104,3 +104,7 @@ MiniMax-M3.1-Flash的稀疏注意力与Lightning Indexer调优项通过`model.mi
 标准 EP 无需二次量化。配置示例和限制见 [量化训练](../features/quantization.md)。
 
 VP自动按行补齐，每个rank持有相同数量的物理行。输入ID范围为[0, num_embeddings)，DCP分片包含尾部填充行。
+
+设置`distributed.vp_plan.host_by_cpu: true`可将不使用`padding_idx`的可训练词表及Adam状态保留在主机。V-FSDP大小为1，VP切行，VDP复制相同的窗口，VP与VDP大小的乘积等于进程总数。副本在裁剪或更新前按行汇总梯度。各rank应从相同权重分片或恢复DCP；meta表按嵌入层的标准正态分布初始化。查表仍使用all-to-all，Trainer自动对命中行应用SparseAdam，并将稀疏梯度计入全局裁剪。未命中行的权重及状态保持原值，该更新不对词表应用AdamW权重衰减。
+
+SparseAdam复用PyTorch稀疏更新公式，动量通过`zeros_like(param)`创建，dtype与词表参数一致，与MM保持一致。
