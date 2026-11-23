@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Semantic fused compressor interface; backends register themselves."""
+"""Semantic compressor interface; backends register themselves."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ from fsdp_turbo.ops.registry import dispatch_op
 from . import compressor_ascendc, compressor_eager  # noqa: F401
 
 
-def fused_compressor(
+def compressor(
     x: torch.Tensor,
     wkv: torch.Tensor,
     wgate: torch.Tensor,
@@ -37,9 +37,9 @@ def fused_compressor(
     """Pool ``compress_ratio`` tokens into one gated KV latent.
 
     Args:
-        x: Activations, shape ``[B, S, H]``; dtype FP16/BF16.
-        wkv: FP32-projected KV weights, shape ``[D, H]``.
-        wgate: FP32-projected gate weights, shape ``[D, H]``.
+        x: Activations, shape ``[B, S, H]``; AscendC requires FP16/BF16.
+        wkv: KV weights, shape ``[D, H]``; eager projects in FP32.
+        wgate: Gate weights, shape ``[D, H]``; AscendC casts weights to x.dtype.
         state_cache: Per-block FP32 state, shape ``[1 + blocks, block_size, 2 * D]``.
         state_block_table: int32 cache block ids, shape ``[B, N]``; id 0 is reserved.
         ape: FP32 gate bias per compression slot, shape ``[ratio, D]``.
@@ -47,13 +47,15 @@ def fused_compressor(
         start_pos: int32 per-sample start offset, shape ``[B]``.
 
     Returns:
-        Compressed latent, shape ``[B, S // compress_ratio, D]``.
+        Complete groups, shape ``[B, groups, D]``. Decode may finish a group
+        started in an earlier call; all samples must yield the same group count.
 
     Backend selection and fallback follow :func:`dispatch_op`; every backend
-    shares this signature and the gradient contract described in the backend.
+    shares this signature. Cache writes are detached; gradients flow through
+    the current chunk and projection weights, not earlier cached tokens.
     """
     return dispatch_op(
-        "fused_compressor",
+        "compressor",
         x,
         wkv,
         wgate,

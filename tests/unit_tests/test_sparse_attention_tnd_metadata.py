@@ -5,7 +5,7 @@ from unittest import mock
 
 import torch
 
-from fsdp_turbo.ops.npu import sparse_attention
+from fsdp_turbo.ops.sparse_flash_mla import sparse_flash_mla_ascendc as sparse_attention
 
 
 def _call_forward_metadata(cu_seqlens, cu_seqlens_cmp, capture):

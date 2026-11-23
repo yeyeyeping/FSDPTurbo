@@ -86,13 +86,12 @@ def test_native_cp_allows_a5_fused_operators_together():
     model = ModelConfig(
         use_sparse_flash_attn=True,
         use_fused_lightning_indexer=True,
-        use_fused_compressor=True,
         use_fused_clipped_swiglu=True,
         use_fused_vision_flash_attn=True,
     )
     FSDPTurboConfig(
         model=model,
-        ops={"mhc_pre_sinkhorn_premix": "ascendc", "mhc_post": "ascendc"},
+        ops={"compressor": "ascendc", "mhc_pre_sinkhorn_premix": "ascendc", "mhc_post": "ascendc"},
         distributed=DistributedConfig(kv_allgather_parallel_size=2),
     )
 

@@ -22,7 +22,7 @@ from functools import lru_cache
 import torch
 from torch import nn
 
-from fsdp_turbo.ops.sparse_attention import indexed_sparse_attention
+from fsdp_turbo.ops.sparse_flash_mla import indexed_sparse_attention
 
 from .attention import Attention
 from .layers import Block, Linear, ParallelEmbedding, ParallelHead, RMSNorm, apply_rotary_emb

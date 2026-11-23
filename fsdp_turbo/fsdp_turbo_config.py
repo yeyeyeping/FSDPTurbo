@@ -67,7 +67,6 @@ class ModelConfig:
     # 1 routes MLA/DSA text attention and the vision tower through
     # npu_fusion_attention; 0 keeps the bit-exact eager path.
     npu_fused_attention: bool = True
-    use_fused_compressor: bool = False
     use_fused_clipped_swiglu: bool = False
     # Use the triton in-place RoPE kernel (mindspeed_ops.api.triton.inplace_rope)
     # over the trailing rotary block on NPU.

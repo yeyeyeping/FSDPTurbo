@@ -10,6 +10,58 @@ from fsdp_turbo.ops.registry import dispatch_op
 from . import sparse_flash_mla_ascendc, sparse_flash_mla_eager  # noqa: F401
 
 
+def indexed_sparse_attention(
+    query: torch.Tensor,
+    key_value: torch.Tensor,
+    attention_sink: torch.Tensor,
+    topk_indices: torch.Tensor,
+    softmax_scale: float,
+    attention_mask: torch.Tensor | None = None,
+    *,
+    compressed_key_value: torch.Tensor | None = None,
+    compressed_topk_indices: torch.Tensor | None = None,
+    compress_ratio: int = 1,
+    window_size: int | None = None,
+    layout: str = "BSND",
+    cu_seqlens: torch.Tensor | None = None,
+    cu_seqlens_ori_kv: torch.Tensor | None = None,
+    cu_seqlens_cmp_kv: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Return differentiable indexed attention using ops.sparse_flash_mla.
+
+    BSND uses Q [B,S,H,D], KV [B,K,D], indices [B,S,topk] padded with -1
+    and sinks [H]. Compressed indices address compressed KV independently.
+    A window_size declares a causal raw-KV window for CANN; None preserves
+    arbitrary raw indices using PyTorch, including noncausal draft attention.
+    TND uses Q [T,H,D], KV [Tkv,D] and cumulative document lengths; independent
+    KV lengths support CP prefixes. The eager backend supports BSND only.
+    PyTorch applies attention_mask when its width covers the complete KV
+    (including compressed KV). CANN sliding-window attention supports only
+    absent or all-valid masks; masked tokens raise NotImplementedError.
+    TND cumulative lengths are converted to INT32 on the query device.
+    """
+    if query.numel() == 0:
+        raise ValueError("indexed_sparse_attention: empty query is not supported")
+    return dispatch_op(
+        "sparse_flash_mla",
+        query,
+        key_value,
+        attention_sink,
+        topk_indices,
+        softmax_scale,
+        attention_mask=attention_mask,
+        compressed_key_value=compressed_key_value,
+        compressed_topk_indices=compressed_topk_indices,
+        compress_ratio=compress_ratio,
+        window_size=window_size,
+        layout=layout,
+        cu_seqlens=cu_seqlens,
+        cu_seqlens_ori_kv=cu_seqlens_ori_kv,
+        cu_seqlens_cmp_kv=cu_seqlens_cmp_kv,
+        operation="attention",
+    )
+
+
 class SparseFlashMlaGradients(NamedTuple):
     """Attention gradients and detached selected compressed-attention teacher.
 
@@ -44,6 +96,8 @@ def sparse_flash_mla(
     positions use [B,S,topk] with -1 padding. Pass LSE unchanged to backward;
     its storage layout is backend-specific. Currently only BSND is supported.
     Raw topk_indices must encode the causal window_size sliding window.
+    Both compressed inputs are required for explicit forward and backward;
+    use indexed_sparse_attention for optional compressed KV or HCA indices.
     Both public calls share the sparse_flash_mla registry backend selection.
     """
     if layout != "BSND":

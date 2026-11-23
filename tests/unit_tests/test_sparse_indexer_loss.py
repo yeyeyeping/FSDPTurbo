@@ -129,16 +129,15 @@ def test_shared_indexer_chunk_and_replay(chunk, replay):
 
 def test_packed_matches_accumulated_documents(monkeypatch):
     from fsdp_turbo.models.deepseek.deepseek_v41 import attention
-    from fsdp_turbo.ops.cpu.sparse_attention import indexed_sparse_attention_torch
+    from fsdp_turbo.ops.sparse_flash_mla.sparse_flash_mla_eager import _indexed_sparse_attention
 
     def sfa_reference(query, kv, sinks, window, scale, **kwargs):
         # Emulate the SFA boundary on CPU to exercise packed SLIG slicing.
-        assert kwargs["use_sparse_flash_attn"]
         compressed = kwargs["compressed_key_value"]
         selected = kwargs["compressed_topk_indices"]
         ratio = kwargs["compress_ratio"]
         if kwargs["layout"] == "BSND":
-            return indexed_sparse_attention_torch(
+            return _indexed_sparse_attention(
                 query,
                 kv,
                 sinks,
@@ -155,7 +154,7 @@ def test_packed_matches_accumulated_documents(monkeypatch):
             count = length // ratio
             local_window = attention.get_window_topk_idxs(kwargs["window_size"], 1, length, 0, query.device)
             outputs.append(
-                indexed_sparse_attention_torch(
+                _indexed_sparse_attention(
                     query[None, start:end],
                     kv[None, start:end],
                     sinks,
@@ -170,8 +169,6 @@ def test_packed_matches_accumulated_documents(monkeypatch):
 
     monkeypatch.setattr(attention, "indexed_sparse_attention", sfa_reference)
     layers = _layers()
-    for layer in layers:
-        layer.use_sparse_flash_attn = True
     x = torch.randn(1, 10, 8, dtype=torch.bfloat16)
     out = _run(layers, x, packed=True)
     expected = layers[0].indexer.wq_b.weight.grad.clone()
@@ -259,7 +256,11 @@ def test_adapter_accumulation_preserves_lm_loss_and_indexer_gradient(sfa, fused)
     from fsdp_turbo.models.deepseek.deepseek_v41.adapter import build_deepseek_v41_model
 
     args = _adapter_args()
-    kwargs = dict(model_args=args, use_sparse_flash_attn=sfa, use_fused_lightning_indexer_loss=fused)
+    kwargs = dict(
+        model_args=args,
+        ops={"sparse_flash_mla": "ascendc" if sfa else "eager"},
+        use_fused_lightning_indexer_loss=fused,
+    )
     model = build_deepseek_v41_model(**kwargs, indexer_loss_coeff=0.3)
     plain = build_deepseek_v41_model(**kwargs, indexer_loss_coeff=0)
     torch.manual_seed(17)
@@ -364,8 +365,15 @@ def test_real_recompute_and_chunk_wrappers_on_adapter():
 def test_npu_wrapper_normalizes_teacher_and_preserves_zero_rows(monkeypatch, layout, use_fused_kl):
     """Check the native call boundary without needing an Ascend device."""
     import sys
+    import importlib.util
+    from pathlib import Path
     from types import SimpleNamespace
-    from fsdp_turbo.ops.npu import sparse_indexer_loss as npu
+
+    # Load the wrapper independently of unrelated native kernels in ops.npu.__init__.
+    path = Path(__file__).parents[2] / "fsdp_turbo/ops/npu/sparse_indexer_loss.py"
+    spec = importlib.util.spec_from_file_location("sparse_indexer_loss_native_test", path)
+    npu = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(npu)
 
     from fsdp_turbo.ops.indexer_kl_metric import collect_indexer_kl_metrics
 
@@ -423,16 +431,16 @@ def test_npu_wrapper_normalizes_teacher_and_preserves_zero_rows(monkeypatch, lay
 
 def test_cpu_attention_dispatch_on_npu_host(monkeypatch):
     from types import SimpleNamespace
-    from fsdp_turbo.ops.sparse_attention import indexed_sparse_attention
-    from fsdp_turbo.ops.cpu.sparse_attention import indexed_sparse_attention_torch
+    from fsdp_turbo.ops.sparse_flash_mla import indexed_sparse_attention
+    from fsdp_turbo.ops.sparse_flash_mla.sparse_flash_mla_eager import _indexed_sparse_attention
 
     monkeypatch.setattr(torch.accelerator, "current_accelerator", lambda *args: SimpleNamespace(type="npu"))
     q = torch.randn(1, 2, 2, 4)
     k = torch.randn(1, 2, 4)
     sinks = torch.zeros(2)
     indices = torch.tensor([[[0], [1]]], dtype=torch.int32)
-    actual = indexed_sparse_attention(q, k, sinks, indices, 0.5, use_sparse_flash_attn=True)
-    expected = indexed_sparse_attention_torch(q, k, sinks, indices, 0.5)
+    actual = indexed_sparse_attention(q, k, sinks, indices, 0.5, window_size=128)
+    expected = _indexed_sparse_attention(q, k, sinks, indices, 0.5)
     torch.testing.assert_close(actual, expected)
 
 
@@ -442,7 +450,7 @@ def test_tnd_adapter_requires_sfa_before_backbone(monkeypatch, fused):
 
     model = build_deepseek_v41_model(
         model_args=_adapter_args(),
-        use_sparse_flash_attn=False,
+        ops={"sparse_flash_mla": "eager"},
         use_fused_lightning_indexer_loss=fused,
         indexer_loss_coeff=0.1,
     )
@@ -451,7 +459,7 @@ def test_tnd_adapter_requires_sfa_before_backbone(monkeypatch, fused):
         pytest.fail("invalid TND backend must be rejected before the backbone")
 
     monkeypatch.setattr(model.model, "forward_backbone", reject_backbone)
-    with pytest.raises(ValueError, match="requires use_sparse_flash_attn=True"):
+    with pytest.raises(ValueError, match="requires the sparse_flash_mla ascendc backend"):
         model(
             torch.ones(1, 10, dtype=torch.long),
             sfa_layout="TND",

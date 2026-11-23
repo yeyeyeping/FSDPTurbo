@@ -22,11 +22,14 @@ model:
   torch_dtype: "bf16"
   head_compute_dtype: "bf16"
   engram_storage_backend: "host_offload"
-  use_sparse_flash_attn: true
   use_fused_lightning_indexer: true
-  use_fused_compressor: false
-  use_fused_mhc: true
   use_fused_vision_flash_attn: true
+
+ops:
+  compressor: eager
+  sparse_flash_mla: ascendc
+  mhc_pre_sinkhorn_premix: ascendc
+  mhc_post: ascendc
 
 # --- Optimizer Configuration ---
 optimizer:

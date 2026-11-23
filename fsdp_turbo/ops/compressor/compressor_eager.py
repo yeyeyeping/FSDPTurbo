@@ -1,13 +1,14 @@
 # Copyright (c) 2026, Huawei Technologies Co., Ltd. All rights reserved.
-"""PyTorch reference for the compressed-KV fused operator."""
+"""PyTorch reference for the compressed-KV operator."""
 
 import torch
+import torch.nn.functional as F
 
 from fsdp_turbo.ops.registry import register_op
 
 
-@register_op("fused_compressor", "eager")
-def fused_compressor_eager(
+@register_op("compressor", "eager")
+def compressor_eager(
     x: torch.Tensor,
     wkv: torch.Tensor,
     wgate: torch.Tensor,
@@ -30,12 +31,16 @@ def fused_compressor_eager(
     batch_size, seqlen, _ = x.shape
     head_dim = wkv.shape[0]
     block_size = state_cache.shape[1]
+    # Accumulate both projection gradients in FP32 before casting back to x.dtype.
+    projected_inputs = x.float()
+    projected_kv = F.linear(projected_inputs, wkv.float())
+    projected_score = F.linear(projected_inputs, wgate.float())
     outputs = []
     for batch in range(batch_size):
         begin = int(start_pos[batch])
-        kv = x[batch].float() @ wkv.float().t()
+        kv = projected_kv[batch]
         positions = begin + torch.arange(seqlen, device=x.device)
-        score = x[batch].float() @ wgate.float().t() + ape[positions % compress_ratio]
+        score = projected_score[batch] + ape[positions % compress_ratio]
 
         block_ids = state_block_table[batch][positions // block_size]
         rows = positions % block_size

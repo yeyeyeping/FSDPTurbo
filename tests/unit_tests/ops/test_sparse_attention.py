@@ -3,9 +3,18 @@ import torch
 
 from fsdp_turbo.ops import registry
 from fsdp_turbo.ops.registry import get_op
-from fsdp_turbo.ops.sparse_attention import indexed_sparse_attention
 from fsdp_turbo.ops.sparse_flash_attention import sparse_flash_attention
 from fsdp_turbo.ops.sparse_flash_attention.sparse_flash_attention_eager import sparse_flash_attention_eager
+from fsdp_turbo.ops.sparse_flash_mla import indexed_sparse_attention, sparse_flash_mla, sparse_flash_mla_backward
+from fsdp_turbo.ops.sparse_flash_mla.sparse_flash_mla_eager import _indexed_sparse_attention
+
+
+@pytest.fixture(autouse=True)
+def _restore_backend_config():
+    previous = dict(registry._OPS_BACKEND_CONFIG)
+    registry.set_ops_backend_config({})
+    yield
+    registry.set_ops_backend_config(previous)
 
 
 def _reference_sparse_flash_attention(query, key, value, topk_indices, softmax_scale, query_rope=None, key_rope=None):
@@ -45,10 +54,8 @@ def _reference_indexed_sparse_attention(
             if attention_mask is not None:
                 token_mask = attention_mask[batch, indices].bool()
                 scores = scores.masked_fill(~token_mask.view(1, -1), float('-inf'))
-            sink_scores = attention_sink.float().view(1, -1).expand(num_heads, -1)
-            probabilities = torch.softmax(torch.cat((scores, sink_scores), dim=-1), dim=-1)[
-                :, : -attention_sink.numel()
-            ]
+            sink_scores = attention_sink.float().view(num_heads, 1)
+            probabilities = torch.softmax(torch.cat((scores, sink_scores), dim=-1), dim=-1)[:, :-1]
             output[batch, position] = torch.einsum('hk,kd->hd', probabilities, selected_key_value)
     return output.to(query.dtype)
 
@@ -58,7 +65,10 @@ def test_sparse_flash_attention_has_eager_fallback():
 
 
 def test_indexed_sparse_attention_has_cpu_fallback():
-    assert get_op('indexed_sparse_attention', 'cpu').__name__ == 'indexed_sparse_attention_torch'
+    assert "indexed_sparse_attention" not in registry._OPERATOR_REGISTRY
+    assert set(registry._BACKEND_REGISTRY["sparse_flash_mla"]) == {"ascendc", "eager"}
+    with pytest.raises(TypeError, match="not device_type"):
+        get_op("sparse_flash_mla", "cpu")
 
 
 def test_sparse_flash_attention_cpu_matches_reference():
@@ -81,7 +91,7 @@ def test_sparse_flash_attention_cpu_masks_negative_indices():
     query = torch.randn(1, 2, 1, 4)
     key = torch.randn(1, 5, 1, 4)
     value = torch.randn(1, 5, 1, 4)
-    topk_indices = torch.tensor([[[2, -1, 4, -1]]])
+    topk_indices = torch.tensor([[[2, -1, 4, -1]]]).expand(1, 2, -1)
 
     output = sparse_flash_attention_eager(query, key, value, topk_indices, 0.2)
 
@@ -186,7 +196,7 @@ def test_indexed_sparse_attention_cpu_matches_reference():
     attention_sink = torch.randn(2)
     topk_indices = torch.randint(0, 6, (2, 3, 4))
 
-    output = get_op('indexed_sparse_attention', 'cpu')(query, key_value, attention_sink, topk_indices, 0.2)
+    output = indexed_sparse_attention(query, key_value, attention_sink, topk_indices, 0.2)
 
     expected = _reference_indexed_sparse_attention(query, key_value, attention_sink, topk_indices, 0.2)
     torch.testing.assert_close(output, expected, rtol=1e-5, atol=1e-6)
@@ -197,10 +207,10 @@ def test_indexed_sparse_attention_cpu_masks_negative_and_invalid_tokens():
     query = torch.randn(1, 2, 1, 4)
     key_value = torch.randn(1, 5, 4)
     attention_sink = torch.randn(1)
-    topk_indices = torch.tensor([[[3, -1, 1, 2]]])
+    topk_indices = torch.tensor([[[3, -1, 1, 2]]]).expand(1, 2, -1)
     attention_mask = torch.tensor([[True, False, True, True, True]])
 
-    output = get_op('indexed_sparse_attention', 'cpu')(
+    output = indexed_sparse_attention(
         query, key_value, attention_sink, topk_indices, 0.2, attention_mask=attention_mask
     )
 
@@ -214,10 +224,10 @@ def test_indexed_sparse_attention_cpu_merges_compressed_kv():
     key_value = torch.randn(1, 5, 4)
     compressed_key_value = torch.randn(1, 3, 4)
     attention_sink = torch.randn(1)
-    topk_indices = torch.tensor([[[1, 3, -1]]])
-    compressed_topk_indices = torch.tensor([[[0, -1, 2]]])
+    topk_indices = torch.tensor([[[1, 3, -1]]]).expand(1, 2, -1)
+    compressed_topk_indices = torch.tensor([[[0, -1, 2]]]).expand(1, 2, -1)
 
-    output = get_op('indexed_sparse_attention', 'cpu')(
+    output = indexed_sparse_attention(
         query,
         key_value,
         attention_sink,
@@ -250,7 +260,7 @@ def test_indexed_sparse_attention_cpu_builds_hca_causal_indices():
     original_indices = torch.arange(8).view(1, 1, -1).expand(1, 8, -1)
     original_indices = original_indices.masked_fill(original_indices > positions.view(1, -1, 1), -1)
 
-    output = get_op('indexed_sparse_attention', 'cpu')(
+    output = indexed_sparse_attention(
         query,
         key_value,
         attention_sink,
@@ -284,35 +294,177 @@ def test_indexed_sparse_attention_cpu_rejects_non_bsnd_layout():
     key_value = torch.randn(1, 3, 4)
 
     with pytest.raises(NotImplementedError):
-        get_op('indexed_sparse_attention', 'cpu')(
+        indexed_sparse_attention(
             query, key_value, torch.randn(1), torch.zeros(1, 2, 1, dtype=torch.long), 0.2, layout='BNSD'
         )
 
 
-def test_indexed_sparse_attention_wrapper_forwards_positional_contract(monkeypatch):
+def test_indexed_sparse_attention_wrapper_forwards_semantic_contract(monkeypatch):
     calls = []
 
     def fake_indexed_sparse_attention(*args, **kwargs):
         calls.append((args, kwargs))
         return 'output'
 
-    monkeypatch.setattr(torch.accelerator, 'current_accelerator', lambda: torch.device('cpu'))
-    monkeypatch.setitem(registry._OPERATOR_REGISTRY['indexed_sparse_attention'], 'cpu', fake_indexed_sparse_attention)
+    monkeypatch.setitem(registry._BACKEND_REGISTRY["sparse_flash_mla"], "eager", {"*": fake_indexed_sparse_attention})
+    registry.set_ops_backend_config({"sparse_flash_mla": "eager"})
+    query = torch.ones(1)
 
-    result = indexed_sparse_attention('q', 'kv', 'sink', 'idx', 0.2, use_eager=True)
+    result = indexed_sparse_attention(query, 'kv', 'sink', 'idx', 0.2)
 
     assert result == 'output'
-    assert calls == [(('q', 'kv', 'sink', 'idx', 0.2, None, False, None, None, 1, 128, 'BSND', None), {})]
+    assert calls == [
+        (
+            (query, 'kv', 'sink', 'idx', 0.2),
+            dict(
+                attention_mask=None,
+                compressed_key_value=None,
+                compressed_topk_indices=None,
+                compress_ratio=1,
+                window_size=None,
+                layout="BSND",
+                cu_seqlens=None,
+                cu_seqlens_ori_kv=None,
+                cu_seqlens_cmp_kv=None,
+                operation="attention",
+            ),
+        )
+    ]
 
 
-def test_indexed_sparse_attention_use_eager_runs_cpu_implementation():
+def test_indexed_sparse_attention_eager_config_runs_portable_implementation():
     torch.manual_seed(41)
     query = torch.randn(1, 2, 1, 4)
     key_value = torch.randn(1, 5, 4)
     attention_sink = torch.randn(1)
     topk_indices = torch.randint(0, 5, (1, 2, 3))
 
-    output = indexed_sparse_attention(query, key_value, attention_sink, topk_indices, 0.2, use_eager=True)
-    expected = get_op('indexed_sparse_attention', 'cpu')(query, key_value, attention_sink, topk_indices, 0.2)
+    registry.set_ops_backend_config({"sparse_flash_mla": "eager"})
+    output = indexed_sparse_attention(query, key_value, attention_sink, topk_indices, 0.2)
+    expected = _indexed_sparse_attention(query, key_value, attention_sink, topk_indices, 0.2)
 
     torch.testing.assert_close(output, expected, rtol=0, atol=0)
+
+
+def test_sparse_flash_mla_explicit_backward_matches_autograd():
+    torch.manual_seed(43)
+    query = torch.randn(2, 8, 3, 4, requires_grad=True)
+    raw = torch.randn(2, 8, 4, requires_grad=True)
+    compressed = torch.randn(2, 2, 4, requires_grad=True)
+    sinks = torch.randn(3, requires_grad=True)
+    window = torch.arange(8).view(1, 8, 1).expand(2, -1, 2).int()
+    selected = torch.zeros(2, 8, 2, dtype=torch.int32)
+    selected[:, :3] = -1
+    selected[:, :, -1] = -1
+    registry.set_ops_backend_config({"sparse_flash_mla": "eager"})
+    options = dict(compressed_key_value=compressed, compressed_topk_indices=selected)
+    output, lse = sparse_flash_mla(query, raw, sinks, window, 0.5, **options)
+    upstream = torch.randn_like(output)
+    expected = torch.autograd.grad(output, (query, raw, compressed, sinks), upstream)
+    actual = sparse_flash_mla_backward(
+        query, raw, sinks, window, 0.5, **options, grad_output=upstream, output=output, softmax_lse=lse
+    )
+    for got, want in zip(actual[:4], expected, strict=True):
+        torch.testing.assert_close(got, want)
+    assert actual.teacher.shape == selected.shape
+    assert not actual.teacher.requires_grad
+    assert (actual.teacher[selected < 0] == 0).all()
+
+
+def test_sparse_flash_mla_missing_backward_falls_back_before_forward(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from fsdp_turbo.ops.sparse_flash_mla import sparse_flash_mla_ascendc as native
+
+    forward = Mock()
+    monkeypatch.setitem(
+        sys.modules,
+        "cann_ops_transformer",
+        SimpleNamespace(
+            ops=SimpleNamespace(
+                sparse_flash_mla=forward,
+            )
+        ),
+    )
+    monkeypatch.setitem(
+        registry._BACKEND_REGISTRY["sparse_flash_mla"], "ascendc", {"*": native.sparse_flash_mla_ascendc}
+    )
+    registry.set_ops_backend_config({"sparse_flash_mla": "ascendc"})
+    query = torch.randn(1, 2, 1, 4, requires_grad=True)
+    kv = torch.randn(1, 2, 4, requires_grad=True)
+    sinks = torch.zeros(1, requires_grad=True)
+    indices = torch.tensor([[[0, -1], [0, 1]]])
+    actual = indexed_sparse_attention(query, kv, sinks, indices, 0.5, window_size=2)
+    expected = _indexed_sparse_attention(query, kv, sinks, indices, 0.5)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    actual.sum().backward()
+    assert kv.grad is not None
+    forward.assert_not_called()
+
+
+def test_sparse_flash_mla_arbitrary_indices_preserve_draft_attention(monkeypatch):
+    from fsdp_turbo.ops.sparse_flash_mla import sparse_flash_mla_ascendc as native
+
+    monkeypatch.setattr(native, "_get_cann_ops", lambda: pytest.fail("arbitrary indices must not launch CANN"))
+    monkeypatch.setitem(
+        registry._BACKEND_REGISTRY["sparse_flash_mla"], "ascendc", {"*": native.sparse_flash_mla_ascendc}
+    )
+    registry.set_ops_backend_config({"sparse_flash_mla": "ascendc"})
+    query = torch.randn(1, 2, 2, 4)
+    kv = torch.randn(1, 5, 4)
+    sinks = torch.randn(2)
+    indices = torch.tensor([[[4, 0, -1], [4, 4, 1]]])
+    output = indexed_sparse_attention(query, kv, sinks, indices, 0.5)
+    expected = _reference_indexed_sparse_attention(query, kv, sinks, indices, 0.5)
+    torch.testing.assert_close(output, expected)
+
+
+def test_sparse_flash_mla_native_explicit_backward_preserves_padding_and_teacher(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from fsdp_turbo.ops.sparse_flash_mla import sparse_flash_mla_ascendc as native
+
+    query = torch.randn(1, 8, 2, 512, dtype=torch.bfloat16)
+    raw = torch.randn(1, 8, 512, dtype=query.dtype)
+    compressed = torch.randn(1, 2, 512, dtype=query.dtype)
+    sinks = torch.randn(2)
+    window = torch.arange(8).view(1, 8, 1).int()
+    selected = torch.zeros(1, 8, 3, dtype=torch.int32)
+    output, lse = torch.randn_like(query), torch.randn(1, 2, 8, 1)
+    teacher = torch.rand(1, 8, 1, 512)
+    gradients = (query, raw.unsqueeze(2), compressed.unsqueeze(2), sinks, None, teacher)
+    forward, backward = Mock(return_value=(output, lse)), Mock(return_value=gradients)
+    monkeypatch.setattr(
+        native,
+        "_get_cann_ops",
+        lambda: SimpleNamespace(
+            sparse_flash_mla=forward,
+            sparse_flash_mla_grad=backward,
+        ),
+    )
+    monkeypatch.setattr(native, "_forward_metadata", lambda **kwargs: kwargs)
+    monkeypatch.setattr(native, "_backward_metadata", lambda **kwargs: kwargs)
+    monkeypatch.setitem(
+        registry._BACKEND_REGISTRY["sparse_flash_mla"], "ascendc", {"*": native.sparse_flash_mla_ascendc}
+    )
+    registry.set_ops_backend_config({"sparse_flash_mla": "ascendc"})
+    options = dict(compressed_key_value=compressed, compressed_topk_indices=selected)
+    actual_output, actual_lse = sparse_flash_mla(query, raw, sinks, window, 0.5, **options)
+    assert actual_output is output and actual_lse is lse
+    result = sparse_flash_mla_backward(
+        query, raw, sinks, window, 0.5, **options, grad_output=query, output=output, softmax_lse=lse
+    )
+    for actual, expected in zip(result[:4], (query, raw, compressed, sinks), strict=True):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(result.teacher, teacher.squeeze(2)[..., :3], rtol=0, atol=0)
+    for call in (forward.call_args, backward.call_args):
+        padded = call.kwargs["cmp_sparse_indices"]
+        assert padded.shape == (1, 8, 1, 512)
+        assert (padded[..., 3:] == -1).all()
+        assert call.kwargs["metadata"]["topk"] == 512
+        assert call.kwargs["ori_win_left"] == 127
+        assert call.kwargs["cmp_mask_mode"] == 3
+    assert backward.call_args.args[3] is lse

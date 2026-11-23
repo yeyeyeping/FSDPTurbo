@@ -97,7 +97,7 @@ def build_attention():
         index_n_heads=2,
         index_head_dim=8,
         index_topk=2,
-        use_sparse_flash_attn=True,
+        ops={"sparse_flash_mla": "ascendc"},
     )
     with set_dtype(torch.bfloat16):
         attention = CPAttention(1, args)

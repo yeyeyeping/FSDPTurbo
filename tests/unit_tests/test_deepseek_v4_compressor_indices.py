@@ -13,7 +13,7 @@ from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
 )
 
 from fsdp_turbo.models.deepseek.deepseek_v4 import modeling
-from fsdp_turbo.ops.cpu.sparse_attention import indexed_sparse_attention_torch
+from fsdp_turbo.ops.sparse_flash_mla.sparse_flash_mla_eager import _indexed_sparse_attention
 
 
 @pytest.mark.parametrize("layer_type", ["heavily_compressed_attention", "compressed_sparse_attention"])
@@ -103,7 +103,7 @@ def test_compressor_indices_match_stock_after_position_bias_update(layer_type: s
             assert torch.equal(selected[..., :3], allowed)
 
         # Exercise the real CPU indexed-attention backend against the stock dense reference.
-        with mock.patch.object(modeling, "indexed_sparse_attention", indexed_sparse_attention_torch):
+        with mock.patch.object(modeling, "indexed_sparse_attention", _indexed_sparse_attention):
             sparse_output, _ = modeling._deepseek_v4_sparse_attention(
                 module,
                 query,
@@ -231,7 +231,7 @@ def test_attention_constructs_sparse_compressor_with_stock_state_dict(layer_type
 @pytest.mark.parametrize("complete_block", [False, True], ids=["before_boundary", "at_boundary"])
 def test_sparse_compressor_short_sequence_reaches_kernel(layer_type: str, complete_block: bool) -> None:
     """Exercise real compression, V4 bridging and NPU validation across the first block boundary."""
-    from fsdp_turbo.ops.npu import sparse_attention
+    from fsdp_turbo.ops.sparse_flash_mla import sparse_flash_mla_ascendc as sparse_attention
 
     config = DeepseekV4Config(
         hidden_size=32,
@@ -277,7 +277,12 @@ def test_sparse_compressor_short_sequence_reaches_kernel(layer_type: str, comple
     expected = query.transpose(1, 2).contiguous()
     # Select the real NPU wrapper explicitly; only the hardware autograd boundary is stubbed.
     with (
-        mock.patch.object(modeling, "indexed_sparse_attention", sparse_attention.indexed_sparse_attention_npu),
+        mock.patch.object(
+            modeling,
+            "indexed_sparse_attention",
+            lambda *args, **kwargs: sparse_attention.sparse_flash_mla_ascendc(*args, operation="attention", **kwargs),
+        ),
+        mock.patch.object(sparse_attention, "_get_cann_ops"),
         mock.patch.object(sparse_attention._SparseFlashMlaFunction, "apply", return_value=expected) as kernel,
     ):
         output, weights = modeling._deepseek_v4_sparse_attention(

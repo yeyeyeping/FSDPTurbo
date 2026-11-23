@@ -21,15 +21,11 @@ def sparse_lightning_indexer_kl_loss_grad_ascendc(
     layout: str = "BSND",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Return raw SLIKLLOSSG derivatives without model loss scaling."""
+    backend = import_module("fsdp_turbo.ops.sparse_flash_mla.sparse_flash_mla_ascendc")
     try:
-        backend = import_module("fsdp_turbo.ops.npu.sparse_attention")
-        ops = backend._get_cann_ops()
+        from cann_ops_transformer import ops
     except ImportError as error:
         raise ModuleNotFoundError("CANN sparse attention is unavailable") from error
-    except RuntimeError as error:
-        if isinstance(error.__cause__, ImportError):
-            raise ModuleNotFoundError("CANN sparse attention is unavailable") from error
-        raise
     batch, length, heads, dim = query.shape
     residual_k = backend._residual_tensor(residual, batch, query.device, True)
     topk = indices.shape[-1]

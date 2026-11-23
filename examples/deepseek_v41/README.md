@@ -158,14 +158,16 @@ python examples/deepseek_v41/generate_mock_data_for_vlmodel.py \
 bash convert_llava_for_fsdp_turbo.sh
 ```
 
-## TND 与 BSND 训练
+## TND与BSND训练
 
-原有 `config.yaml` 保持原样，用于原有非打包数据；`config_tnd.yaml` 用于 TND，
-开启 SparseFlashMla 和 `fixed_router`。`data.sfa_layout: TND` 将同一记录里的文档拼接到 token 维，向
-SparseFlashMla 传递逐文档的 `actual_seq_len`，并隔离注意力、位置编码及 loss。
-对packed数据显式设置`BSND`时，同一数据集按batch维填充，便于比较。两种布局都要求
-`model.use_sparse_flash_attn: true`；多文档TND当前不能与fused lightning indexer同时使用
+`config.yaml`用于原有非打包数据；`config_tnd.yaml`用于TND，
+通过顶层`ops.sparse_flash_mla: ascendc`选择SparseFlashMla，并开启`fixed_router`。`data.sfa_layout: TND`将同一记录里的文档拼接到token维，向
+SparseFlashMla传递逐文档的`actual_seq_len`，并隔离注意力、位置编码及loss。
+对packed数据显式设置`BSND`时，同一数据集按batch维填充，便于比较。比较CANN路径时，两份配置均设置
+顶层`ops.sparse_flash_mla: ascendc`；多文档TND当前不能与fused lightning indexer同时使用
 （CP路径按文档切分，不受此限），fused compressor已支持多文档TND。
+
+TND需要可用的CANN实现；未配置后端或设为`null`时仍按通用优先级选择，若回退到eager会明确报错。CANN滑窗路径只接受未传入或全有效的`attention_mask`，含屏蔽token时抛出`NotImplementedError`。含padding的BSND应使用`ops.sparse_flash_mla: eager`，mask须覆盖完整KV（含压缩KV）。
 
 ```bash
 python examples/deepseek_v41/pack_deepseek_v41_tnd.py \
@@ -180,10 +182,10 @@ CONFIG_FILE=config_tnd.yaml bash examples/deepseek_v41/run.sh \
   --dataset-path /path/to/packed.jsonl
 ```
 
-使用同一 packed 数据集比较 TND/BSND 时，请另建本地 BSND 配置副本，显式设
-`data.sfa_layout: BSND` 和 `model.use_sparse_flash_attn: true`；不要改动原有
-`config.yaml`。若比较 loss 或梯度，两份临时配置还应都关闭 `fixed_router`，
-并保持种子和其余训练参数一致：当前固定路由按展平后的 token 序号分配专家，
+使用同一packed数据集比较TND/BSND时，请另建本地BSND配置副本，显式设
+`data.sfa_layout: BSND`和顶层`ops.sparse_flash_mla: ascendc`；不要改动原有
+`config.yaml`。若比较loss或梯度，两份临时配置还应都关闭`fixed_router`，
+并保持种子和其余训练参数一致：当前固定路由按展平后的token序号分配专家，
 BSND的padding会改变序号。在<term>Atlas A2训练系列产品</term>/<term>Atlas A3训练系列产品</term>上使用没有压缩KV的
 SparseFlashMla路径时，设置`FSDP_TURBO_CMP_MASK_MODE_WITHOUT_KV=3`；<term>Ascend 950PR&950DT系列产品</term>
 使用默认值。
@@ -242,6 +244,7 @@ BSND训练使用模型原生的KV-AllGather CP。以下示例同时开启分块l
 
 ```yaml
 ops:
+  sparse_flash_mla: ascendc
   mhc_pre_sinkhorn_premix: eager
   mhc_post: eager
 distributed:
@@ -250,7 +253,7 @@ distributed:
 
 TP、Ulysses和KCP均设为1，关闭`memory.chunk_batch`。示例Trainer按CP大小和各层压缩比向右补齐序列，补齐后长度须在`data.max_seq_length`以内。各rank传入完整、未移位的`labels`。
 
-允许开启`model.use_sparse_flash_attn`、`use_fused_lightning_indexer`、`use_fused_compressor`、`use_fused_clipped_swiglu`和`use_fused_vision_flash_attn`。mHC通过顶层`ops.mhc_pre_sinkhorn_premix: ascendc`和`ops.mhc_post: ascendc`选择AscendC实现。
+SparseFlashMla通过顶层`ops.sparse_flash_mla: ascendc`选择CANN实现；设为`eager`使用BSND的PyTorch参考实现。允许开启`model.use_fused_lightning_indexer`、`use_fused_clipped_swiglu`和`use_fused_vision_flash_attn`；Compressor通过顶层`ops.compressor: ascendc`选择CANN实现。mHC通过顶层`ops.mhc_pre_sinkhorn_premix: ascendc`和`ops.mhc_post: ascendc`选择AscendC实现。
 
 按Block开启重计算时，显式传入跨层KV和索引状态，并完整重放CP/EP通信。
 

@@ -296,8 +296,8 @@ class DeepseekV41ForCausalLMAdapter(nn.Module):
             raise ValueError("DeepSeek-V4.1 CP currently supports BSND input only.")
         cu_seqlens = None
         if sfa_layout == "TND":
-            if not self.model_args.use_sparse_flash_attn:
-                raise ValueError("sfa_layout='TND' requires use_sparse_flash_attn=True.")
+            if self.model_args.ops.get("sparse_flash_mla") == "eager":
+                raise ValueError("sfa_layout='TND' requires the sparse_flash_mla ascendc backend.")
             if input_ids.ndim != 2 or input_ids.size(0) != 1:
                 raise ValueError("TND requires input_ids with shape [1, total_tokens].")
             if actual_seq_len is None:
@@ -478,11 +478,9 @@ def build_deepseek_v41_model(
     model_name_or_path: str | Path | None = None,
     tokenizer: PreTrainedTokenizerBase | None = None,
     engram_storage_backend: Literal["host_offload", "elastic_buffer"] | None = "host_offload",
-    use_sparse_flash_attn: bool = False,
     use_fused_lightning_indexer: bool = False,
     use_fused_lightning_indexer_loss: bool = False,
     indexer_loss_coeff: float = 0.0,
-    use_fused_compressor: bool = False,
     ops: dict[str, Backend | None] | None = None,
     use_fused_clipped_swiglu: bool = False,
     use_triton_inplace_rope: bool = False,
@@ -521,11 +519,9 @@ def build_deepseek_v41_model(
     model_args = replace(
         model_args,
         engram_storage_backend=engram_storage_backend,
-        use_sparse_flash_attn=use_sparse_flash_attn,
         use_fused_lightning_indexer=use_fused_lightning_indexer,
         use_fused_lightning_indexer_loss=use_fused_lightning_indexer_loss,
         indexer_loss_coeff=indexer_loss_coeff,
-        use_fused_compressor=use_fused_compressor,
         ops=dict(selected_ops),
         use_fused_clipped_swiglu=use_fused_clipped_swiglu,
         use_triton_inplace_rope=use_triton_inplace_rope,

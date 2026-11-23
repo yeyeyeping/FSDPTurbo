@@ -8,7 +8,9 @@ from torch import nn
 
 from fsdp_turbo.models.deepseek.deepseek_v41 import context_parallel
 from fsdp_turbo.models.deepseek.deepseek_v41.layers import apply_rotary_emb
-from fsdp_turbo.ops.sparse_attention import indexed_sparse_attention
+from fsdp_turbo.ops.registry import set_ops_backend_config
+from fsdp_turbo.ops.sparse_flash_mla import indexed_sparse_attention
+from fsdp_turbo.ops.sparse_flash_mla.sparse_flash_mla_eager import _indexed_sparse_attention
 from fsdp_turbo.utils.env import env_flag
 
 
@@ -19,7 +21,7 @@ def test_tiled_attention_matches_eager_forward_and_backward(monkeypatch, tile_si
     torch.manual_seed(7)
     query = torch.randn(2, 9, 3, requires_grad=True)
     key_value = torch.randn(2, 13, 4, requires_grad=True)
-    indices = torch.randint(0, 13, (2, 9, 5), dtype=torch.int32)
+    indices = (torch.arange(4, 13)[:, None] + torch.arange(-4, 1)).expand(2, -1, -1).clone().int()
     indices[:, :, -1] = -1
     indices[:, 2, 1] = indices[:, 2, 0]  # Repeated KV rows must accumulate gradients.
     freqs = torch.polar(torch.ones(9, 1), torch.arange(9).float().unsqueeze(-1) * 0.1)
@@ -37,7 +39,8 @@ def test_tiled_attention_matches_eager_forward_and_backward(monkeypatch, tile_si
             self.o_lora_rank = 3
             self.rope_head_dim = 2
             self.softmax_scale = 0.2
-            self.use_sparse_flash_attn = False
+            self.compress_ratio = 0
+            self.window_size = 5
 
     attention = Attention()
     attention.query_tile_size = tile_size
@@ -47,7 +50,7 @@ def test_tiled_attention_matches_eager_forward_and_backward(monkeypatch, tile_si
         lambda module, inputs, output: projected_lengths.append(inputs[0].shape[1])
     )
 
-    tiled = context_parallel._tiled_indexed_attention(attention, query, key_value, indices, freqs)
+    tiled = context_parallel._tiled_indexed_attention(attention, query, key_value, indices, freqs, shard_start=4)
     tiled_grads = torch.autograd.grad(tiled, (query, key_value, *attention.parameters()), upstream)
     hook.remove()
     if tile_size:
@@ -97,7 +100,6 @@ def test_cp_flash_query_tiles_keep_global_positions_and_gradients(
     length, total, window = 8, 16, 3
     start = rank * length
     attention = SimpleNamespace(
-        use_sparse_flash_attn=True,
         query_tile_size=tile_size,
         compress_ratio=ratio,
         window_size=window,
@@ -128,8 +130,7 @@ def test_cp_flash_query_tiles_keep_global_positions_and_gradients(
 
     def check_tile(q, raw_prefix, sinks, indices, scale, **kwargs):
         expected_end = int(indices[0, -1, -1]) + 1
-        assert kwargs["use_sparse_flash_attn"] is True
-        assert not kwargs.get("use_eager", False)
+        assert kwargs["window_size"] == window
         # On the window-only path indices are relative to the cropped KV.
         raw_lengths.append(raw_prefix.size(1))
         assert raw_prefix.size(1) == expected_end
@@ -169,15 +170,21 @@ def test_cp_flash_query_tiles_keep_global_positions_and_gradients(
         ]
         grad_output = torch.randn_like(actual)
         actual_grads = torch.autograd.grad(actual, inputs, grad_output)
-    attention.use_sparse_flash_attn = False
     attention.query_tile_size = 0
-    expected = context_parallel._tiled_indexed_attention(
-        attention,
-        query,
+    projected = attention.wq_b(query).unflatten(-1, (attention.n_local_heads, attention.head_dim))
+    apply_rotary_emb(projected[..., -attention.rope_head_dim :], freqs)
+    expected = indexed_sparse_attention(
+        projected,
         torch.cat((kv, compressed), dim=1) if ratio else kv,
+        attention.attn_sink,
         torch.cat((raw_indices, topk), dim=-1) if ratio else raw_indices,
-        freqs,
+        attention.softmax_scale,
     )
+    expected = expected.clone()
+    apply_rotary_emb(expected[..., -attention.rope_head_dim :], freqs, True)
+    expected = expected.reshape(batch, length, attention.n_local_groups, -1)
+    weight = attention.wo_a.weight.view(attention.n_local_groups, attention.o_lora_rank, -1)
+    expected = attention.wo_b(torch.einsum("bsgd,grd->bsgr", expected, weight).flatten(2))
     torch.testing.assert_close(actual, expected)
     for got, want in zip(actual_grads, torch.autograd.grad(expected, inputs, grad_output), strict=True):
         torch.testing.assert_close(got, want)
@@ -189,9 +196,7 @@ def test_bsnd_cp_flash_npu_window_and_gradients(ratio, full_topk):
     """Compare actual BSND kernels to explicit global indices on two tiles of CP rank 1."""
     device = torch.accelerator.current_accelerator()
     assert device is not None and device.type == "npu"
-    from fsdp_turbo.ops.registry import get_op
-
-    assert get_op("indexed_sparse_attention", device.type).__name__ == "indexed_sparse_attention_npu"
+    set_ops_backend_config({"sparse_flash_mla": "ascendc"})
     torch.manual_seed(7)
     total, tile, heads, dim, window = 4096, 32, 64, 512, 128
     kv = torch.randn(1, total, dim, device=device, dtype=torch.bfloat16, requires_grad=True)
@@ -216,7 +221,7 @@ def test_bsnd_cp_flash_npu_window_and_gradients(ratio, full_topk):
             ref_kv, ref_ids = torch.cat((kv, compressed), dim=1), torch.cat((window_ids, topk), dim=-1)
             inputs += (compressed,)
         actual = context_parallel._bsnd_cp_flash_attention(attention, q, kv, window_ids, compressed, topk, end)
-        expected = indexed_sparse_attention(q, ref_kv, sinks, ref_ids, attention.softmax_scale, use_eager=True)
+        expected = _indexed_sparse_attention(q, ref_kv, sinks, ref_ids, attention.softmax_scale)
         grad_output = torch.randn_like(actual)
         actual_grads = torch.autograd.grad(actual, inputs, grad_output)
         reference_grads = torch.autograd.grad(expected, inputs, grad_output)

@@ -3,8 +3,7 @@
 import sys
 import types
 import unittest
-from dataclasses import dataclass, replace
-from functools import partial
+from dataclasses import dataclass
 from unittest import mock
 
 import torch
@@ -18,9 +17,9 @@ from fsdp_turbo.models.deepseek.deepseek_v41.model import (
     ParallelHead,
     shared_attn,
 )
-from fsdp_turbo.ops.registry import dispatch_op
+from fsdp_turbo.ops import registry
 from fsdp_turbo.training.dataloader import _MultimodalCollator
-from fsdp_turbo.ops.npu.sparse_attention import _cmp_mask_mode
+from fsdp_turbo.ops.sparse_flash_mla.sparse_flash_mla_ascendc import _cmp_mask_mode
 
 
 @dataclass
@@ -80,14 +79,18 @@ def _tnd_backbone():
 
 
 class DeepseekV41TndPackingTests(unittest.TestCase):
+    def setUp(self):
+        config = dict(registry._OPS_BACKEND_CONFIG)
+        self.addCleanup(registry.set_ops_backend_config, config)
+        registry.set_ops_backend_config({"compressor": "eager"})
+
     def test_adapter_passes_tnd_boundaries_to_shared_backbone(self):
         backbone = _tnd_backbone()
         model_args = types.SimpleNamespace(
             vision_enabled=False,
-            use_sparse_flash_attn=True,
+            ops={"sparse_flash_mla": "ascendc"},
             compress_ratios=(2,),
             n_layers=1,
-            use_fused_compressor=False,
             use_fused_lightning_indexer=False,
         )
         adapter = DeepseekV41ForCausalLMAdapter(backbone, model_args)
@@ -111,13 +114,12 @@ class DeepseekV41TndPackingTests(unittest.TestCase):
         )
         torch.testing.assert_close(output.loss, expected_loss)
 
-    def test_fused_compressor_is_allowed_for_multi_document_tnd(self):
+    def test_compressor_is_allowed_for_multi_document_tnd(self):
         model_args = types.SimpleNamespace(
             vision_enabled=False,
-            use_sparse_flash_attn=True,
+            ops={"sparse_flash_mla": "ascendc", "compressor": "ascendc"},
             compress_ratios=(2,),
             n_layers=1,
-            use_fused_compressor=True,
             use_fused_lightning_indexer=False,
         )
         adapter = DeepseekV41ForCausalLMAdapter(_tnd_backbone(), model_args)
@@ -133,7 +135,7 @@ class DeepseekV41TndPackingTests(unittest.TestCase):
 
         self.assertEqual(output.logits.shape, (1, 4, 8))
 
-    def test_packed_tnd_fused_compressor_matches_eager(self):
+    def test_packed_tnd_compressor_matches_separate_documents(self):
         # Odd document lengths keep the per-document grouping different from a
         # global one: an implementation that ignores cu_seqlens pools 10 tokens
         # into 5 groups instead of 2 + 2, so the shapes stop matching.
@@ -141,25 +143,27 @@ class DeepseekV41TndPackingTests(unittest.TestCase):
         torch.manual_seed(0)
         x = torch.randn(1, 10, 6) * 0.1
         args = ModelArgs(dim=6, head_dim=4, compress_ratios=(2,), n_layers=1, max_seq_len=8)
-        eager = Compressor(args, 0)
-        fused = Compressor(replace(args, use_fused_compressor=True), 0)
-        fused.load_state_dict(eager.state_dict())
-
-        expected = eager(x, 0, cu_seqlens=cu_seqlens)
-        with mock.patch(
-            "fsdp_turbo.models.deepseek.deepseek_v41.compressor.fused_compressor",
-            partial(dispatch_op, "fused_compressor"),
-        ):
-            output = fused(x, 0, cu_seqlens=cu_seqlens)
+        model = Compressor(args, 0)
+        with torch.no_grad():
+            for parameter in model.parameters():
+                parameter.uniform_(-0.2, 0.2)
+        expected = torch.cat((model(x[:, :5], 0), model(x[:, 5:], 0)), dim=1)
+        output = model(x, 0, cu_seqlens=cu_seqlens)
 
         torch.testing.assert_close(output, expected)
+        self.assertEqual(output.shape, (1, 4, 4))
 
-    def test_cmp_mask_mode_matches_a5_and_compressed_kv_contracts(self):
-        with mock.patch.dict("os.environ", {"FSDP_TURBO_CMP_MASK_MODE_WITHOUT_KV": "0"}):
-            self.assertEqual(_cmp_mask_mode(False), 0)
-            self.assertEqual(_cmp_mask_mode(True), 3)
-        with mock.patch.dict("os.environ", {"FSDP_TURBO_CMP_MASK_MODE_WITHOUT_KV": "3"}):
-            self.assertEqual(_cmp_mask_mode(False), 3)
+    def test_cmp_mask_mode_uses_device_family_for_uncompressed_kv(self):
+        detection_path = "fsdp_turbo.ops.sparse_flash_mla.sparse_flash_mla_ascendc._is_a2_or_a3"
+        with mock.patch(detection_path, return_value=False) as detect_device:
+            self.assertEqual(_cmp_mask_mode(False, 2), 0)
+            detect_device.assert_called_once_with(2)
+            detect_device.reset_mock()
+            self.assertEqual(_cmp_mask_mode(True, 2), 3)
+            detect_device.assert_not_called()
+        with mock.patch(detection_path, return_value=True) as detect_device:
+            self.assertEqual(_cmp_mask_mode(False, 2), 3)
+            detect_device.assert_called_once_with(2)
 
     def _collate(self, lengths, max_seq_length=1024):
         processor = _PackedProcessor()
@@ -240,7 +244,6 @@ class DeepseekV41TndPackingTests(unittest.TestCase):
             compress_ratios=(2,),
             n_layers=1,
             n_mtp_layers=0,
-            use_fused_compressor=False,
         )
         compressor = Compressor(args, 0)
         compressor.train()

@@ -58,10 +58,6 @@ from fsdp_turbo.ops.npu.selected_attention import selected_attention_npu
 from fsdp_turbo.ops.npu.qsa import qsa_compress_block_keys_npu, qsa_selected_token_mask_npu
 
 from fsdp_turbo.ops.npu.situ_glu import situ_glu_npu
-from fsdp_turbo.ops.npu.sparse_attention import (
-    indexed_sparse_attention_npu,
-    npu_sparse_flash_mla,
-)
 from fsdp_turbo.ops.npu.lightning_indexer import fused_lightning_indexer
 from fsdp_turbo.ops.npu.vision_flash_attention import fused_vision_flash_attention
 from fsdp_turbo.ops.npu.hf32_linear import hf32_linear_npu
@@ -151,8 +147,6 @@ __all__ = [
     'get_hifloat8_dtype',
     'get_e8m0_dtype',
     'situ_glu_npu',
-    'indexed_sparse_attention_npu',
-    'npu_sparse_flash_mla',
     'fused_lightning_indexer',
     'fused_vision_flash_attention',
     'hf32_linear_npu',

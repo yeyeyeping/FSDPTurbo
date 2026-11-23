@@ -19,7 +19,7 @@ import torch
 from torch import nn
 
 from fsdp_turbo.ops.attention_projection import attention_output_projection
-from fsdp_turbo.ops.sparse_attention import indexed_sparse_attention
+from fsdp_turbo.ops.sparse_flash_mla import indexed_sparse_attention
 from fsdp_turbo.ops.rope import partial_rope
 from fsdp_turbo.utils.device import IS_CANN_OPS_TRANSFORMER_AVAILABLE
 
@@ -87,7 +87,6 @@ class Attention(nn.Module):
         self.n_local_groups = self.n_groups
         self.window_size = args.window_size
         self.compress_ratio = args.compress_ratios[layer_id]
-        self.use_sparse_flash_attn = args.use_sparse_flash_attn
         self.indexer_loss_coeff = args.indexer_loss_coeff
         self.use_fused_lightning_indexer_loss = args.use_fused_lightning_indexer_loss
         self.use_deepgemm_wo_a = args.use_deepgemm_wo_a
@@ -280,11 +279,10 @@ class Attention(nn.Module):
         compress_kv = None
         compress_idxs = None
         if self.compress_ratio:
-            index_offset = 0 if self.use_sparse_flash_attn else kv.size(1)
             compress_kv, compress_idxs = self._compress_kv(
-                x, qr, start_pos, index_offset, attention_mask=attention_mask, cu_seqlens=packed_cu_seqlens
+                x, qr, start_pos, 0, attention_mask=attention_mask, cu_seqlens=packed_cu_seqlens
             )
-            if self.use_sparse_flash_attn and compress_kv.size(1) == 0:
+            if compress_kv.size(1) == 0:
                 compress_kv = None
                 compress_idxs = None
 
@@ -301,8 +299,6 @@ class Attention(nn.Module):
                 rows = slice(query_start, query_start + length)
                 keys = slice(key_start, key_start + length // self.compress_ratio)
                 selected = compress_idxs[:, rows]
-                if not self.use_sparse_flash_attn:
-                    selected = torch.where(selected >= 0, selected - kv.size(1), -1)
                 record_indexer_gradient(
                     q[:, rows],
                     kv[:, rows],
@@ -319,40 +315,29 @@ class Attention(nn.Module):
                 query_start += length
                 key_start += length // self.compress_ratio
 
-        if self.use_sparse_flash_attn:
-            output_shape = q.shape
-            if sfa_layout == "TND":
-                # Match MindSpeed-MM: [1,S,N,D]/[1,S,D] -> [T,N,D]/[T,D]
-                # immediately before the fused operator, then restore its output.
-                q = q.reshape(-1, q.shape[-2], q.shape[-1]).contiguous()
-                kv = kv.reshape(-1, kv.shape[-1]).contiguous()
-                if compress_kv is not None:
-                    compress_kv = compress_kv.reshape(-1, compress_kv.shape[-1]).contiguous()
-                    compress_idxs = compress_idxs.reshape(-1, compress_idxs.shape[-1]).contiguous()
-            o = indexed_sparse_attention(
-                q,
-                kv,
-                self.attn_sink,
-                topk_idxs,
-                self.softmax_scale,
-                attention_mask=attention_mask,
-                use_sparse_flash_attn=True,
-                compressed_key_value=compress_kv,
-                compressed_topk_indices=compress_idxs,
-                compress_ratio=self.compress_ratio or 1,
-                window_size=self.window_size,
-                layout=sfa_layout,
-                cu_seqlens=cu_seqlens,
-            )
-            if sfa_layout == "TND":
-                o = o.reshape(output_shape)
-        else:
+        output_shape = q.shape
+        if sfa_layout == "TND":
+            q = q.reshape(-1, q.shape[-2], q.shape[-1]).contiguous()
+            kv = kv.reshape(-1, kv.shape[-1]).contiguous()
             if compress_kv is not None:
-                kv = torch.cat([kv, compress_kv], dim=1)
-                topk_idxs = torch.cat([topk_idxs, compress_idxs], dim=-1)
-            o = indexed_sparse_attention(
-                q, kv, self.attn_sink, topk_idxs, self.softmax_scale, attention_mask=attention_mask
-            )
+                compress_kv = compress_kv.reshape(-1, compress_kv.shape[-1]).contiguous()
+                compress_idxs = compress_idxs.reshape(-1, compress_idxs.shape[-1]).contiguous()
+        o = indexed_sparse_attention(
+            q,
+            kv,
+            self.attn_sink,
+            topk_idxs,
+            self.softmax_scale,
+            attention_mask=attention_mask,
+            compressed_key_value=compress_kv,
+            compressed_topk_indices=compress_idxs,
+            compress_ratio=self.compress_ratio if compress_kv is not None else 1,
+            window_size=self.window_size,
+            layout=sfa_layout,
+            cu_seqlens=cu_seqlens,
+        )
+        if sfa_layout == "TND":
+            o = o.reshape(output_shape)
         o = o.clone()
         o = self._rope_q_o(o, freqs_cis, True)
 

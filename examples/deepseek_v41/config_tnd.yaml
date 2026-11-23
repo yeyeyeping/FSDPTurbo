@@ -13,16 +13,15 @@ model:
   head_compute_dtype: "bf16"
   engram_storage_backend: "host_offload"
   # Use CANN SparseFlashMla/SparseFlashMlaGrad instead of eager indexed attention.
-  use_sparse_flash_attn: true
   # Use QuantLightningIndexer/QuantSparseLightningIndexer on Ascend950DT.
   # Ascend 910B/910C/910_93 candidate indexers are not supported yet.
   use_fused_lightning_indexer: false
-  # Use CANN Compressor/CompressorGrad for compressed-KV pooling.
-  use_fused_compressor: false
   # Use CANN FlashAttentionScore/FlashAttentionScoreGrad for vision attention.
   use_fused_vision_flash_attn: false
 
 ops:
+  compressor: eager
+  sparse_flash_mla: ascendc
   mhc_pre_sinkhorn_premix: eager
   mhc_post: eager
 

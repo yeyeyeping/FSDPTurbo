@@ -28,7 +28,7 @@ from torch.utils.checkpoint import checkpoint
 
 from fsdp_turbo.distributed.context_parallel.kv_allgather.utils import kv_allgather
 from fsdp_turbo.ops.lightning_indexer import fused_lightning_indexer
-from fsdp_turbo.ops.sparse_attention import indexed_sparse_attention
+from fsdp_turbo.ops.sparse_flash_mla import indexed_sparse_attention
 from fsdp_turbo.ops.sparse_indexer_loss import record_indexer_gradient
 from .indexer import _compute_index_score, canonical_index_order
 from .layers import apply_rotary_emb
@@ -406,7 +406,6 @@ def _bsnd_cp_flash_attention(attention, query, kv, window_indices, compress_kv, 
         attention.attn_sink,
         window_indices,
         attention.softmax_scale,
-        use_sparse_flash_attn=True,
         window_size=attention.window_size,
         compressed_key_value=_bsnd_kv_slice(compress_kv, 0, compressed_length) if compressed_length else None,
         compressed_topk_indices=relative_indices,
@@ -421,7 +420,7 @@ def _tiled_indexed_attention(
     batch, length = query_latent.shape[:2]
     tile_size = attention.query_tile_size or length
     kv_start = 0
-    if attention.use_sparse_flash_attn and not attention.compress_ratio:
+    if not attention.compress_ratio:
         # Share one slice of the gathered KV so only its backward expands to global length.
         kv_start = max(0, shard_start - attention.window_size + 1)
         kv = kv.narrow(1, kv_start, shard_start + length - kv_start)
@@ -429,21 +428,16 @@ def _tiled_indexed_attention(
     def forward_tile(local_latent, local_indices, local_freqs, raw_kv, compressed_kv, compressed_indices, prefix_end):
         local_q = attention.wq_b(local_latent).unflatten(-1, (attention.n_local_heads, attention.head_dim))
         apply_rotary_emb(local_q[..., -attention.rope_head_dim :], local_freqs)
-        if attention.use_sparse_flash_attn:
-            tile = _bsnd_cp_flash_attention(
-                attention,
-                local_q,
-                raw_kv,
-                local_indices,
-                compressed_kv,
-                compressed_indices,
-                prefix_end,
-                kv_start=kv_start,
-            )
-        else:
-            tile = indexed_sparse_attention(
-                local_q, raw_kv, attention.attn_sink, local_indices, attention.softmax_scale
-            )
+        tile = _bsnd_cp_flash_attention(
+            attention,
+            local_q,
+            raw_kv,
+            local_indices,
+            compressed_kv,
+            compressed_indices,
+            prefix_end,
+            kv_start=kv_start,
+        )
         tile = tile.clone()
         apply_rotary_emb(tile[..., -attention.rope_head_dim :], local_freqs, True)
         tile = tile.reshape(batch, local_q.shape[1], attention.n_local_groups, -1)
@@ -549,10 +543,6 @@ def compute_context_parallel_attention(
             )
         else:
             indexer_inputs = None
-        if not attention.use_sparse_flash_attn:
-            kv = torch.cat((kv, compress_kv), dim=1)
-            indices = torch.cat((indices, topk_idxs), dim=-1)
-    fused_compressed = attention.use_sparse_flash_attn and attention.compress_ratio
     output = _tiled_indexed_attention(
         attention,
         query_latent,
@@ -560,7 +550,7 @@ def compute_context_parallel_attention(
         indices,
         rotary_freqs,
         shard_start=start,
-        compress_kv=compress_kv if fused_compressed else None,
-        topk_idxs=topk_idxs if fused_compressed else None,
+        compress_kv=compress_kv if attention.compress_ratio else None,
+        topk_idxs=topk_idxs if attention.compress_ratio else None,
     )
     return output, ContextParallelAttentionState(compress_kv, index_k, topk_idxs, candidates, indexer_inputs)

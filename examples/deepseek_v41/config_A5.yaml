@@ -14,7 +14,6 @@ model:
   head_compute_dtype: "bf16"
   engram_storage_backend: "elastic_buffer"
   # Use CANN SparseFlashMla/SparseFlashMlaGrad instead of eager indexed attention.
-  use_sparse_flash_attn: true
   # Indexer auxiliary gradients are enabled only when indexer_loss_coeff > 0.
   indexer_loss_coeff: 0.0
   use_fused_lightning_indexer_loss: false
@@ -25,8 +24,6 @@ model:
   # Use QuantLightningIndexer/QuantSparseLightningIndexer on Ascend950DT.
   # Ascend 910B/910C/910_93 candidate indexers are not supported yet.
   use_fused_lightning_indexer: true
-  # Use CANN Compressor/CompressorGrad for compressed-KV pooling.
-  use_fused_compressor: true
   # Use the triton in-place RoPE kernel (mindspeed_ops.api.triton.inplace_rope)
   # over the trailing rotary block on NPU.
   use_triton_inplace_rope: true
@@ -40,6 +37,8 @@ model:
   # The pypto backend retains its eager fallback when pypto_pro is unavailable.
   engram_gate_impl: eager  # eager, pypto, tilekernels
 ops:
+  compressor: ascendc
+  sparse_flash_mla: ascendc
   mhc_pre_sinkhorn_premix: ascendc
   mhc_post: ascendc
 

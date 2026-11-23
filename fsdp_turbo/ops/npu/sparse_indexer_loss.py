@@ -18,7 +18,7 @@ import logging
 import torch
 
 from fsdp_turbo.ops.cpu.sparse_indexer_loss import indexer_kl_sum_torch, sparse_indexer_gradient_torch
-from fsdp_turbo.ops.npu.sparse_attention import _is_a2_or_a3
+from fsdp_turbo.ops.sparse_flash_mla.sparse_flash_mla_ascendc import _is_a2_or_a3
 from fsdp_turbo.ops.indexer_kl_metric import current_indexer_kl_metrics, indexer_kl_metric
 from fsdp_turbo.ops.registry import register_op
 from fsdp_turbo.utils.log import log_warning_once

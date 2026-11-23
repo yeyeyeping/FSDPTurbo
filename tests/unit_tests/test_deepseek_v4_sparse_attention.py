@@ -183,9 +183,9 @@ def test_sparse_attention_casts_fp32_kv_to_query_dtype(monkeypatch):
 
 
 def test_a2_or_a3_detection_uses_npu_device_name(monkeypatch):
-    from fsdp_turbo.ops.npu import sparse_attention
+    from fsdp_turbo.ops.sparse_flash_mla import sparse_flash_mla_ascendc as sparse_attention
 
-    monkeypatch.setattr(torch.npu, "get_device_name", lambda index: "Ascend910_9392", raising=False)
+    monkeypatch.setattr(torch.accelerator, "get_device_name", lambda index: "Ascend910_9392", raising=False)
     sparse_attention._is_a2_or_a3.cache_clear()
     try:
         assert sparse_attention._is_a2_or_a3(0)
@@ -194,7 +194,7 @@ def test_a2_or_a3_detection_uses_npu_device_name(monkeypatch):
 
 
 def test_sparse_flash_mla_accepts_hca_compressed_kv_without_indices():
-    from fsdp_turbo.ops.npu import sparse_attention
+    from fsdp_turbo.ops.sparse_flash_mla import sparse_flash_mla_ascendc as sparse_attention
 
     query = torch.randn(1, 128, 2, 512, dtype=torch.bfloat16)
     original_key_value = torch.randn(1, 128, 512, dtype=torch.bfloat16)
@@ -203,7 +203,7 @@ def test_sparse_flash_mla_accepts_hca_compressed_kv_without_indices():
     sentinel = object()
 
     with mock.patch.object(sparse_attention._SparseFlashMlaFunction, "apply", return_value=sentinel) as apply:
-        output = sparse_attention.npu_sparse_flash_mla(
+        output = sparse_attention._attention(
             query,
             original_key_value,
             compressed_key_value,
@@ -221,7 +221,7 @@ def test_sparse_flash_mla_accepts_hca_compressed_kv_without_indices():
 
 
 def test_sparse_flash_mla_metadata_uses_zero_topk_for_hca():
-    from fsdp_turbo.ops.npu import sparse_attention
+    from fsdp_turbo.ops.sparse_flash_mla import sparse_flash_mla_ascendc as sparse_attention
 
     query = torch.randn(1, 128, 2, 512, dtype=torch.bfloat16)
     original_key_value = torch.randn(1, 128, 1, 512, dtype=torch.bfloat16)
@@ -328,7 +328,7 @@ def test_hca_rejects_explicit_compressed_indices():
 )
 def test_sparse_flash_mla_hca_layout_contract(layout, original_length, compressed_length, compress_ratio, error):
     """Reject incomplete HCA prefixes and unsupported ratios before kernel launch."""
-    from fsdp_turbo.ops.npu import sparse_attention
+    from fsdp_turbo.ops.sparse_flash_mla import sparse_flash_mla_ascendc as sparse_attention
 
     query = torch.empty(1, original_length, 2, 512, dtype=torch.bfloat16)
     original = torch.empty(1, original_length, 512, dtype=torch.bfloat16)
@@ -342,17 +342,17 @@ def test_sparse_flash_mla_hca_layout_contract(layout, original_length, compresse
         arguments = (query, original, compressed, None, torch.zeros(2), 512**-0.5, compress_ratio, 128)
         if error is not None:
             with pytest.raises(ValueError, match=error):
-                sparse_attention.npu_sparse_flash_mla(*arguments, layout=layout, cu_seqlens=cu_seqlens)
+                sparse_attention._attention(*arguments, layout=layout, cu_seqlens=cu_seqlens)
             kernel.assert_not_called()
         else:
-            assert sparse_attention.npu_sparse_flash_mla(*arguments, layout=layout, cu_seqlens=cu_seqlens) is sentinel
+            assert sparse_attention._attention(*arguments, layout=layout, cu_seqlens=cu_seqlens) is sentinel
             kernel.assert_called_once()
 
 
 @pytest.mark.parametrize("compressed_length", [63, 64])
 def test_sparse_flash_mla_csa_preserves_compressed_length_validation(compressed_length):
     """Moving the shared length check keeps explicit-index CSA validation intact."""
-    from fsdp_turbo.ops.npu import sparse_attention
+    from fsdp_turbo.ops.sparse_flash_mla import sparse_flash_mla_ascendc as sparse_attention
 
     query = torch.empty(1, 256, 2, 512, dtype=torch.bfloat16)
     original = torch.empty(1, 256, 512, dtype=torch.bfloat16)

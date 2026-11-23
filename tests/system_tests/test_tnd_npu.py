@@ -34,7 +34,7 @@ WINDOW = 128
 
 def _one_document_segment():
     """A 256-token document whose first half is another rank's query segment."""
-    from fsdp_turbo.ops.sparse_attention import indexed_sparse_attention
+    from fsdp_turbo.ops.sparse_flash_mla import indexed_sparse_attention
 
     query_rows, kv_rows, cmp_rows = 128, 256, 128
     scale = HEAD_DIM**-0.5
@@ -51,7 +51,6 @@ def _one_document_segment():
         sink,
         None,
         scale,
-        use_sparse_flash_attn=True,
         compressed_key_value=compressed,
         compressed_topk_indices=indices,
         compress_ratio=RATIO,

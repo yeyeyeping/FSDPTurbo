@@ -1,12 +1,22 @@
 """Training cache capacity and lazy decode storage must preserve model behavior."""
 
+import pytest
 import torch
+import torch.nn.functional as F
 
 from fsdp_turbo.models.deepseek.deepseek_v41 import compressor as compressor_module
 from fsdp_turbo.models.deepseek.deepseek_v41.attention import Attention
 from fsdp_turbo.models.deepseek.deepseek_v41.compressor import Compressor
 from fsdp_turbo.models.deepseek.deepseek_v41.model_args import ModelArgs
 from fsdp_turbo.models.deepseek.deepseek_v41.runtime import shared_attn
+from fsdp_turbo.ops import registry
+
+
+@pytest.fixture(autouse=True)
+def _backend_config(monkeypatch):
+    monkeypatch.setattr(registry, "_OPS_BACKEND_CONFIG", {})
+    monkeypatch.setattr(registry, "_CALLABLE_CACHE", {})
+    registry.set_ops_backend_config({"compressor": "eager"})
 
 
 def _args(**overrides):
@@ -44,41 +54,97 @@ def _fake_compressor(x, wkv, wgate, state_cache, block_table, ape, *, compress_r
     return x[:, ::compress_ratio, : wkv.shape[0]]
 
 
-def test_fused_training_cache_uses_actual_local_shape(monkeypatch):
-    monkeypatch.setattr(compressor_module, "fused_compressor", _fake_compressor)
-    model = Compressor(_args(max_seq_len=1048576, use_fused_compressor=True), 0)
-    assert model.fused_state_cache is None
-    assert model.fused_state_block_table is None
+def test_compressor_training_cache_uses_actual_local_shape(monkeypatch):
+    monkeypatch.setattr(compressor_module, "compressor", _fake_compressor)
+    model = Compressor(_args(max_seq_len=1048576), 0)
+    assert model.state_cache is None
+    assert model.state_block_table is None
     state_keys = set(model.state_dict())
     inputs = torch.randn(2, 1026, 8, requires_grad=True)
     model(inputs, 0).sum().backward()
     # Each of the two local samples needs two blocks; block zero is reserved.
-    assert model.fused_state_cache.shape == (5, 1024, 8)
-    torch.testing.assert_close(model.fused_state_block_table, torch.tensor([[1, 2], [3, 4]], dtype=torch.int32))
+    assert model.state_cache.shape == (5, 1024, 8)
+    torch.testing.assert_close(model.state_block_table, torch.tensor([[1, 2], [3, 4]], dtype=torch.int32))
     assert inputs.grad is not None and torch.isfinite(inputs.grad).all()
-    cache = model.fused_state_cache
+    cache = model.state_cache
     model(inputs.detach(), 0)
-    assert model.fused_state_cache is cache
+    assert model.state_cache is cache
     model(torch.randn(1, 2, 8), 0)
-    assert model.fused_state_cache.shape == (2, 1024, 8)
+    assert model.state_cache.shape == (2, 1024, 8)
     assert set(model.state_dict()) == state_keys
 
 
-def test_fused_decode_preserves_cache_between_steps(monkeypatch):
-    monkeypatch.setattr(compressor_module, "fused_compressor", _fake_compressor)
-    model = Compressor(_args(max_seq_len=4096, use_fused_compressor=True), 0).eval()
-    assert model.fused_state_cache is None
+def test_compressor_decode_preserves_cache_between_steps(monkeypatch):
+    monkeypatch.setattr(compressor_module, "compressor", _fake_compressor)
+    model = Compressor(_args(max_seq_len=4096), 0).eval()
+    assert model.state_cache is None
     with torch.no_grad():
         model(torch.randn(1, 3, 8), 0)
-        cache = model.fused_state_cache
+        cache = model.state_cache
         assert cache.shape == (17, 1024, 8)  # Configured batch=4, four blocks per sample, plus sentinel.
         cache.fill_(7)
         model(torch.randn(1, 1, 8), 3)
-        assert model.fused_state_cache is cache
+        assert model.state_cache is cache
         assert torch.all(cache == 7)
     model.train()
     model(torch.randn(1, 2, 8), 0)
-    assert model.fused_state_cache.shape == (2, 1024, 8)
+    assert model.state_cache.shape == (2, 1024, 8)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("ratio", [2, 4])
+@pytest.mark.parametrize("seed", [41, 417])
+def test_compressor_preserves_fp32_projection_and_gradients(dtype, ratio, seed):
+    torch.manual_seed(seed)
+    model = Compressor(_args(compress_ratios=(ratio,)), 0)
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.uniform_(-0.25, 0.25)
+    inputs = torch.randn(2, 9, 8, dtype=dtype, requires_grad=True)
+    projected_inputs = inputs.float()
+    kv = F.linear(projected_inputs, model.wkv.weight.float())[:, : 9 // ratio * ratio]
+    score = F.linear(projected_inputs, model.wgate.weight.float())[:, : 9 // ratio * ratio]
+    pooled = (kv.unflatten(1, (-1, ratio)) * score.unflatten(1, (-1, ratio)).softmax(dim=2)).sum(dim=2)
+    expected = model.norm(pooled.to(dtype))
+    actual = model(inputs, 0)
+    torch.testing.assert_close(actual, expected)
+    leaves = (inputs, *model.parameters())
+    for actual_grad, expected_grad in zip(
+        torch.autograd.grad(actual.float().square().sum(), leaves),
+        torch.autograd.grad(expected.float().square().sum(), leaves),
+    ):
+        torch.testing.assert_close(actual_grad, expected_grad)
+    assert set(model.state_dict()) == {"norm.weight", "wkv.weight", "wgate.weight"}
+
+
+@pytest.mark.parametrize("ratio", [2, 4])
+@torch.no_grad()
+def test_compressor_decode_matches_prefill_across_blocks(ratio):
+    torch.manual_seed(42)
+    model = Compressor(_args(max_seq_len=2048, compress_ratios=(ratio,)), 0).eval()
+    for parameter in model.parameters():
+        parameter.uniform_(-0.2, 0.2)
+    inputs = torch.randn(2, 1024 + ratio, 8, dtype=torch.bfloat16)
+    expected = model(inputs, 0)
+    prefix = model(inputs[:, :1023], 0)
+    parts = [prefix]
+    for position in range(1023, inputs.shape[1]):
+        output = model(inputs[:, position : position + 1], position)
+        if (position + 1) % ratio:
+            assert output is None
+        else:
+            parts.append(output)
+    torch.testing.assert_close(torch.cat(parts, dim=1), expected)
+
+
+def test_ratio_one_preserves_plain_projection():
+    model = Compressor(_args(compress_ratios=(1,)), 0)
+    inputs = torch.randn(2, 3, 8, dtype=torch.bfloat16)
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.fill_(0.1)
+    torch.testing.assert_close(model(inputs, 0), model.norm(model.wkv(inputs)))
+    assert set(model.state_dict()) == {"norm.weight", "wkv.weight"}
 
 
 @torch.no_grad()

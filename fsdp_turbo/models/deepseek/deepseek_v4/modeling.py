@@ -78,7 +78,7 @@ from fsdp_turbo.ops.sparse_flash_mla import sparse_flash_mla, sparse_flash_mla_b
 from fsdp_turbo.ops.sparse_lightning_indexer_kl_loss_grad import sparse_lightning_indexer_kl_loss_grad
 from .indexer_loss import compute_dsa_indexer_loss, attach_indexer_loss, collect_indexer_losses, IndexerLossAutoScaler
 from .mtp import MTPLossAutoScaler, MultiTokenPredictionBlock, MTPCausalLMOutputWithPast
-from fsdp_turbo.ops.sparse_attention import indexed_sparse_attention
+from fsdp_turbo.ops.sparse_flash_mla import indexed_sparse_attention
 from fsdp_turbo.utils.env import sparse_flash_mla_validation_enabled
 from .context_parallel import deepseek_v4_cp_attention_forward
 
@@ -504,7 +504,7 @@ def _deepseek_v4_sparse_attention(
         if compressed_key_value is None:
             compressed_topk_indices = None
     attention_op = indexed_sparse_attention
-    extra = {"use_sparse_flash_attn": True}
+    extra = {}
     if indexer_inputs is not None:
         attention_op = lightning_indexer_loss_attention
         extra = {"indexer_inputs": indexer_inputs, "indexer_loss_context": indexer_loss_context}

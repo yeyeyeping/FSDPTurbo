@@ -51,7 +51,6 @@ from fsdp_turbo.ops.cpu.qsa import qsa_compress_block_keys_cpu, qsa_reference_ma
 from fsdp_turbo.ops.cpu.rms_norm import rms_norm_cpu
 from fsdp_turbo.ops.cpu.rope import rope_torch
 from fsdp_turbo.ops.cpu.sinkhorn import hc_split_sinkhorn_cpu
-from fsdp_turbo.ops.cpu.sparse_attention import indexed_sparse_attention_torch
 from fsdp_turbo.ops.cpu.situ_glu import situ_glu_cpu
 from fsdp_turbo.ops.cpu.flash_attn import flash_attention_cpu
 from fsdp_turbo.ops.cpu.rotary_mul import rotary_mul_cpu
@@ -108,7 +107,6 @@ __all__ = [
     'rms_norm_cpu',
     'rope_torch',
     'hc_split_sinkhorn_cpu',
-    'indexed_sparse_attention_torch',
     'mx_to_block_mx_quant_cpu',
     'situ_glu_cpu',
     'flash_attention_cpu',

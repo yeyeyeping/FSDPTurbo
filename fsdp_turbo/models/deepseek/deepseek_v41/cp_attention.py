@@ -25,7 +25,7 @@ from dataclasses import dataclass
 import torch
 
 from fsdp_turbo.ops.lightning_indexer import fused_lightning_indexer
-from fsdp_turbo.ops.sparse_attention import indexed_sparse_attention
+from fsdp_turbo.ops.sparse_flash_mla import indexed_sparse_attention
 
 from .attention import Attention
 from .indexer import (
@@ -275,7 +275,6 @@ class CPAttention(Attention):
             self.attn_sink,
             positions,
             self.softmax_scale,
-            use_sparse_flash_attn=True,
             compressed_key_value=compressed,
             compressed_topk_indices=indices,
             compress_ratio=ratio or 1,

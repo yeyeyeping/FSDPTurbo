@@ -20,6 +20,7 @@ from contextvars import ContextVar
 import torch
 
 from fsdp_turbo.ops.registry import dispatch_op
+from fsdp_turbo.ops.sparse_flash_mla.sparse_flash_mla_eager import _teacher
 
 _terms: ContextVar[list[torch.Tensor] | None] = ContextVar("slig_terms", default=None)
 
@@ -33,26 +34,6 @@ def collect_indexer_gradients() -> Iterator[list[torch.Tensor]]:
         yield terms
     finally:
         _terms.reset(token)
-
-
-@torch.no_grad()
-def _teacher(query, kv, compressed, window, indices, sinks, scale):
-    # Bound temporary [B,S,H,K] scores and [B,S,K,D] gathers for long contexts.
-    batch = torch.arange(query.size(0), device=query.device)[:, None, None]
-    parts = []
-
-    def scores(q, keys, positions):
-        values = keys[batch, positions.clamp_min(0).long()]
-        logits = torch.einsum("bshd,bskd->bshk", q.float(), values.float()) * scale
-        return logits.masked_fill_(positions.unsqueeze(2) < 0, -torch.inf)
-
-    for q, win, selected in zip(query.split(32, 1), window.split(32, 1), indices.split(32, 1)):
-        local = scores(q, kv, win)
-        sparse = scores(q, compressed, selected)
-        sink = sinks.float().view(1, 1, -1, 1).expand_as(local[..., :1])
-        denom = torch.logsumexp(torch.cat((local, sparse, sink), dim=-1), dim=-1, keepdim=True)
-        parts.append((sparse - denom).exp().sum(dim=2))
-    return torch.cat(parts, dim=1)
 
 
 def record_indexer_gradient(

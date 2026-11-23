@@ -115,14 +115,11 @@ class ModelArgs:
     index_head_dim: int = 64
     index_topk: int = 64
     # Dispatch attention to CANN SparseFlashMla/SparseFlashMlaGrad on NPU.
-    use_sparse_flash_attn: bool = False
     # Enable the fused indexer on Ascend950DT. The 910B/910C/910_93
     # candidate implementation is reserved for future development.
     use_fused_lightning_indexer: bool = False
     use_fused_lightning_indexer_loss: bool = False
     indexer_loss_coeff: float = 0.0
-    # Use the training-capable CANN Compressor/CompressorGrad operators.
-    use_fused_compressor: bool = False
     # Per-operator selections; omitted or None entries use backend priority.
     ops: dict[str, Backend | None] = field(default_factory=dict)
     use_fused_clipped_swiglu: bool = False

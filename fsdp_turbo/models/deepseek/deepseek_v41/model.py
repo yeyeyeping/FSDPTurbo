@@ -25,13 +25,12 @@ import torch
 import torch.nn.functional as F  # noqa: F401 - retained for legacy imports
 from torch import nn
 
-from fsdp_turbo.ops.compressor import fused_compressor as fused_compressor
 from fsdp_turbo.ops.hf32_linear import hf32_linear as hf32_linear
 from fsdp_turbo.ops.lightning_indexer import fused_lightning_indexer as fused_lightning_indexer
 from fsdp_turbo.ops.rms_norm import rms_norm as rms_norm
 from fsdp_turbo.ops.rope import rope as rope
 from fsdp_turbo.ops.registry import set_ops_backend_config
-from fsdp_turbo.ops.sparse_attention import indexed_sparse_attention as indexed_sparse_attention
+from fsdp_turbo.ops.sparse_flash_mla import indexed_sparse_attention as indexed_sparse_attention
 
 from .activation import limited_swiglu as limited_swiglu, silu_mul as silu_mul
 from .attention import Attention as Attention, get_window_topk_idxs as get_window_topk_idxs
