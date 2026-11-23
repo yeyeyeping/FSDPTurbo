@@ -159,6 +159,16 @@ torchrun \
     --config config.yaml
 ```
 
+## 非Transformers模型的接入
+
+FLUX.3 Image Klein这类Diffusion Transformer（DiT）不是HuggingFace Transformers模型，无法通过`get_model_by_name`查询，也无法用`AutoModel`加载。接入时把结构代码与训练框架侧适配分开：
+
+- 结构代码放在`fsdp_turbo/models/<模型系列>/<模型结构>/`两级目录下，只提供网络结构、训练目标与调度器，保持叶子模块，不负责加载权重；
+- 训练框架侧负责注册模型名、读取diffusers格式的`config.json`并加载权重。FSDPTraining的`fsdp_training/models/flux3_image_klein`通过`@model_register.register("flux3_image_klein")`继承本仓库的`Flux3ForTraining`，权重由框架的HF loader流式读入safetensors分片；
+- 训练目标开关（`num_sigma_steps`、`enable_bsmntw_weight`、`enable_deterministic_timestep`、`enable_loss_replay_debug`）通过构造参数从使用方的模型配置传入，不使用环境变量。
+
+完整示例见FSDPTraining仓库的`examples/flux3_image_klein`，模型清单见[模型支持列表](../models/supported_models.md)。
+
 ## 验证建议
 
 - 先用`--num-hidden-layers`（若模型支持）裁剪层数，在小规模并行配置下验证前反向打通。

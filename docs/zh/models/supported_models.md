@@ -46,6 +46,16 @@ MoE模型（Mixture of Experts Model）通过门控网络将输入路由到部�
 | MiniMax-M3.1-Flash | 内部权重 | `examples/minimax_m3_1_flash` | 2048 | 1x8 | EP + MSA + 16K indexer分块 + 自定义modeling |
 | GLM-5.2 | [模型文件准备](../../../examples/glm5_2/README.md) | `examples/glm5_2` | 512K | 16x8 | FSDP2 + EP + EFSDP + 原生KV-AllGather CP + 重计算 + 激活交换 |
 
+## 图像生成模型
+
+图像生成模型（Diffusion Transformer，DiT）以扩散或Flow Matching目标生成图像。这类模型不是HuggingFace Transformers模型，由训练框架注册模型名并加载权重。
+
+| 模型 | 下载链接 | 示例目录 | 序列长度 | 集群规模 | 关键特性 |
+|---|---|---|---|---|---|
+| FLUX.3 Image Klein（T2I） | [black-forest-labs/flux-3-image-klein](https://huggingface.co/black-forest-labs) | FSDPTraining仓库的`examples/flux3_image_klein` | 不涉及 | 1x8 | FSDP2 + 自定义modeling |
+
+FLUX.3 Image Klein的结构与Flow Matching训练目标由本仓库提供，训练示例、模型注册和权重加载在FSDPTraining仓库中完成，两者需安装在同一个Python环境中。Text encoder与VAE只在离线预计算阶段使用，不参与在线训练，接入方式见[模型适配指南](../develop/model_adaptation.md)。
+
 ## 新模型适配
 
 新模型的接入方式参见[模型适配指南](../develop/model_adaptation.md)。
