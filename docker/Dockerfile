@@ -53,6 +53,7 @@ RUN git clone --depth 1 --branch "$FSDPTURBO_BRANCH" \
     test "$(git -C /FSDPTurbo rev-parse HEAD)" = "$FSDPTURBO_COMMIT"
 
 # Constrain all install steps so extras cannot replace the release runtime.
+# Tolerate only known CANN base-image dependency findings.
 RUN printf '%s\n' \
         "torch==${TORCH_VERSION}" \
         "torch_npu==${TORCH_NPU_VERSION}" \
@@ -77,7 +78,15 @@ RUN printf '%s\n' \
     python3 -m pip install --no-cache-dir -c /etc/fsdpturbo-constraints.txt \
         --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi \
         -e "$FSDPTURBO_SOURCE" && \
-    python3 -m pip check && \
+    (pip_check_status=0; \
+        python3 -m pip check > /tmp/fsdpturbo-pip-check.txt 2>&1 || pip_check_status=$?; \
+        cat /tmp/fsdpturbo-pip-check.txt && \
+        if [ "$pip_check_status" -ne 0 ]; then \
+            [ "$pip_check_status" -eq 1 ] && \
+            awk '/^(msboost|mindstudio-[^[:space:]]+|cannsim|cann-ops(-[^[:space:]]+)?|dataflow|ms-service-profiler) [^[:space:]]+ (requires .+ which is not installed[.]|has requirement .+ but you have .+)$/ { known = 1; next } \
+                NF { unexpected = 1 } END { exit (!known || unexpected) }' /tmp/fsdpturbo-pip-check.txt; \
+        fi) && \
+    rm -f /tmp/fsdpturbo-pip-check.txt && \
     python3 -c 'import json, sys; from pathlib import Path; from importlib.metadata import version; from packaging.version import Version; names = ("torch", "torch_npu", "torchvision", "triton", "triton-ascend", "transformers"); expected = dict(zip(names, sys.argv[1:7])); actual = {name: version(name) for name in names}; assert all(Version(actual[name]) == Version(want) for name, want in expected.items()), (expected, actual); Path("/etc/fsdpturbo-image.json").write_text(json.dumps({"source_ref": sys.argv[7], "source_commit": sys.argv[8], "npu_extras": sys.argv[9] == "true", "packages": actual}, indent=2) + "\n")' \
         "$TORCH_VERSION" "$TORCH_NPU_VERSION" "$TORCHVISION_VERSION" \
         "$TRITON_VERSION" "$TRITON_ASCEND_VERSION" "$TRANSFORMERS_VERSION" \

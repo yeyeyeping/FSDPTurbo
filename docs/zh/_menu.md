@@ -2,10 +2,6 @@
 
 - [简介](introduction.md)
 - [软件安装](./training/install_guide.md)
-- [Docker镜像]
-  - [镜像概述](../../docker/OVERVIEW.zh.md)
-  - [英文镜像概述](../../docker/OVERVIEW.md)
-  - [候选构建矩阵](../../docker/support_tags.md)
 - [特性说明]
   - [特性列表](./features/supported_features.md)
   - [并行特性]
