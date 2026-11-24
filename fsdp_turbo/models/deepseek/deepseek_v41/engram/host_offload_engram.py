@@ -252,6 +252,7 @@ class HostOffloadEngram(nn.Module):
         self._storage_registered = False
         self._pending_sparse_grad: torch.Tensor | None = None
         self._deferred_sparse_parts: list[tuple[torch.Tensor, torch.Tensor]] = []
+        self._pinned_lookup_buffer: torch.Tensor | None = None
         self._replica_group = None
         self._replica_size = 1
         self._grad_keepalive = torch.zeros((), requires_grad=True)
@@ -394,6 +395,18 @@ class HostOffloadEngram(nn.Module):
                     "this operator package needs a per-forward engram_write."
                 )
             self._register_storage()
+        if not self.weight.requires_grad:
+            # Frozen table: fetch without autograd; the keepalive backward
+            # would otherwise buffer an unused sparse gradient and leak the
+            # fetch-context token.
+            with torch.no_grad():
+                fetched, fetch_token = torch.ops.fsdp_turbo_engram.fetch(
+                    self.weight,
+                    indices.reshape(-1).to(torch.int32),
+                    self._buffer_handle,
+                )
+            self._buffer_handle.pop_fetch_context(int(fetch_token))
+            return fetched.reshape(*indices.shape, self.embedding_dim)
         fetched = _HostFetch.apply(
             self.weight,
             indices.reshape(-1),
@@ -588,13 +601,25 @@ class _TorchHostFetch(torch.autograd.Function):
 
         local_ids = (recv_ids - table.row_start).to(device="cpu", dtype=torch.long)
         if table.pin_memory and weight.is_pinned():
-            values_cpu = torch.empty(
-                local_ids.numel(),
-                table.embedding_dim,
-                dtype=weight.dtype,
-                device="cpu",
-                pin_memory=True,
-            )
+            # Reuse the pinned staging from ``_init_buffer``: fresh per-step
+            # allocations make CachingHostAllocator cache one block per row
+            # count. Fall back on any excess over its bound.
+            staging = table._pinned_lookup_buffer
+            if staging is None or local_ids.numel() > staging.shape[0]:
+                print_rank(
+                    logger.warning,
+                    f"Engram lookup received {local_ids.numel()} rows, exceeding the pinned "
+                    f"staging capacity {0 if staging is None else staging.shape[0]}; "
+                    "falling back to a one-off pageable allocation.",
+                )
+                values_cpu = torch.empty(
+                    local_ids.numel(),
+                    table.embedding_dim,
+                    dtype=weight.dtype,
+                    device="cpu",
+                )
+            else:
+                values_cpu = staging[: local_ids.numel()]
             torch.index_select(weight.detach(), 0, local_ids, out=values_cpu)
         else:
             values_cpu = weight.detach().index_select(0, local_ids)
@@ -643,8 +668,38 @@ class TorchHostOffloadEngram(HostOffloadEngram):
     requires_cann_alignment = False
 
     def _init_buffer(self):
-        # Lookups are explicitly staged through CPU and the existing EP group.
-        return None
+        # One pinned lookup staging sized to the receive upper bound
+        # ``mesh.size() * num_max_tokens_per_rank``: duplicates across ranks
+        # survive all_to_all.
+        if not (self.pin_memory and self.weight.is_pinned()):
+            return
+        staging_rows = max(1, self.mesh.size() * self.num_max_tokens_per_rank)
+        try:
+            self._pinned_lookup_buffer = torch.empty(
+                staging_rows,
+                self.embedding_dim,
+                dtype=self.weight.dtype,
+                device="cpu",
+                pin_memory=True,
+            )
+        except RuntimeError:
+            print_rank(
+                logger.warning,
+                "Pinned Host allocation is unavailable; allocating pageable Engram lookup staging.",
+            )
+            try:
+                self._pinned_lookup_buffer = torch.empty(
+                    staging_rows,
+                    self.embedding_dim,
+                    dtype=self.weight.dtype,
+                    device="cpu",
+                )
+            except RuntimeError as error:
+                raise RuntimeError(
+                    f"Failed to allocate the Engram lookup staging ({staging_rows} x "
+                    f"{self.embedding_dim}); reduce the Engram lookup capacity or the "
+                    "number of Engram layers."
+                ) from error
 
     def _register_storage(self):
         return None
@@ -652,12 +707,14 @@ class TorchHostOffloadEngram(HostOffloadEngram):
     @torch.compiler.disable
     def forward(self, indices):
         self._check_lookup_inputs(indices)
-        fetched = _TorchHostFetch.apply(
-            self.weight,
-            indices.reshape(-1),
-            self,
-            self._grad_keepalive,
-        )
+        row_ids = indices.reshape(-1)
+        if self.weight.requires_grad:
+            fetched = _TorchHostFetch.apply(self.weight, row_ids, self, self._grad_keepalive)
+        else:
+            # Frozen table: fetch without autograd; the keepalive backward
+            # would otherwise buffer a sparse gradient no optimizer consumes.
+            with torch.no_grad():
+                fetched = _TorchHostFetch.apply(self.weight, row_ids, self, self._grad_keepalive)
         return fetched.reshape(*indices.shape, self.embedding_dim)
 
 
