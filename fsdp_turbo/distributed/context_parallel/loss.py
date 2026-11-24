@@ -189,20 +189,27 @@ def cp_chunk_lm_loss(
     chunk_size: int = 1024,
     *,
     chunk_loss_fn: Callable[[torch.Tensor, torch.Tensor, list[dict[str, object]], int], torch.Tensor],
+    local_shift_labels: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Chunked causal-LM loss on CP-local hidden states.
 
     ``chunk_loss_fn`` is the caller-supplied chunked LM kernel (per-chunk
     ``torch.func.grad_and_value``). Keeping it out of this module preserves the
-    distributed/memory boundary (dev-guide rule 4): this helper only shifts and
-    splits the complete labels, reduces the loss across the CP group, and
-    normalizes by the global token count. Only one ``[chunk_size, vocab]``
-    logits block exists at any time; the full ``[local_seq, vocab]`` fp32
+    distributed/memory boundary: this helper aligns labels, reduces the loss
+    across the CP group, and normalizes by the global token count. Only one
+    ``[chunk_size, vocab]`` logits block exists at any time; the full ``[local_seq, vocab]`` fp32
     materialization of ``cp_compute_lm_loss`` costs ~10 bytes per entry and is
     infeasible at 1M-token sequences. The cross-rank normalization matches
     ``cp_fixed_cross_entropy``: all-reduce the loss sum with the backward
     compensation, divide by the global token count. ``num_items_in_batch``
     accepts the same Tensor-or-int form as ``cp_fixed_cross_entropy``.
+
+    ``local_shift_labels``, when provided, takes precedence over ``labels``.
+    It must already be shifted, document-masked and sharded to match
+    ``hidden_states.shape[:-1]``; no further shift, padding or split is applied.
+    This supports unequal CP shards. ``num_items_in_batch`` is the global
+    valid-target count; if omitted, local counts are summed over the CP group.
+    A label/hidden shape mismatch raises ``ValueError``.
     """
     if hidden_states.dim() != 3:
         raise ValueError(
@@ -212,13 +219,16 @@ def cp_chunk_lm_loss(
     if not isinstance(chunk_size, int) or chunk_size < 1:
         raise ValueError(f"chunk_size must be a positive integer; got {chunk_size!r}.")
 
-    labels = labels.to(device=hidden_states.device)
-    local_labels = _shift_and_shard_labels(labels, group, ignore_index)
+    if local_shift_labels is None:
+        labels = labels.to(device=hidden_states.device)
+        local_labels = _shift_and_shard_labels(labels, group, ignore_index)
+    else:
+        local_labels = local_shift_labels.to(device=hidden_states.device)
     if local_labels.shape != hidden_states.shape[:-1]:
         raise ValueError(
-            "CP chunk loss label/hidden shape mismatch after complete-sequence shift and split: "
+            "CP chunk loss label/hidden shape mismatch: "
             f"local_labels={tuple(local_labels.shape)}, hidden_without_last={tuple(hidden_states.shape[:-1])}. "
-            "Labels must enter the model complete and unshifted, and model-side CP must produce local hidden states."
+            "Pass complete unshifted labels, or local_shift_labels already aligned with local hidden states."
         )
 
     world_size = dist.get_world_size(group) if group is not None and dist.is_initialized() else 1

@@ -27,6 +27,7 @@ import torch.nn.functional as F
 from torch import nn
 from torch.distributed.tensor import DTensor
 from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
+from transformers.utils import ModelOutput
 
 from fsdp_turbo.memory.chunk_loss.chunkloss_lm_head import apply_chunkloss_module
 from fsdp_turbo.memory.chunk_loss.chunk_loss import calculate_lm_loss, chunk_loss as compute_chunk_loss
@@ -41,6 +42,8 @@ from . import model as reference_model
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
+
+    from fsdp_turbo.distributed.context_parallel.kv_allgather.tnd import TNDRuntime
 
     from .image_processor import ImageInput
 
@@ -72,11 +75,11 @@ def _shared_attn_replay_isolation(module):
 
 
 @dataclass
-class DeepseekV41CausalLMOutput:
-    """Minimal Transformers-like output consumed by :class:`BaseTrainer`."""
+class DeepseekV41CausalLMOutput(ModelOutput):
+    """Pytree-aware output so FSDP installs its backward hooks on the loss."""
 
-    loss: torch.Tensor | None
-    logits: torch.Tensor | None
+    loss: torch.Tensor | None = None
+    logits: torch.Tensor | None = None
     hidden_states: tuple[torch.Tensor, ...] | None = None
 
 
@@ -119,7 +122,16 @@ class DeepseekV41ForCausalLMAdapter(nn.Module):
 
     def _cp_chunk_loss_function(self, hidden_states, head_weight, head_bias, labels, *, group):
         """Compute globally normalized CP chunk loss inside the FSDP-managed head call."""
-        from fsdp_turbo.distributed.context_parallel.loss import cp_chunk_lm_loss
+        from fsdp_turbo.distributed.context_parallel.loss import cp_chunk_lm_loss, shift_labels_globally
+
+        local_shift_labels = None
+        num_items_in_batch = None
+        if self.tnd_context_parallel is not None:
+            plan = self.tnd_context_parallel.plan
+            targets = shift_labels_globally(labels.to(hidden_states.device), plan.cu_ends[1:-1])
+            # Count before slicing so unequal shards share the global denominator.
+            num_items_in_batch = targets.ne(-100).sum()
+            local_shift_labels = targets[:, plan.local_start : plan.local_end]
 
         compute_dtype = self.model.head.compute_dtype
         hidden_states = hidden_states.to(compute_dtype)
@@ -137,8 +149,10 @@ class DeepseekV41ForCausalLMAdapter(nn.Module):
             labels,
             head_weight,
             group,
+            num_items_in_batch=num_items_in_batch,
             chunk_size=self.chunk_size,
             chunk_loss_fn=compute_local_chunk_loss,
+            local_shift_labels=local_shift_labels,
         )
 
     def loss_function(
@@ -203,7 +217,7 @@ class DeepseekV41ForCausalLMAdapter(nn.Module):
             raise ValueError("native BSND CP cannot be combined with packed-TND CP.")
         self._kv_cp_group = group if torch.distributed.get_world_size(group) > 1 else None
 
-    def set_tnd_context_parallel(self, runtime) -> list:
+    def set_tnd_context_parallel(self, runtime: TNDRuntime) -> list[nn.Module]:
         """Attach the packed-TND runtime to every attention layer.
 
         Returns the attention modules the runtime now drives, so the framework
@@ -212,8 +226,6 @@ class DeepseekV41ForCausalLMAdapter(nn.Module):
         """
         if self._kv_cp_group is not None:
             raise ValueError("packed-TND CP cannot be combined with native BSND CP.")
-        if self.enable_chunk_loss:
-            raise ValueError("packed-TND CP normalises the loss over the whole stream; disable memory.chunk_loss.")
         self.tnd_context_parallel = runtime
         self.model.cp_runtime = runtime
         driven = []
@@ -369,8 +381,9 @@ class DeepseekV41ForCausalLMAdapter(nn.Module):
             if attention_mask is not None:
                 shift_labels = shift_labels.masked_fill(~attention_mask[:, 1:].bool(), -100)
 
-        if self.enable_chunk_loss and labels is not None and cp_group is not None:
-            loss = self.model.head(hidden_states, partial(self._cp_chunk_loss_function, group=cp_group), labels)
+        if self.enable_chunk_loss and labels is not None and (tnd is not None or cp_group is not None):
+            loss_group = tnd.group if tnd is not None else cp_group
+            loss = self.model.head(hidden_states, partial(self._cp_chunk_loss_function, group=loss_group), labels)
             logits = None
         elif self.enable_chunk_loss and shift_labels is not None:
             logits = None

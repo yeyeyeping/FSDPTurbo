@@ -257,7 +257,7 @@ packed-TND的关键约束与行为：
 4. loss在完整流上真正移位并按文档边界屏蔽，再按全局有效token数归一化，与BSND路径的归一化口径一致。
 5. 图文（image批次）在packed-TND下由`TNDVisionTransformer`按本rank的切点取图像的本地交集写入，图像跨度可以跨rank；`images`与`token_types`必须成对出现。
 6. 与`memory.recompute`互斥：注意力重计算会重放前向，而KV源层按压缩比共用同一份运行时状态，重放读到的是后续源层覆盖后的值，因此配置初始化时直接报错拒绝该组合。
-7. 与`memory.chunk_loss`互斥：packed-TND的损失在整条打包流上做全局移位与归一，分块头按本地块归一，两者描述的不是同一条流，因此配置初始化时直接报错拒绝该组合。
+7. 支持`memory.chunk_loss`：先对完整labels移位并屏蔽文档边界，按runtime切点取本地目标，通过`local_shift_labels`传给`cp_chunk_lm_loss`，并通过`num_items_in_batch`传入全局有效目标数；与BSND共用输出头分块计算、CP归约和梯度补偿。支持不等长shard及全忽略标签。上游数据处理须将padding标签设为`-100`，runtime保留完整labels。
 
 ```yaml
 data:

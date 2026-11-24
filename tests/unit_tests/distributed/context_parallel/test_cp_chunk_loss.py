@@ -250,6 +250,76 @@ def _ulysses_roundtrip_worker(rank, world_size, port):
 
 
 class CpChunkLossTests(unittest.TestCase):
+    def test_local_shift_labels_preserve_alignment_and_global_normalization(self):
+        from fsdp_turbo.distributed.context_parallel.loss import cp_chunk_lm_loss
+        from fsdp_turbo.memory.chunk_loss.chunk_loss import chunk_lm_loss
+
+        for ignored in (False, True):
+            for supplied_count in (False, True):
+                with self.subTest(ignored=ignored, supplied_count=supplied_count):
+                    torch.manual_seed(19)
+                    full_hidden = torch.randn(1, 8, 4)
+                    hidden = full_hidden[:, :3].clone().requires_grad_()
+                    weight = torch.randn(7, 4, requires_grad=True)
+                    targets = torch.tensor([[2, -1, 4, 5, 6, -1, 1, 3]])
+                    if ignored:
+                        targets.fill_(-1)
+                    count = targets.ne(-1).sum()
+                    local_sum = F.cross_entropy(
+                        F.linear(hidden, weight).flatten(0, 1),
+                        targets[:, :3].flatten(),
+                        ignore_index=-1,
+                        reduction="sum",
+                    )
+                    remote_sum = F.cross_entropy(
+                        F.linear(full_hidden[:, 3:], weight).flatten(0, 1),
+                        targets[:, 3:].flatten(),
+                        ignore_index=-1,
+                        reduction="sum",
+                    )
+                    reductions = iter((remote_sum.detach(), targets[:, 3:].ne(-1).sum()))
+
+                    def fake_all_reduce(tensor, *, contributions=reductions, **_kwargs):
+                        tensor.add_(next(contributions).to(tensor))
+
+                    with (
+                        mock.patch.object(dist, "is_initialized", return_value=True),
+                        mock.patch.object(dist, "get_world_size", return_value=2),
+                        mock.patch.object(dist, "all_reduce", side_effect=fake_all_reduce) as reduce,
+                    ):
+                        actual = cp_chunk_lm_loss(
+                            hidden,
+                            torch.zeros_like(targets),
+                            weight,
+                            object(),
+                            num_items_in_batch=int(count) if supplied_count else None,
+                            ignore_index=-1,
+                            chunk_size=2,
+                            chunk_loss_fn=chunk_lm_loss,
+                            local_shift_labels=targets[:, :3],
+                        )
+                        torch.testing.assert_close(actual, (local_sum + remote_sum) / count.clamp_min(1))
+                        actual_grads = torch.autograd.grad(actual, (hidden, weight))
+                    expected_grads = torch.autograd.grad(local_sum / count.clamp_min(1), (hidden, weight))
+                    for actual_grad, expected_grad in zip(actual_grads, expected_grads):
+                        torch.testing.assert_close(actual_grad / 2, expected_grad)
+                    self.assertEqual(reduce.call_count, 1 if supplied_count else 2)
+
+    def test_local_shift_labels_must_match_local_hidden_states(self):
+        from fsdp_turbo.distributed.context_parallel.loss import cp_chunk_lm_loss
+
+        compute = mock.Mock()
+        with self.assertRaisesRegex(ValueError, "label/hidden shape mismatch"):
+            cp_chunk_lm_loss(
+                torch.randn(1, 3, 4),
+                torch.zeros(1, 8, dtype=torch.long),
+                torch.randn(7, 4),
+                None,
+                chunk_loss_fn=compute,
+                local_shift_labels=torch.zeros(1, 4, dtype=torch.long),
+            )
+        compute.assert_not_called()
+
     def _spawn(self, worker, world_size, **kwargs):
         port = _find_free_port()
         torch_mp.spawn(worker, args=(world_size, port, *kwargs.values()), nprocs=world_size, join=True)

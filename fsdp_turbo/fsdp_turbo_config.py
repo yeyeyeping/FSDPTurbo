@@ -945,9 +945,6 @@ class FSDPTurboConfig:
             )
         if plan.kv_allgather_function_patches:
             raise ValueError("packed-TND CP is native; it cannot be combined with KV-AllGather function patches.")
-        if self.memory.chunk_loss:
-            # Chunked head normalises locally; packed-TND normalises over the whole stream.
-            raise ValueError("packed-TND CP normalises the loss over the whole stream; set memory.chunk_loss=false.")
         if self.memory.recompute:
             # Replay would read a state slot that later source layers already overwrote.
             raise ValueError(

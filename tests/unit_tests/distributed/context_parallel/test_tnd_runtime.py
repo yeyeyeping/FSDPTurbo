@@ -72,13 +72,9 @@ def test_tnd_cp_rejects_attention_recompute():
         FSDPTurboConfig(data=DataConfig(sfa_layout="TND"), memory=MemoryConfig(recompute=True))
 
 
-def test_tnd_cp_rejects_chunk_loss():
-    """packed-TND loss is shifted and normalised over the whole packed stream.
-
-    The chunked head normalises each chunk locally, so the two loss paths cannot
-    describe the same stream; the combination is rejected at config time.
-    """
+def test_tnd_cp_accepts_chunk_loss():
+    """Packed-TND chunk loss uses complete labels for global normalization."""
     from fsdp_turbo.fsdp_turbo_config import DataConfig, FSDPTurboConfig, MemoryConfig
 
-    with pytest.raises(ValueError, match="memory.chunk_loss"):
-        FSDPTurboConfig(data=DataConfig(sfa_layout="TND"), memory=MemoryConfig(chunk_loss=True))
+    config = FSDPTurboConfig(data=DataConfig(sfa_layout="TND"), memory=MemoryConfig(chunk_loss=True))
+    assert config.distributed.cp_plan.tnd_enabled
