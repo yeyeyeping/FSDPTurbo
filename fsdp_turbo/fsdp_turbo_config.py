@@ -441,6 +441,12 @@ class VPPlanConfig:
     # defaults to world size, matching the FSDP gradient averaging applied to
     # dense parameters.
     gradient_divide_factor: Optional[float] = None
+    dedup: bool = True
+    prefetch: bool = False
+    prefetch_split: bool = False
+    async_offload: bool = True
+    device_merge: bool = True
+    device_sort: bool = False
     host_by_cpu: bool = False
 
 
@@ -1347,6 +1353,13 @@ class FSDPTurboConfig:
             )
         if not isinstance(vp_plan.host_by_cpu, bool):
             raise ValueError("distributed.vp_plan.host_by_cpu must be a boolean.")
+        for name in ("dedup", "prefetch", "prefetch_split", "async_offload", "device_merge", "device_sort"):
+            if not isinstance(getattr(vp_plan, name), bool):
+                raise ValueError(f"distributed.vp_plan.{name} must be a boolean.")
+        if vp_plan.prefetch and not vp_plan.host_by_cpu:
+            raise ValueError("VP prefetch requires host_by_cpu.")
+        if vp_plan.prefetch_split and not vp_plan.prefetch:
+            raise ValueError("prefetch_split requires prefetch.")
         if not vp_plan.apply_modules:
             raise ValueError("distributed.vp_plan.apply_modules must not be empty when vp_plan is set.")
         if vp_plan.apply_vfsdp_modules is None:

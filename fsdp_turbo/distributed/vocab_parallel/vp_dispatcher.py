@@ -13,7 +13,7 @@
 # limitations under the License.
 """Vocabulary-parallel embedding forward (all-to-all routing)."""
 
-from typing import Optional
+from typing import Callable, Optional
 
 import torch
 import torch.distributed as dist
@@ -44,6 +44,25 @@ def vocab_parallel_embedding_forward(
     vp_group: Optional[dist.ProcessGroup],
 ) -> torch.Tensor:
     """Route embedding IDs to vocabulary owners and return results in input order."""
+    return _prepare_lookup(module, input_ids, vp_group)()
+
+
+def _prepare_lookup(
+    module: torch.nn.Embedding,
+    input_ids: torch.Tensor,
+    vp_group: Optional[dist.ProcessGroup],
+) -> Callable[[], torch.Tensor]:
+    shape = input_ids.shape
+    plan = getattr(module, "_vp_plan", None)
+    inverse = None
+    if plan is not None and plan.dedup:
+        input_ids, inverse = torch.unique(input_ids.reshape(-1), sorted=True, return_inverse=True)
+
+    def restore(rows: torch.Tensor) -> torch.Tensor:
+        if inverse is not None:
+            rows = _ExpandRows.apply(rows, inverse)
+        return rows.view(*shape, module.embedding_dim)
+
     vp_size = 1 if vp_group is None else dist.get_world_size(vp_group)
     vp_rank = 0 if vp_group is None else dist.get_rank(vp_group)
     local_vocab_size = module._vp_vocab_end_index - module._vp_vocab_start_index
@@ -78,9 +97,12 @@ def vocab_parallel_embedding_forward(
         if vocab_start <= module.padding_idx < vocab_start + local_vocab_size:
             local_padding_idx = module.padding_idx - vocab_start
 
-    ledger = getattr(module.weight, "_vp_row_grad", None)
-    if ledger is not None:
-        local_embeddings = host_row_lookup(local_weight, received_ids, ledger)
+    if plan is not None:
+        local_embeddings = host_row_lookup(
+            local_weight,
+            received_ids,
+            module.weight._vp_row_grad,
+        )
     else:
         local_embeddings = F.embedding(
             received_ids,
@@ -91,6 +113,17 @@ def vocab_parallel_embedding_forward(
             scale_grad_by_freq=module.scale_grad_by_freq,
             sparse=module.sparse,
         )
+
+    def finish() -> torch.Tensor:
+        return restore(_return_rows(local_embeddings, module, vp_group, recv_counts, send_counts, permutation))
+
+    if plan is not None and plan.prefetch and not plan.prefetch_split:
+        result = finish()
+        return lambda: result
+    return finish
+
+
+def _return_rows(local_embeddings, module, vp_group, recv_counts, send_counts, permutation):
     output_dtype = module._vp_output_dtype
     if output_dtype is not None and local_embeddings.dtype != output_dtype:
         local_embeddings = local_embeddings.to(dtype=output_dtype)
@@ -110,4 +143,19 @@ def vocab_parallel_embedding_forward(
     else:
         inverse_permutation = torch.empty_like(permutation)
         inverse_permutation[permutation] = torch.arange(permutation.numel(), device=permutation.device)
-    return sorted_embeddings[inverse_permutation].view(*input_ids.shape, module.embedding_dim)
+    return sorted_embeddings[inverse_permutation]
+
+
+class _ExpandRows(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, rows, inverse):
+        ctx.save_for_backward(inverse)
+        ctx.shape = rows.shape
+        return rows.index_select(0, inverse)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (inverse,) = ctx.saved_tensors
+        merged = grad_output.new_zeros(ctx.shape, dtype=torch.float32)
+        merged.index_add_(0, inverse, grad_output.float())
+        return merged.to(grad_output.dtype), None

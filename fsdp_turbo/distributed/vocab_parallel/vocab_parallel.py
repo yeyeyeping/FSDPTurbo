@@ -23,6 +23,7 @@ all-to-all dispatcher in ``vp_dispatcher``.
 
 import logging
 import types
+from functools import partial
 
 import torch
 from torch.distributed import DeviceMesh
@@ -34,7 +35,7 @@ from fsdp_turbo.utils.log import print_rank
 from fsdp_turbo.utils.str_match import module_name_match
 
 from .vocab_sparse_grad import VocabRowGrad
-from .vp_dispatcher import vocab_parallel_embedding_forward
+from .vp_dispatcher import _prepare_lookup, vocab_parallel_embedding_forward
 
 logger = logging.getLogger(__name__)
 
@@ -152,8 +153,16 @@ def vocab_parallelize_modules(
         )
         if host_mesh is not None:
             module.weight._vp_row_grad = VocabRowGrad(
-                local_weight.shape, vp_group, replica_group if replicas > 1 else None
+                local_weight.shape,
+                vp_group,
+                plan.device_merge,
+                plan.async_offload,
+                replica_group if replicas > 1 else None,
+                plan.device_sort,
             )
+            module._vp_plan = plan
+            if plan.prefetch:
+                module.vp_prefetch = partial(_prepare_lookup, module, vp_group=vp_group)
         module._vp_vocab_start_index = start
         module._vp_vocab_end_index = start + local_rows
         # V-FSDP normally applies the global gradient divisor during its

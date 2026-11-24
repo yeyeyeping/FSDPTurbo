@@ -23,6 +23,8 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("--sparse-only", action="store_true")
+    parser.add_argument("--prefetch", action="store_true")
+    parser.add_argument("--split", action="store_true")
     parser.add_argument("--replicas", type=int, default=1)
     args = parser.parse_args()
     backend = set_accelerator_compatible()
@@ -56,7 +58,9 @@ def main() -> None:
         model.clip_grad_norm_ = lambda *_: float("nan")
         if not args.sparse_only:
             model.bias = nn.Parameter(torch.zeros((), device=device))
-        plan = VPPlanConfig(apply_modules=["table"], host_by_cpu=True)
+        plan = VPPlanConfig(
+            apply_modules=["table"], host_by_cpu=True, prefetch=args.prefetch or args.split, prefetch_split=args.split
+        )
         config = FSDPTurboConfig(
             optimizer=OptimizerConfig(lr=0.01),
             distributed=DistributedConfig(
@@ -80,7 +84,8 @@ def main() -> None:
     model, optimizer = build()
     for step in range(3):
         ids = torch.tensor([[r, r, size - 1, step] for r in range(world)])
-        value = model.table(ids[rank].to(device))
+        local_ids = ids[rank].to(device)
+        value = model.table.vp_prefetch(local_ids)() if args.prefetch or args.split else model.table(local_ids)
         torch.testing.assert_close(value.float().cpu(), reference(ids[rank]))
         value.sum().backward()
         (reference(ids).sum() / world).backward()
