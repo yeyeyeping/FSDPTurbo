@@ -1,6 +1,10 @@
 # FSDPTurbo Docker镜像概述
 
-简体中文 | [English](OVERVIEW.md)
+简体中文 | [English](https://gitcode.com/Ascend/FSDPTurbo/blob/main/docker/OVERVIEW.md)
+
+## FSDPTurbo
+
+FSDPTurbo是基于PyTorch FSDP2构建的大模型分布式训练加速库，可直接对接Hugging Face Transformers模型，并提供多维并行、显存优化和量化加速能力。镜像预装FSDPTurbo及配套软件，便于用户在华为昇腾设备上开展大模型预训练和微调。
 
 ## 快速参考
 
@@ -8,7 +12,7 @@
 | ------ | ------ |
 | 镜像名称 | `fsdpturbo` |
 | 源码仓库 | [Ascend/FSDPTurbo](https://gitcode.com/Ascend/FSDPTurbo) |
-| Dockerfile路径 | [docker/Dockerfile](Dockerfile) |
+| Dockerfile路径 | [docker/Dockerfile](https://gitcode.com/Ascend/FSDPTurbo/blob/main/docker/Dockerfile) |
 | 默认场景 | FSDPTurbo训练与开发 |
 | 基础镜像 | `swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.2.0-910b-openeuler24.03-py3.12` |
 | 默认工作目录 | `/FSDPTurbo` |
@@ -16,7 +20,7 @@
 
 镜像从指定版本安装FSDPTurbo，并保留源码和示例。模型权重、数据集和训练输出通过宿主机目录挂载提供。默认FSDPTurbo镜像不要求安装MindSpeed Core、Megatron-LM、MegatronAdaptor或TransformerEngineNPU。
 
-本目录提供本地构建流程。[候选构建矩阵](support_tags.md)不表示公开镜像已经发布或NPU验证已经完成。已有`ci/`镜像用于另一种流程：仅提供依赖环境，运行时挂载源码。
+本目录提供本地构建流程。[候选构建矩阵](https://gitcode.com/Ascend/FSDPTurbo/blob/main/docker/support_tags.md)不表示公开镜像已经发布或NPU验证已经完成。已有`ci/`镜像用于另一种流程：仅提供依赖环境，运行时挂载源码。
 
 ## 默认软件版本
 
@@ -31,7 +35,7 @@
 | Triton / Triton-Ascend | `3.6.0` / `3.6.0` |
 | Transformers | `5.15.0` |
 
-PyTorch使用CPU wheel，并通过TorchNPU在昇腾设备上执行。FSDPTurbo的Python包版本为`0.1.0`；产品版本通过源码tag和提交标识。软件配套信息参见[26.2.0版本说明](https://gitcode.com/Ascend/FSDPTurbo/blob/v26.2.0/docs/zh/release_notes_fsdpturbo.md)。
+PyTorch使用CPU wheel，并通过TorchNPU在NPU上执行。FSDPTurbo的Python包版本为`0.1.0`；产品版本通过源码tag和提交标识。软件配套信息参见[26.2.0版本说明](https://gitcode.com/Ascend/FSDPTurbo/blob/v26.2.0/docs/zh/release_notes_fsdpturbo.md)。
 
 构建通过`/etc/fsdpturbo-constraints.txt`约束表中的运行时依赖。`/etc/fsdpturbo-image.json`记录源码ref、校验后的提交、可选依赖开关及运行时版本；`/etc/fsdpturbo-pip-freeze.txt`记录实际解析的Python依赖。其他依赖可能在后续重建时变化，每次发布应保留实际镜像digest及这些记录。
 
@@ -50,8 +54,6 @@ PyTorch使用CPU wheel，并通过TorchNPU在昇腾设备上执行。FSDPTurbo�
 ```text
 fsdpturbo:v26.2.0-cann9.2.0-torch_npu2.10.0.post7-910b-openeuler24.03-py3.12-aarch64
 ```
-
-NPU参数`910b`、`a3`、`950`分别对应<term>Atlas A2训练系列产品</term>、<term>Atlas A3训练系列产品</term>、<term>Ascend 950PR&950DT系列产品</term>。这些参数用于构建和镜像命名，不代表不同硬件已经完成相同验证。每次构建生成一个带架构后缀的本地镜像，不会自动发布镜像或生成多架构manifest。
 
 ## 构建参数
 
@@ -94,7 +96,7 @@ NPU参数`910b`、`a3`、`950`分别对应<term>Atlas A2训练系列产品</term
 bash docker/build.sh
 ```
 
-为<term>Atlas A3训练系列产品</term>构建openEuler、aarch64镜像：
+构建A3的openEuler、aarch64镜像：
 
 ```bash
 bash docker/build.sh -t a3 -o openeuler24.03 -a aarch64
@@ -188,6 +190,6 @@ npu-smi info
 
 ## 许可证与运行权限
 
-FSDPTurbo许可证见[LICENSE](../LICENSE)。分发镜像时，应保留基础镜像及各依赖的许可证声明。
+FSDPTurbo许可证见[LICENSE](https://gitcode.com/Ascend/FSDPTurbo/blob/main/LICENSE)。分发镜像时，应保留基础镜像及各依赖的许可证声明。
 
-镜像沿用现有构建模板，默认以`root`运行。生产部署建议配置非root用户，并授予所分配NPU设备的访问权限以及输出、缓存目录的写权限。按部署要求设置设备访问范围和CPU、内存限制。详见[安全声明](../docs/zh/SECURITYNOTE.md)。
+镜像沿用现有构建模板，默认以`root`运行。生产部署建议配置非root用户，并授予所分配NPU设备的访问权限以及输出、缓存目录的写权限。按部署要求设置设备访问范围和CPU、内存限制。详见[安全声明](https://gitcode.com/Ascend/FSDPTurbo/blob/main/docs/zh/SECURITYNOTE.md)。

@@ -1,6 +1,10 @@
 # FSDPTurbo Docker Image Overview
 
-[简体中文](OVERVIEW.zh.md) | English
+[简体中文](https://gitcode.com/Ascend/FSDPTurbo/blob/main/docker/OVERVIEW.zh.md) | English
+
+## FSDPTurbo
+
+FSDPTurbo is a distributed training acceleration library built on PyTorch FSDP2. It integrates directly with Hugging Face Transformers models and supports multidimensional parallelism, memory optimization, and quantization-based acceleration. The image includes FSDPTurbo and its software dependencies for pretraining and fine-tuning large models on Huawei Atlas devices.
 
 ## Quick Reference
 
@@ -8,7 +12,7 @@
 | ------ | ------ |
 | Image name | `fsdpturbo` |
 | Source repository | [Ascend/FSDPTurbo](https://gitcode.com/Ascend/FSDPTurbo) |
-| Dockerfile path | [docker/Dockerfile](Dockerfile) |
+| Dockerfile path | [docker/Dockerfile](https://gitcode.com/Ascend/FSDPTurbo/blob/main/docker/Dockerfile) |
 | Default scenario | FSDPTurbo training and development |
 | Base image | `swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.2.0-910b-openeuler24.03-py3.12` |
 | Default working directory | `/FSDPTurbo` |
@@ -16,7 +20,7 @@
 
 This image installs FSDPTurbo from the selected source revision and retains its source and examples. Model weights, datasets, and training outputs are supplied through host mounts. MindSpeed Core, Megatron-LM, MegatronAdaptor, and TransformerEngineNPU are not required by the default FSDPTurbo image.
 
-The files in this directory provide a local build workflow. The [candidate build matrix](support_tags.md) does not announce publicly available images or completed NPU validation. The existing `ci/` image serves a different workflow: it provides dependencies and expects the source to be mounted at runtime.
+The files in this directory provide a local build workflow. The [candidate build matrix](https://gitcode.com/Ascend/FSDPTurbo/blob/main/docker/support_tags.md) does not announce publicly available images or completed NPU validation. The existing `ci/` image serves a different workflow: it provides dependencies and expects the source to be mounted at runtime.
 
 ## Default Software Versions
 
@@ -31,7 +35,7 @@ The files in this directory provide a local build workflow. The [candidate build
 | Triton / Triton-Ascend | `3.6.0` / `3.6.0` |
 | Transformers | `5.15.0` |
 
-The CPU PyTorch wheel is used with TorchNPU for Ascend execution. FSDPTurbo's Python package version is `0.1.0`; the product release is identified by the source tag and commit. See the [26.2.0 release notes](https://gitcode.com/Ascend/FSDPTurbo/blob/v26.2.0/docs/zh/release_notes_fsdpturbo.md) for the matching software stack.
+The CPU PyTorch wheel is used with TorchNPU for NPU execution. FSDPTurbo's Python package version is `0.1.0`; the product release is identified by the source tag and commit. See the [26.2.0 release notes](https://gitcode.com/Ascend/FSDPTurbo/blob/v26.2.0/docs/zh/release_notes_fsdpturbo.md) for the matching software stack.
 
 The build constrains the listed runtime packages in `/etc/fsdpturbo-constraints.txt`. `/etc/fsdpturbo-image.json` records the source ref, verified commit, extras selection, and runtime versions; `/etc/fsdpturbo-pip-freeze.txt` records the resolved Python dependencies. Other dependencies can change on a later rebuild; retain the built image digest and these records for each release.
 
@@ -50,8 +54,6 @@ For example:
 ```text
 fsdpturbo:v26.2.0-cann9.2.0-torch_npu2.10.0.post7-910b-openeuler24.03-py3.12-aarch64
 ```
-
-The NPU tokens `910b`, `a3`, and `950` correspond to <term>Atlas A2 training products</term>, <term>Atlas A3 training products</term>, and <term>Ascend 950PR&950DT products</term>. They are build arguments and image tag fields, not interchangeable hardware validation results. A single build creates one architecture-specific image; it does not publish an image or assemble a multi-architecture manifest.
 
 ## Build Parameters
 
@@ -94,7 +96,7 @@ From the repository root:
 bash docker/build.sh
 ```
 
-Build for <term>Atlas A3 training products</term> with openEuler and aarch64:
+Build an A3 image for openEuler and aarch64:
 
 ```bash
 bash docker/build.sh -t a3 -o openeuler24.03 -a aarch64
@@ -188,6 +190,6 @@ These checks establish installation and host device visibility only. Validate ac
 
 ## License and Runtime Permissions
 
-FSDPTurbo's license is available in [LICENSE](../LICENSE). Preserve the license notices for the base image and all included dependencies when distributing an image.
+FSDPTurbo's license is available in [LICENSE](https://gitcode.com/Ascend/FSDPTurbo/blob/main/LICENSE). Preserve the license notices for the base image and all included dependencies when distributing an image.
 
-The image runs as `root` by default, following the existing build template. For production use, configure a non-root user with access to the assigned NPU devices and writable output/cache directories. Adjust device access and CPU/memory limits to the deployment requirements. See the [security statement](../docs/en/SECURITYNOTE.md).
+The image runs as `root` by default, following the existing build template. For production use, configure a non-root user with access to the assigned NPU devices and writable output/cache directories. Adjust device access and CPU/memory limits to the deployment requirements. See the [security statement](https://gitcode.com/Ascend/FSDPTurbo/blob/main/docs/en/SECURITYNOTE.md).
