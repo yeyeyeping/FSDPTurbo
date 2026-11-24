@@ -109,16 +109,15 @@ def test_native_dsa_packing_logits_kl_and_gradients(accelerator, lengths, query_
     )
     mask = torch.tensor([[1] * valid_length + [0] * 7], device=accelerator)
     indexer_backend = importlib.import_module("fsdp_turbo.ops.npu.lightning_indexer")
-    sfa_backend = importlib.import_module("cann_ops_transformer.ops.attention.sparse_flash_attention")
-    sfag_backend = importlib.import_module("cann_ops_transformer.ops.attention.sparse_flash_attention_grad")
+    sfa_backend = importlib.import_module("fsdp_turbo.ops.sparse_flash_attention.sparse_flash_attention_ascendc")
     with ExitStack() as stack:
         calls = [
             stack.enter_context(patch.object(module, name, wraps=getattr(module, name)))
             for module, name in (
                 (indexer_backend.torch_npu, "npu_lightning_indexer"),
-                (sfa_backend, "sparse_flash_attention"),
+                (sfa_backend, "_SFA"),
                 (indexer_backend.torch_npu, "npu_sparse_lightning_indexer_grad_kl_loss"),
-                (sfag_backend, "sparse_flash_attention_grad"),
+                (sfa_backend, "_SFA_GRAD"),
             )
         ]
         output = model(hidden, attention_mask=mask, cu_seqlens=boundaries)

@@ -36,10 +36,11 @@ def sparse_flash_attention(
 
     query is the absorbed [B, S, N, kv_lora_rank]; key/value the shared latent
     [B, KV, 1, kv_lora_rank]; topk_indices [B, S, topk] with -1 for unused slots.
-    ``S <= KV`` is the KV-AllGather prefix (causal suffix of the key sequence,
-    indices carry global positions). int32 ``cu_seqlens=[0,...,T]`` switches
-    Q/K/V, RoPE and per-sequence indices to unpadded TND; requested stats are
-    returned detached in FP32, shaped [B,S,H] (BSND) or [T,H] (TND).
+    ``S <= KV`` is the KV-AllGather prefix (causal suffix of the key sequence;
+    BSND indices are positions in the key block). int32 ``cu_seqlens=[0,...,T]``
+    switches Q/K/V, RoPE and indices to unpadded TND, where each row's indices
+    are local to its own sequence. Requested stats are returned detached in FP32,
+    shaped [B,S,H] (BSND) or [T,H] (TND).
 
     ``query_offset`` is the global position of the first query row when the
     key block is a longer causal prefix; ``sparse_mode=3`` already aligns the

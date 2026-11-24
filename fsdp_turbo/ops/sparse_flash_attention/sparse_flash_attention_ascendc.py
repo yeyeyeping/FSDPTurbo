@@ -21,17 +21,10 @@ kv_head_num 1 keeps sparse_indices at 67 MB instead of 4.3 GB), rope head dim
 order within a row is irrelevant, so indices pass through untouched.
 """
 
-import logging
-
 import torch
 import torch_npu
 
 from fsdp_turbo.ops.registry import register_op
-
-from .sparse_flash_attention_eager import sparse_flash_attention_eager
-from fsdp_turbo.utils.log import log_warning_once
-
-logger = logging.getLogger(__name__)
 
 # Fixed by the operator, not by this model.
 SFA_ROPE_DIM = 64
@@ -46,7 +39,14 @@ _SFA_GRAD = getattr(torch_npu, "npu_sparse_flash_attention_grad", None)
 _HAS_TORCH_NPU_SFA = _SFA is not None and _SFA_GRAD is not None
 
 
-def make_rope_pair(query, key, rope_head_dim, query_rope=None, key_rope=None, *, check_width=True):
+def squeeze_softmax_stat(stat):
+    """Normalize the singleton KV-head axis of 4-D softmax statistics."""
+    if stat.dim() != 4:
+        return stat
+    return stat.squeeze(1) if stat.shape[1] == 1 else stat.squeeze(2)
+
+
+def make_rope_pair(query, key, rope_head_dim, query_rope=None, key_rope=None):
     """Return (query_rope, key_rope) for the operator: pass real rope through,
     zero-fill a model without rope, and reject an unsupported rope width instead
     of silently dropping it.
@@ -55,7 +55,7 @@ def make_rope_pair(query, key, rope_head_dim, query_rope=None, key_rope=None, *,
         return (query.new_zeros((*query.shape[:-1], SFA_ROPE_DIM)), key.new_zeros((*key.shape[:-1], SFA_ROPE_DIM)))
     if query_rope is None or key_rope is None:
         raise ValueError(f"rope_head_dim={rope_head_dim} but no rope tensors were given.")
-    if check_width and (query_rope.shape[-1] != SFA_ROPE_DIM or key_rope.shape[-1] != SFA_ROPE_DIM):
+    if query_rope.shape[-1] != SFA_ROPE_DIM or key_rope.shape[-1] != SFA_ROPE_DIM:
         raise NotImplementedError(
             f"npu_sparse_flash_attention requires rope head dim {SFA_ROPE_DIM}, got "
             f"query {query_rope.shape[-1]} / key {key_rope.shape[-1]}."
@@ -80,11 +80,7 @@ class SparseFlashAttentionFunction(torch.autograd.Function):
         layout,
         return_softmax_stats,
     ):
-        use_cann = layout == "TND" or return_softmax_stats
-        operation = _SFA
-        if use_cann:
-            from cann_ops_transformer.ops.attention.sparse_flash_attention import sparse_flash_attention as operation
-        out, softmax_max, softmax_sum, *_ = operation(
+        out, softmax_max, softmax_sum, *_ = _SFA(
             query,
             key,
             value,
@@ -108,10 +104,11 @@ class SparseFlashAttentionFunction(torch.autograd.Function):
         ctx.actual_seq_qlen = actual_seq_qlen
         ctx.actual_seq_kvlen = actual_seq_kvlen
         ctx.layout = layout
-        ctx.use_cann = use_cann
         if return_softmax_stats:
-            dimension = 1 if layout == "BSND" else 0
-            maximum, denominator = softmax_max.squeeze(dimension), softmax_sum.squeeze(dimension)
+            if layout == "BSND":
+                maximum, denominator = squeeze_softmax_stat(softmax_max), squeeze_softmax_stat(softmax_sum)
+            else:
+                maximum, denominator = softmax_max.squeeze(0), softmax_sum.squeeze(0)
             ctx.mark_non_differentiable(maximum, denominator)
             return out, maximum, denominator
         return out
@@ -119,16 +116,7 @@ class SparseFlashAttentionFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, d_out, *_stats_grads):
         (query, key, value, sparse_indices, query_rope, key_rope, out, softmax_max, softmax_sum) = ctx.saved_tensors
-        operation = _SFA_GRAD
-        native_args = (float(ctx.scale), SFA_SPARSE_BLOCK_SIZE)
-        native_kwargs = {}
-        if ctx.use_cann:
-            from cann_ops_transformer.ops.attention.sparse_flash_attention_grad import sparse_flash_attention_grad
-
-            operation = sparse_flash_attention_grad
-            native_args = ()
-            native_kwargs = dict(sinks=None, scale_value=ctx.scale, sparse_block_size=SFA_SPARSE_BLOCK_SIZE)
-        dq, dk, dv, dq_rope, dk_rope, *_ = operation(
+        dq, dk, dv, dq_rope, dk_rope, *_ = _SFA_GRAD(
             query,
             key,
             value,
@@ -137,7 +125,8 @@ class SparseFlashAttentionFunction(torch.autograd.Function):
             out,
             softmax_max,
             softmax_sum,
-            *native_args,
+            float(ctx.scale),
+            SFA_SPARSE_BLOCK_SIZE,
             query_rope=query_rope,
             key_rope=key_rope,
             actual_seq_qlen=ctx.actual_seq_qlen,
@@ -145,7 +134,6 @@ class SparseFlashAttentionFunction(torch.autograd.Function):
             layout=ctx.layout,
             sparse_mode=int(ctx.sparse_mode),
             attention_mode=SFA_ATTENTION_MODE,
-            **native_kwargs,
         )
         # One gradient per positional argument of apply(). The rope gradients are
         # dropped for a no-rope model because its rope tensors are constants.
@@ -186,8 +174,16 @@ def sparse_flash_attention_ascendc(
     query [B, S, N, kv_lora_rank] is absorbed; key/value [B, KV, 1, kv_lora_rank]
     are the shared latent; topk_indices [B, S, topk] uses -1 for unused slots.
     ``S <= KV`` is a KV-AllGather prefix aligned to the key end by
-    ``sparse_mode=3``; TND inputs and stats requests use CANN SFA/SFAG.
+    ``sparse_mode=3``. int32 ``cu_seqlens`` switches query/key/rope/indices to
+    TND, where each row's indices are local to its own sequence. The torch_npu
+    grad kernel only tiles selected_block_count in 1024..8192 (steps of 1024).
     """
+    if not _HAS_TORCH_NPU_SFA:
+        raise RuntimeError(
+            "The ascendc backend of sparse_flash_attention requires "
+            "torch_npu.npu_sparse_flash_attention and npu_sparse_flash_attention_grad; "
+            "select another backend in the ops config."
+        )
     if query_offset is not None:
         if cu_seqlens is not None:
             raise ValueError("query_offset is not supported for TND inputs.")
@@ -197,25 +193,7 @@ def sparse_flash_attention_ascendc(
                 f"(query_offset={query_offset}, query_length={query.shape[1]}, "
                 f"key_length={key.shape[1]})."
             )
-    use_cann = cu_seqlens is not None or return_softmax_stats
-    if not use_cann and not _HAS_TORCH_NPU_SFA:
-        log_warning_once(
-            logger,
-            "Operator 'sparse_flash_attention' not available for device 'npu', falling back to CPU implementation",
-        )
-        return sparse_flash_attention_eager(
-            query,
-            key,
-            value,
-            topk_indices,
-            scale,
-            rope_head_dim,
-            query_rope,
-            key_rope,
-            sparse_mode,
-            query_offset=query_offset,
-        )
-    if not use_cann and query.shape[-1] != SFA_QK_HEAD_DIM:
+    if query.shape[-1] != SFA_QK_HEAD_DIM:
         raise NotImplementedError(
             f"The operator only accepts qk_head_dim={SFA_QK_HEAD_DIM} (the absorbed "
             f"MLA layout), got {query.shape[-1]}. W_UK must be folded into the query."
@@ -229,14 +207,7 @@ def sparse_flash_attention_ascendc(
     shared_kv = key is value
     query, key = query.contiguous(), key.contiguous()
     value = key if shared_kv else value.contiguous()
-    query_rope, key_rope = make_rope_pair(
-        query,
-        key,
-        rope_head_dim,
-        query_rope,
-        key_rope,
-        check_width=not use_cann,
-    )
+    query_rope, key_rope = make_rope_pair(query, key, rope_head_dim, query_rope, key_rope)
 
     layout = "BSND"
     actual_seq_qlen = None
@@ -245,8 +216,8 @@ def sparse_flash_attention_ascendc(
         layout = "TND"
         actual_seq_qlen = cu_seqlens[1:].contiguous()
         actual_seq_kvlen = actual_seq_qlen
-    elif not use_cann:
-        # The legacy torch_npu kernel needs lengths even for a dense batch.
+    else:
+        # The kernel needs lengths even for a dense batch.
         query_length, key_length = query.shape[1], key.shape[1]
         if key_length < query_length:
             raise ValueError(
@@ -275,8 +246,7 @@ def sparse_flash_attention_ascendc(
     )
 
 
-# GLM uses this export to check availability of the legacy torch_npu path.
-# The registered dispatcher also supports CANN-only installations.
+# GLM uses this export to check availability of the torch_npu path.
 sparse_flash_attention_npu = sparse_flash_attention_ascendc if _HAS_TORCH_NPU_SFA else None
 
 
