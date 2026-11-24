@@ -23,11 +23,15 @@ import fsdp_turbo.ops.cpu
 from fsdp_turbo.ops import (
     block_sparse_attention,
     compressor,
+    einsum,
+    hf32_linear,
     lightning_indexer,
     mhc,
+    rope,
     sparse_flash_attention,
     sparse_flash_mla,
     sparse_lightning_indexer_kl_loss_grad,
+    vision_flash_attention,
 )
 from fsdp_turbo.utils.device import get_accelerator_name
 
@@ -62,4 +66,8 @@ __all__ = [
     'sparse_flash_mla',
     'sparse_lightning_indexer_kl_loss_grad',
     'mhc',
+    'einsum',
+    'hf32_linear',
+    'rope',
+    'vision_flash_attention',
 ]

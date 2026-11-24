@@ -16,12 +16,16 @@ model:
   # Select candidate indexers on Atlas A3/Ascend 910B/910C and quantized
   # indexers on Ascend950DT.
   use_fused_lightning_indexer: true
-  # Use CANN FlashAttentionScore/FlashAttentionScoreGrad for vision attention.
-  use_fused_vision_flash_attn: true
 
 ops:
   compressor: eager
   sparse_flash_mla: ascendc
+  hf32_linear: ascendc
+  einsum: eager
+  vision_flash_attention: ascendc
+  rope: ascendc
+  inplace_rope: eager
+  partial_rope: eager
   mhc_pre_sinkhorn_premix: ascendc
   mhc_post: ascendc
 

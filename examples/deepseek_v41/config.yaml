@@ -9,12 +9,16 @@ model:
   head_compute_dtype: "bf16"
   engram_storage_backend: "elastic_buffer"
   use_fused_lightning_indexer: true
-  use_triton_inplace_rope: true
-  use_fused_vision_flash_attn: true
   engram_gate_impl: eager  # eager, pypto, tilekernels
 ops:
   compressor: ascendc
   sparse_flash_mla: ascendc
+  hf32_linear: ascendc
+  einsum: eager
+  vision_flash_attention: ascendc
+  rope: ascendc
+  inplace_rope: triton
+  partial_rope: triton
   mhc_pre_sinkhorn_premix: ascendc
   mhc_post: ascendc
 

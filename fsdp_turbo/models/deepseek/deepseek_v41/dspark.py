@@ -53,7 +53,7 @@ class DSparkAttention(Attention):
 
         main_freqs_cis = self.freqs_cis[start_pos : start_pos + seqlen]
         main_kv = self.kv_norm(self.wkv(main_x))
-        main_kv = apply_rotary_emb(main_kv, main_freqs_cis, use_triton_inplace_rope=self.use_triton_inplace_rope)
+        main_kv = apply_rotary_emb(main_kv, main_freqs_cis)
         if start_pos == 0:
             if seqlen <= win:
                 self.window_kv_cache[:bsz, :seqlen] = main_kv
@@ -69,16 +69,16 @@ class DSparkAttention(Attention):
 
         qr = self.q_norm(self.wq_a(x))
         q = self.wq_b(qr).unflatten(-1, (self.n_local_heads, self.head_dim))
-        q = apply_rotary_emb(q, freqs_cis, use_triton_inplace_rope=self.use_triton_inplace_rope)
+        q = apply_rotary_emb(q, freqs_cis)
         kv = self.kv_norm(self.wkv(x))
-        kv = apply_rotary_emb(kv, freqs_cis, use_triton_inplace_rope=self.use_triton_inplace_rope)
+        kv = apply_rotary_emb(kv, freqs_cis)
         topk_idxs = get_dspark_topk_idxs(win, bsz, block_size, start_pos)
         self.window_kv_cache[:bsz, start_pos % win] = main_kv.squeeze(1)
         kv = torch.cat([self.window_kv_cache[:bsz], kv], dim=1)
         o = indexed_sparse_attention(
             q, kv, self.attn_sink, topk_idxs, self.softmax_scale, attention_mask=attention_mask
         )
-        o = apply_rotary_emb(o, freqs_cis, True, use_triton_inplace_rope=self.use_triton_inplace_rope)
+        o = apply_rotary_emb(o, freqs_cis, True)
 
         o = o.view(bsz, block_size, self.n_local_groups, -1)
         wo_a = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)

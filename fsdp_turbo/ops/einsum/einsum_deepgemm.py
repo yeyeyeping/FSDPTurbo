@@ -12,39 +12,32 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""BF16 DeepGEMM adapter for all three grouped attention projection contractions."""
+"""BF16 DeepGEMM adapter for grouped projection einsum contractions."""
 
 from functools import lru_cache
 from importlib import import_module
-import logging
 from types import ModuleType
 
 import torch
 from torch.autograd.function import FunctionCtx, once_differentiable
 
-from fsdp_turbo.ops.cpu.attention_projection import attention_output_projection_cpu
 from fsdp_turbo.ops.registry import register_op
-from fsdp_turbo.utils.log import print_rank
+from .einsum_eager import einsum as _eager
 
-logger = logging.getLogger(__name__)
+_GROUPED_PROJECTION_EQUATION = "bsgd,grd->bsgr"
 
 
 @lru_cache(maxsize=1)
-def _get_deepgemm() -> ModuleType | None:
+def _get_deepgemm() -> ModuleType:
     try:
-        return import_module('deep_gemm')
-    except ModuleNotFoundError as error:
-        if error.name != 'deep_gemm':
-            raise
-        print_rank(
-            logger.warning,
-            'DeepGEMM Ascend is not installed; model.use_deepgemm_wo_a=True is falling back '
-            'to torch.einsum on the input device.',
-        )
-        return None
+        backend = import_module('deep_gemm')
+        _ = backend.einsum
+        return backend
+    except (ImportError, AttributeError) as error:
+        raise ModuleNotFoundError("DeepGEMM einsum requires deep_gemm.einsum.") from error
 
 
-class _DeepGemmAttentionProjection(torch.autograd.Function):
+class _DeepGemmEinsum(torch.autograd.Function):
     """Differentiate the grouped projection using three BF16 contractions."""
 
     @staticmethod
@@ -68,22 +61,37 @@ class _DeepGemmAttentionProjection(torch.autograd.Function):
         return grad_inputs, grad_weight
 
 
-@register_op('attention_output_projection', 'npu')
-def attention_output_projection_npu(inputs: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    """Run BF16 projection and first-order gradients with private output buffers.
+@register_op("einsum", "deepgemm", devices=("npu",))
+def einsum(equation: str, *operands: torch.Tensor) -> torch.Tensor:
+    """Run supported BF16 einsum and first-order gradients with private buffers.
 
     Materialize noncontiguous inputs and weights before saving them. Saved tensors
     follow ordinary autograd/FSDP lifetimes; no cross-call output or weight cache is
     kept. Higher-order differentiation is unsupported by the underlying kernels.
-    A missing DeepGEMM package uses the differentiable reference on the same device
-    and warns once on rank zero. Other import and execution failures propagate.
+    Unsupported equations, non-BF16 operands and empty inputs use eager.
+    Missing dependencies are handled by the registry before any kernel executes.
     """
-    if inputs.device.type != 'npu' or inputs.dtype != torch.bfloat16:
-        raise ValueError('DeepGEMM attention output projection requires BF16 NPU tensors')
-    if _get_deepgemm() is None:
-        return attention_output_projection_cpu(inputs, weight)
+    if equation != _GROUPED_PROJECTION_EQUATION or len(operands) != 2:
+        return _eager(equation, *operands)
+    inputs, weight = operands
+    if inputs.ndim != 4 or weight.ndim != 3:
+        return _eager(equation, *operands)
+    if any(
+        (
+            inputs.shape[-2:] != (weight.shape[0], weight.shape[2]),
+            inputs.dtype != torch.bfloat16,
+            weight.dtype != torch.bfloat16,
+            inputs.device != weight.device,
+            not inputs.numel(),
+            not weight.numel(),
+        )
+    ):
+        return _eager(equation, *operands)
+    if inputs.device.type != "npu":
+        raise ValueError("DeepGEMM einsum requires BF16 NPU tensors")
+    _get_deepgemm()
     batch, sequence, groups, features = inputs.shape
-    projected = _DeepGemmAttentionProjection.apply(
+    projected = _DeepGemmEinsum.apply(
         inputs.reshape(batch * sequence, groups, features).contiguous(), weight.contiguous()
     )
     return projected.reshape(batch, sequence, groups, weight.shape[1])

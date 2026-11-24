@@ -63,6 +63,9 @@ class ModelArgs:
     """Field names are exactly the config JSON keys. The defaults are a small model that
     tests can instantiate, not the released shapes -- though the scale-independent
     values (norm_eps, score_func, hc_*, engram_*) do match it.
+
+    Missing/None partial_rope retains eager FP32 coefficients. Explicit
+    implementation selections are preserved in a private copy of ops.
     """
 
     # runtime limits rather than model shape: they size the KV caches
@@ -120,17 +123,11 @@ class ModelArgs:
     use_fused_lightning_indexer: bool = False
     use_fused_lightning_indexer_loss: bool = False
     indexer_loss_coeff: float = 0.0
-    # Per-operator selections; omitted or None entries use backend priority.
+    # Missing/None partial_rope uses eager; other entries use backend priority.
     ops: dict[str, Backend | None] = field(default_factory=dict)
     use_fused_clipped_swiglu: bool = False
-    use_triton_inplace_rope: bool = False
-    use_deepgemm_wo_a: bool = False
-    # Use CANN FlashAttentionScore/FlashAttentionScoreGrad in the vision tower.
-    use_fused_vision_flash_attn: bool = False
     # Pack images into one TND FlashAttentionScore call per vision block.
     use_tnd_vision_flash_attn: bool = False
-    # Use CANN InplacePartialRotaryMul/Grad for the large per-layer q/o RoPE.
-    use_fused_partial_rotary: bool = False
     # Select reference, PyPTO-Pro or TileKernels Engram gating.
     engram_gate_impl: Literal["eager", "pypto", "tilekernels"] = "eager"
     lightning_indexer_page_size: int = 128
@@ -182,6 +179,9 @@ class ModelArgs:
     )
 
     def __post_init__(self) -> None:
+        self.ops = dict(self.ops)
+        if self.ops.get("partial_rope") is None:
+            self.ops["partial_rope"] = "eager"
         if not isinstance(self.enable_long_sequence_chunking, bool):
             raise ValueError("enable_long_sequence_chunking must be a boolean")
         plan = self.long_sequence_chunking_plan

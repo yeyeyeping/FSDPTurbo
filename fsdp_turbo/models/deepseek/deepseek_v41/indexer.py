@@ -68,7 +68,6 @@ class Indexer(torch.nn.Module):
         self.n_local_heads = args.index_n_heads
         self.index_head_dim = args.index_head_dim
         self.rope_head_dim = args.rope_head_dim
-        self.use_triton_inplace_rope = args.use_triton_inplace_rope
         self.index_topk = args.index_topk
         self.q_lora_rank = args.q_lora_rank
         self.softmax_scale = self.index_head_dim**-0.5
@@ -175,7 +174,7 @@ class Indexer(torch.nn.Module):
                 else self.freqs_cis[start_pos + 1 - ratio].unsqueeze(0)
             )
             k = self.k_norm(self.wk(latent))
-            k = apply_rotary_emb(k, freqs, use_triton_inplace_rope=self.use_triton_inplace_rope)
+            k = apply_rotary_emb(k, freqs)
             if self.training and start_pos == 0:
                 shared_attn.publish("index_k", k)
             else:
@@ -188,7 +187,6 @@ class Indexer(torch.nn.Module):
         q = apply_rotary_emb(
             q,
             self.freqs_cis[start_pos:end_pos],
-            use_triton_inplace_rope=self.use_triton_inplace_rope,
         )
         # pylint: disable-next=unsubscriptable-object
         index_k = shared_attn.index_k[:bsz, : end_pos // ratio]

@@ -10,13 +10,8 @@ interleaved partial rotation, and nothing here needs an NPU.
 import pytest
 import torch
 
-from fsdp_turbo.ops.cpu.rope import inplace_rope_cpu, rope_torch
-
-npu_rope = pytest.importorskip(
-    "fsdp_turbo.ops.npu.rope",
-    reason="the NPU operator package is unavailable (needs torch_npu and flash-linear-attention)",
-)
-partial_rotary = pytest.importorskip("fsdp_turbo.ops.npu.partial_rotary")
+from fsdp_turbo.ops.rope import partial_rotary_ascendc as partial_rotary, rope_ascendc as npu_rope
+from fsdp_turbo.ops.rope.rope_eager import inplace_rope as inplace_rope_cpu, rope as rope_torch
 
 
 class _FusedPartialRotaryReplacement:
@@ -44,7 +39,7 @@ class _FusedPartialRotaryReplacement:
 def _fused_operator_replacement(monkeypatch):
     """Route the fused leg through the PyTorch replacement and reset the cache."""
     replacement = _FusedPartialRotaryReplacement()
-    monkeypatch.setattr(npu_rope, "IS_CANN_OPS_TRANSFORMER_AVAILABLE", True)
+    monkeypatch.setattr(npu_rope, "_cann_ops", lambda: replacement)
     monkeypatch.setattr(partial_rotary, "_cann_ops", lambda: replacement)
     npu_rope.clear_rope_cache()
     yield replacement
@@ -74,7 +69,7 @@ def test_inference_warmup_keeps_coefficients_saveable_for_training(fused_operato
 
     # Warm the cache the way serving does, then resume training on the same buffers.
     with torch.inference_mode():
-        npu_rope.partial_rope_npu(torch.zeros(shape, dtype=dtype), cos, sin)
+        npu_rope.partial_rope(torch.zeros(shape, dtype=dtype), cos, sin)
 
     warmed_r1, warmed_r2 = npu_rope._pack_partial_coefficients(cos, sin, inverse=False, dtype=dtype)
     assert not torch.is_inference(warmed_r1)
@@ -84,7 +79,7 @@ def test_inference_warmup_keeps_coefficients_saveable_for_training(fused_operato
 
     # Training saves r1/r2 for backward, which inference tensors cannot survive.
     leaf = torch.randn(shape, dtype=dtype, requires_grad=True)
-    npu_rope.partial_rope_npu(leaf * 1.0, cos, sin).sum().backward()
+    npu_rope.partial_rope(leaf * 1.0, cos, sin).sum().backward()
     assert leaf.grad.abs().sum() > 0
 
 
@@ -98,8 +93,8 @@ def test_canonical_broadcast_coefficients_match_two_dimensional_rows(fused_opera
     base = torch.randn(batch, sequence, heads, 2 * half, dtype=dtype)
 
     reference = inplace_rope_cpu(base.clone(), cos, sin, interleaved=True, inverse=inverse, inplace=True)
-    from_rows = npu_rope.partial_rope_npu(base.clone(), cos, sin, inverse=inverse)
-    from_broadcast = npu_rope.partial_rope_npu(base.clone(), broadcast_cos, broadcast_sin, inverse=inverse)
+    from_rows = npu_rope.partial_rope(base.clone(), cos, sin, inverse=inverse)
+    from_broadcast = npu_rope.partial_rope(base.clone(), broadcast_cos, broadcast_sin, inverse=inverse)
 
     _assert_matches_reference(from_rows, reference, dtype)
     assert torch.equal(from_broadcast, from_rows)
@@ -121,12 +116,12 @@ def test_layout_without_a_sequence_axis_falls_back_to_the_reference(fused_operat
     cos, sin = _coefficients(sequence, half, dtype)
     shared_cos, shared_sin = cos[:1].reshape(1, 1, 1, half), sin[:1].reshape(1, 1, 1, half)
     base = torch.randn(batch, sequence, heads, 2 * half, dtype=dtype)
-    # The device kernels take NPU tensors; this host-only test keeps the eager leg.
-    monkeypatch.setattr(npu_rope, "torch_npu", None)
-    monkeypatch.setattr(npu_rope, "triton_inplace_rope", None)
+
+    # Exercise the layout fallback with CPU storage instead of an NPU kernel.
+    monkeypatch.setattr(npu_rope, "rope", rope_torch)
 
     reference = inplace_rope_cpu(base.clone(), shared_cos, shared_sin, interleaved=True, inverse=True, inplace=True)
-    got = npu_rope.partial_rope_npu(base.clone(), shared_cos, shared_sin, inverse=True)
+    got = npu_rope.partial_rope(base.clone(), shared_cos, shared_sin, inverse=True)
 
     assert not fused_operator.coefficient_shapes
     _assert_matches_reference(got, reference, dtype)
@@ -138,4 +133,4 @@ def test_position_count_mismatch_is_rejected(fused_operator):
     x = torch.zeros(2, 8, 4, 32)
 
     with pytest.raises(ValueError, match="positions"):
-        npu_rope.partial_rope_npu(x, cos, sin)
+        npu_rope.partial_rope(x, cos, sin)

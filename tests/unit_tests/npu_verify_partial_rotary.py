@@ -17,9 +17,16 @@ Checks, at the real V4.1-Flash q/o shapes:
 """
 
 import argparse
+import logging
 import sys
 
 import torch
+
+from fsdp_turbo.utils.log import print_rank
+
+
+def _report(message: str) -> None:
+    print_rank(logging.getLogger(__name__).info, message)
 
 
 # An *independent* reference: the complex maths the operator has to reproduce,
@@ -55,7 +62,7 @@ def check_production_drift(x, freqs, rd, inverse=False):
     )
 
     got = x.clone()
-    production_apply_rotary_emb(got, freqs, inverse, use_triton_inplace_rope=False)
+    production_apply_rotary_emb(got, freqs, inverse)
     ref = x.clone()
     apply_rotary_emb(ref[..., -rd:], freqs, inverse)
     drift = (got - ref).abs().max().item()
@@ -70,6 +77,7 @@ def build_freqs(seqlen, rd, dev, theta=10000.0):
 
 
 def main():
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
     ap = argparse.ArgumentParser()
     ap.add_argument("--device", type=int, default=7)
     ap.add_argument("--seq", type=int, default=4096)
@@ -78,29 +86,32 @@ def main():
     ap.add_argument("--rd", type=int, default=64)
     args = ap.parse_args()
 
-    import torch_npu  # noqa: F401
-
-    from fsdp_turbo.ops.npu.rope import _pack_partial_coefficients
+    from fsdp_turbo.ops import set_ops_backend_config
+    from fsdp_turbo.ops.rope.rope_ascendc import _pack_partial_coefficients
+    from fsdp_turbo.ops.rope.partial_rotary_ascendc import _cann_ops
     from fsdp_turbo.ops.rope import partial_rope
-    from fsdp_turbo.utils.device import IS_CANN_OPS_TRANSFORMER_AVAILABLE
+    from fsdp_turbo.utils.device import set_accelerator_compatible
 
-    torch.npu.set_device(args.device)
-    dev = torch.device(f"npu:{args.device}")
+    set_accelerator_compatible()
+    torch.accelerator.set_device_index(args.device)
+    dev = torch.accelerator.current_accelerator()
     dt = torch.bfloat16
     s, h, D, rd = args.seq, args.heads, args.head_dim, args.rd
     freqs = build_freqs(s, rd, dev)
-    print(f"device={dev} seq={s} heads={h} head_dim={D} rope_dim={rd}")
-    print(f"fused operator available: {IS_CANN_OPS_TRANSFORMER_AVAILABLE}")
-    if not IS_CANN_OPS_TRANSFORMER_AVAILABLE:
-        print("FAIL: cann_ops_transformer / inplace_partial_rotary_mul missing")
+    _report(f"device={dev} seq={s} heads={h} head_dim={D} rope_dim={rd}")
+    try:
+        _cann_ops()
+    except ModuleNotFoundError:
+        _report("FAIL: cann_ops_transformer / inplace_partial_rotary_mul missing")
         return 1
+    set_ops_backend_config({"partial_rope": "ascendc", "inplace_rope": "eager"})
 
     ok = True
 
     def stage(msg):
         """Sync so a device fault is attributed to the stage that caused it."""
-        torch.npu.synchronize()
-        print(f"  .. {msg}", flush=True)
+        torch.accelerator.synchronize()
+        _report(f"  .. {msg}")
 
     # ---- 1. forward -----------------------------------------------------
     stage("building inputs")
@@ -116,7 +127,9 @@ def main():
     tail = (ref[..., -rd:] - got[..., -rd:]).abs().max().item() / scale
     p1 = lead == 0.0 and tail < 0.02
     ok &= p1
-    print(f"\n[{'PASS' if p1 else 'FAIL'}] forward  unrotated maxdiff={lead:.6f} (need 0)  tail rel={tail:.5f} (<0.02)")
+    _report(
+        f"\n[{'PASS' if p1 else 'FAIL'}] forward  unrotated maxdiff={lead:.6f} (need 0)  tail rel={tail:.5f} (<0.02)"
+    )
 
     # ---- 2. backward ----------------------------------------------------
     # The reference is called on the slice, so autograd never routes gradient to
@@ -141,7 +154,7 @@ def main():
     lead_b = (g_out[..., :-rd].float() - 1.0).abs().max().item()
     p2 = rel < 0.02 and lead_b == 0.0
     ok &= p2
-    print(
+    _report(
         f"[{'PASS' if p2 else 'FAIL'}] backward tail rel={rel:.5f} (<0.02)  "
         f"unrotated grad=1.0 maxdiff={lead_b:.6f} (need 0)"
     )
@@ -156,7 +169,7 @@ def main():
     tail_i = (refi[..., -rd:] - goti[..., -rd:]).abs().max().item() / scale
     p3 = lead_i == 0.0 and tail_i < 0.02
     ok &= p3
-    print(f"[{'PASS' if p3 else 'FAIL'}] inverse  unrotated maxdiff={lead_i:.6f}  tail rel={tail_i:.5f}")
+    _report(f"[{'PASS' if p3 else 'FAIL'}] inverse  unrotated maxdiff={lead_i:.6f}  tail rel={tail_i:.5f}")
 
     # ---- 4. cache must not serve stale values ---------------------------
     # Two different freqs_cis tensors (different theta) must each rotate with
@@ -170,7 +183,7 @@ def main():
         rel4 = (refa[..., -rd:] - xa[..., -rd:]).abs().max().item() / scale
         good = rel4 < 0.02
         ok &= good
-        print(f"[{'PASS' if good else 'FAIL'}] cache    {label:16s} tail rel={rel4:.5f}")
+        _report(f"[{'PASS' if good else 'FAIL'}] cache    {label:16s} tail rel={rel4:.5f}")
 
     # ---- 4b. reference must still match production ----------------------
     # Without this, a drift between the reference and what ships would make
@@ -178,7 +191,7 @@ def main():
     drift, head = check_production_drift(x, freqs, rd)
     p6 = drift < 0.02 and head == 0.0
     ok &= p6
-    print(
+    _report(
         f"[{'PASS' if p6 else 'FAIL'}] prod ref drift={drift:.6f} (<0.02)  head untouched maxdiff={head:.6f} (need 0)"
     )
 
@@ -189,26 +202,26 @@ def main():
     r_fp32, _ = _pack_partial_coefficients(freqs.real, freqs.imag, inverse=False, dtype=torch.float32)
     p7 = r_bf16.dtype == torch.bfloat16 and r_fp32.dtype == torch.float32
     ok &= p7
-    print(f"[{'PASS' if p7 else 'FAIL'}] dtype key bf16->{r_bf16.dtype} fp32->{r_fp32.dtype}")
+    _report(f"[{'PASS' if p7 else 'FAIL'}] dtype key bf16->{r_bf16.dtype} fp32->{r_fp32.dtype}")
 
     # ---- 5. validity guards --------------------------------------------
     p5 = True
     try:
         partial_rope(x, freqs[: s // 2].real, freqs[: s // 2].imag)
         p5 = False
-        print("[FAIL] mismatched freqs length was accepted")
+        _report("[FAIL] mismatched freqs length was accepted")
     except ValueError:
-        print("[PASS] mismatched freqs length rejected")
+        _report("[PASS] mismatched freqs length rejected")
     # CPU is a supported device now: the wrapper dispatches to the reference
     # implementation instead of rejecting the tensor.
     host = x.cpu()
     rotated_host = partial_rope(host, freqs.cpu().real, freqs.cpu().imag)
     cpu_ok = rotated_host is host and rotated_host[..., :-rd].equal(host[..., :-rd])
     p5 &= cpu_ok
-    print(f"[{'PASS' if cpu_ok else 'FAIL'}] CPU tensors use the device fallback")
+    _report(f"[{'PASS' if cpu_ok else 'FAIL'}] CPU tensors use the device fallback")
     ok &= p5
 
-    print(f"\n{'ALL PASS' if ok else 'FAILURES PRESENT'}")
+    _report(f"\n{'ALL PASS' if ok else 'FAILURES PRESENT'}")
     return 0 if ok else 1
 
 

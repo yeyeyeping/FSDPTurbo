@@ -11,13 +11,15 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Backend-dispatched entry point for HF32 head projection."""
 
-from fsdp_turbo.ops.registry import dispatch_op
+"""Differentiable torch reference for Einstein summation."""
+
+import torch
+
+from fsdp_turbo.ops.registry import register_op
 
 
-def hf32_linear(*args, **kwargs):
-    return dispatch_op("hf32_linear", *args, **kwargs)
-
-
-__all__ = ["hf32_linear"]
+@register_op("einsum", "eager")
+def einsum(equation: str, *operands: torch.Tensor) -> torch.Tensor:
+    """Apply Einstein summation with native PyTorch autograd."""
+    return torch.einsum(equation, *operands)

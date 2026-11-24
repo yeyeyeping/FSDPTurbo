@@ -19,25 +19,18 @@ padding. Model frequencies/dimensions are unchanged.
 """
 
 from collections import OrderedDict
+from functools import lru_cache
 
 import torch
 import torch.nn.functional as F
 
-from fsdp_turbo.ops.npu.partial_rotary import cann_partial_rotary
 from fsdp_turbo.ops.registry import register_op
-from fsdp_turbo.ops.cpu.rope import rope_torch
-from fsdp_turbo.utils.device import IS_CANN_OPS_TRANSFORMER_AVAILABLE
+from .rope_eager import rope as rope_torch
 
 try:
     import torch_npu
 except ImportError:
     torch_npu = None
-
-try:
-    from mindspeed_ops.api.triton.inplace_rope import inplace_rope as triton_inplace_rope
-except ImportError:
-    triton_inplace_rope = None
-
 
 # Source views are retained to prevent allocator-address reuse giving false
 # hits. The byte limit includes retained source storages (conservatively).
@@ -47,7 +40,7 @@ _CACHE_MAX_BYTES = 64 * 1024 * 1024
 _cache_bytes = 0
 
 
-def clear_rope_cache():
+def clear_rope_cache() -> None:
     """Release cached coefficients, e.g. when unloading a model."""
     global _cache_bytes
     _COEFFICIENT_CACHE.clear()
@@ -245,30 +238,23 @@ def _rotary_mul_adapter(x, cos, sin, *, interleaved, inverse):
     return result.to(x.dtype)
 
 
-@register_op("rope", "npu")
-def rope_npu(x, cos, sin, *, interleaved=False, inverse=False):
+@register_op("rope", "ascendc", devices=("npu",))
+def rope(
+    x: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    *,
+    interleaved: bool = False,
+    inverse: bool = False,
+    inplace: bool = False,
+) -> torch.Tensor:
+    """Run RotaryMul in FP32, retaining coefficient caching and layout packing."""
     if x.device.type != "npu":
         raise ValueError("Fused RoPE requires NPU tensors")
     if torch_npu is None or not hasattr(torch_npu, "npu_rotary_mul"):
-        raise RuntimeError("Fused RoPE requires torch_npu.npu_rotary_mul")
-    return _rotary_mul_adapter(x, cos, sin, interleaved=interleaved, inverse=inverse)
-
-
-class _FixedCoefficientInplaceRope(torch.autograd.Function):
-    """Use the public Triton rotation without retaining its rotary input."""
-
-    @staticmethod
-    def forward(ctx, value, cos, sin):
-        ctx.save_for_backward(cos, sin)
-        return triton_inplace_rope(value, cos, sin)
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        cos, sin = ctx.saved_tensors
-        # The kernel mutates its input. Never overwrite a gradient shared with
-        # another branch, including a contiguous upstream gradient.
-        private_grad = grad_output.clone(memory_format=torch.contiguous_format)
-        return _FixedCoefficientInplaceRope.apply(private_grad, cos, -sin), None, None
+        raise ModuleNotFoundError("RoPE requires torch_npu.npu_rotary_mul")
+    result = _rotary_mul_adapter(x, cos, sin, interleaved=interleaved, inverse=inverse)
+    return x.copy_(result) if inplace else result
 
 
 @torch.inference_mode(False)
@@ -308,7 +294,7 @@ def _pack_partial_coefficients(cos, sin, *, inverse, dtype):
 
 
 def _broadcast_coefficients(cos, sin, rope_x):
-    """Give ``rope_npu``/``rope_torch`` the broadcast shape the ``rope`` wrapper produces."""
+    """Normalize sequence coefficients for batch/head broadcasting."""
     if cos.ndim != 2:
         return cos, sin
     shape = (1, cos.shape[0], *([1] if rope_x.ndim == 4 else []), cos.shape[-1])
@@ -338,48 +324,99 @@ def _partial_coefficient_pairs(cos, sin, sequence):
     raise ValueError(f"cos/sin cover {positions} positions but x has {sequence}.")
 
 
-@register_op("partial_rope", "npu")
-def partial_rope_npu(x, cos, sin, *, inverse=False):
-    """In-place RoPE over the trailing block of q/o, best backend first.
+@lru_cache(maxsize=1)
+def _cann_ops():
+    """Resolve both kernels before any in-place write can occur."""
+    try:
+        from cann_ops_transformer import ops
 
-    Order: CANN ``inplace_partial_rotary_mul`` (fused backward, fixed workspace),
-    then RotaryMul, then the Triton inplace kernel, then the eager reference.
-    Kept separate from ``inplace_rope`` on purpose: reordering that one would move
-    every kv/latent/indexer/context-parallel caller with it.  The fused kernels
-    take one ``[S, rd/2]`` coefficient row per position, so a layout they cannot
-    index by position (see ``_partial_coefficient_pairs``) skips them and is
-    broadcast by the reference instead.
+        _ = ops.inplace_partial_rotary_mul, ops.inplace_partial_rotary_mul_backward
+    except Exception as error:
+        # Kernel execution remains outside this availability probe.
+        raise ModuleNotFoundError("CANN partial RoPE requires inplace_partial_rotary_mul and its backward.") from error
+    return ops
+
+
+class _CannPartialRotary(torch.autograd.Function):
+    """In-place partial RoPE saving only coefficients for its fused backward."""
+
+    @staticmethod
+    def forward(ctx, x, r1, r2, rd):
+        ops = _cann_ops()
+        ctx.rd = rd
+        ctx.save_for_backward(r1, r2)
+        # CANN requires 4-D; [b, s, d] rotates through a view.
+        xin = x if x.dim() == 4 else x.unsqueeze(2)
+        ops.inplace_partial_rotary_mul(
+            xin,
+            r1,
+            r2,
+            rotary_mode="interleave",
+            partial_slice=[x.shape[-1] - rd, x.shape[-1]],
+        )
+        ctx.mark_dirty(x)
+        return x
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        r1, r2 = ctx.saved_tensors
+        ops = _cann_ops()
+        dim = grad_output.shape[-1]
+        # Other branches or repeated backward may share even contiguous gradients.
+        grad_x = grad_output.clone(memory_format=torch.contiguous_format)
+        gin = grad_x if grad_x.dim() == 4 else grad_x.unsqueeze(2)
+        ops.inplace_partial_rotary_mul_backward(
+            gin,
+            r1,
+            r2,
+            rotary_mode="interleave",
+            partial_slice=[dim - ctx.rd, dim],
+        )
+        return grad_x, None, None, None
+
+
+def cann_partial_rotary(
+    x: torch.Tensor,
+    r1: torch.Tensor,
+    r2: torch.Tensor,
+    rd: int,
+) -> torch.Tensor:
+    """Rotate the trailing ``rd`` channels of ``x`` in place and return ``x``.
+
+    ``r1``/``r2`` must be interleave-packed ``[1, S, 1, rd]`` coefficients in
+    ``x.dtype``. Reject odd or oversized rotary widths and position mismatches
+    before dispatching to the device kernel.
     """
+    if rd % 2 or rd > x.shape[-1]:
+        raise ValueError(f"invalid rope dim rd={rd} for a tensor with last dim {x.shape[-1]}.")
+    if x.shape[1] != r1.shape[1]:
+        raise ValueError(f"cos/sin cover {r1.shape[1]} positions but x has {x.shape[1]}.")
+    return _CannPartialRotary.apply(x, r1, r2, rd)
+
+
+@register_op("partial_rope", "ascendc", devices=("npu",))
+def partial_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, *, inverse: bool = False) -> torch.Tensor:
+    """Use CANN partial rotation or RotaryMul for unsupported partial layouts."""
     rotary_dim = 2 * cos.shape[-1]
     rope_x = x[..., -rotary_dim:]
     pairs = _partial_coefficient_pairs(cos, sin, rope_x.shape[1])
 
-    if pairs is not None and IS_CANN_OPS_TRANSFORMER_AVAILABLE and x.is_contiguous():
-        r1, r2 = _pack_partial_coefficients(*pairs, inverse=inverse, dtype=x.dtype)
-        return cann_partial_rotary(x, r1, r2, rotary_dim)
-
-    if torch_npu is not None and hasattr(torch_npu, "npu_rotary_mul"):
-        coeff_cos, coeff_sin = _broadcast_coefficients(cos, sin, rope_x)
-        x[..., -rotary_dim:] = rope_npu(rope_x, coeff_cos, coeff_sin, interleaved=True, inverse=inverse)
-        return x
-
-    if pairs is not None and triton_inplace_rope is not None and x.is_contiguous():
-        rows_cos, rows_sin = pairs
-        if inverse:
-            rows_sin = -rows_sin
-        x4 = x if x.ndim == 4 else x.unsqueeze(-2)
-        cos4 = rows_cos.expand(x4.size(0), x4.size(1), rows_cos.size(-1)).contiguous()
-        sin4 = rows_sin.expand(x4.size(0), x4.size(1), rows_sin.size(-1)).contiguous()
-        rotated = triton_inplace_rope(x4, cos4, sin4)
-        return rotated if x.ndim == 4 else rotated.squeeze(-2)
+    if pairs is not None and x.is_contiguous():
+        try:
+            _cann_ops()
+        except ModuleNotFoundError:
+            pass
+        else:
+            r1, r2 = _pack_partial_coefficients(*pairs, inverse=inverse, dtype=x.dtype)
+            return cann_partial_rotary(x, r1, r2, rotary_dim)
 
     coeff_cos, coeff_sin = _broadcast_coefficients(cos, sin, rope_x)
-    x[..., -rotary_dim:] = rope_torch(rope_x, coeff_cos, coeff_sin, interleaved=True, inverse=inverse)
+    x[..., -rotary_dim:] = rope(rope_x, coeff_cos, coeff_sin, interleaved=True, inverse=inverse)
     return x
 
 
-@register_op("inplace_rope", "npu")
-def inplace_rope_npu(
+@register_op("inplace_rope", "ascendc", devices=("npu",))
+def inplace_rope(
     x: torch.Tensor,
     cos: torch.Tensor,
     sin: torch.Tensor,
@@ -388,37 +425,26 @@ def inplace_rope_npu(
     inverse: bool = False,
     inplace: bool = False,
 ) -> torch.Tensor:
-    """Triton inplace RoPE over the trailing block of a full [nope | rope] head.
-
-    Only the last ``2 * cos.shape[-1]`` columns rotate, written in place by the
-    triton kernel so no ViewCopy/Slice is needed. The triton path mutates x's
-    storage but returns a fresh autograd-tracked tensor, so callers must use the
-    return value (``x = inplace_rope(...)``) for gradients to flow through
-    `inplace_rope_bwd`. When the Triton kernel cannot be used, the eager CANN
-    `rope` op runs over a view of the trailing block.
-    """
+    """Apply RotaryMul to the trailing block, preserving the leading channels."""
     rotary_dim = 2 * cos.shape[-1]
-    if inplace and interleaved and triton_inplace_rope is not None and x.is_contiguous():
-        if inverse:
-            sin = -sin
-        x4 = x if x.ndim == 4 else x.unsqueeze(-2)
-        cos4 = cos.expand(x4.size(0), x4.size(1), cos.size(-1)).contiguous()
-        sin4 = sin.expand(x4.size(0), x4.size(1), sin.size(-1)).contiguous()
-        if torch.is_grad_enabled() and x4.requires_grad and not (cos4.requires_grad or sin4.requires_grad):
-            rotated = _FixedCoefficientInplaceRope.apply(x4, cos4, sin4)
-        else:
-            rotated = triton_inplace_rope(x4, cos4, sin4)
-        return rotated if x.ndim == 4 else rotated.squeeze(-2)
     rope_x = x[..., -rotary_dim:]
     if cos.ndim == 2:
-        # rope_npu expects the broadcast shape produced by the `rope` wrapper.
+        # Normalize sequence coefficients for batch/head broadcasting.
         coeff_shape = (1, cos.shape[0], *([1] if rope_x.ndim == 4 else []), cos.shape[-1])
         cos = cos.reshape(coeff_shape)
         sin = sin.reshape(coeff_shape)
-    rotated = rope_npu(rope_x, cos, sin, interleaved=interleaved, inverse=inverse)
+    rotated = rope(rope_x, cos, sin, interleaved=interleaved, inverse=inverse)
     if inplace:
         x[..., -rotary_dim:] = rotated
         return x
     out = x.clone()
     out[..., -rotary_dim:] = rotated
     return out
+
+
+@register_op("rotary_mul", "ascendc", devices=("npu",))
+def rotary_mul(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    """Apply native half rotation with full-width coefficients."""
+    if torch_npu is None or not hasattr(torch_npu, "npu_rotary_mul"):
+        raise ModuleNotFoundError("rotary_mul requires torch_npu.npu_rotary_mul")
+    return torch_npu.npu_rotary_mul(x, cos, sin)

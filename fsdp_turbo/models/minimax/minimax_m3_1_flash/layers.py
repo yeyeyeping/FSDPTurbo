@@ -27,7 +27,7 @@ from transformers.utils.import_utils import is_torchdynamo_compiling
 
 from fsdp_turbo.ops.clipped_swiglu import clipped_swiglu
 from fsdp_turbo.ops.rms_norm import rms_norm
-from fsdp_turbo.ops.rotary_mul import rotary_mul
+from fsdp_turbo.ops.rope import rotary_mul
 
 from .configuration_minimax_m3_1_flash import (
     MiniMaxM31FlashConfig,
@@ -264,9 +264,8 @@ def apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1):
     q_rot, q_pass = q[..., :rotary_dim], q[..., rotary_dim:]
     k_rot, k_pass = k[..., :rotary_dim], k[..., rotary_dim:]
 
-    use_eager = q_rot.device.type == "cpu"
-    q_embed = rotary_mul(q_rot, cos, sin, use_eager=use_eager)
-    k_embed = rotary_mul(k_rot, cos, sin, use_eager=use_eager)
+    q_embed = rotary_mul(q_rot, cos, sin)
+    k_embed = rotary_mul(k_rot, cos, sin)
     # Concatenate back to full shape
     q_embed = torch.cat([q_embed, q_pass], dim=-1)
     k_embed = torch.cat([k_embed, k_pass], dim=-1)

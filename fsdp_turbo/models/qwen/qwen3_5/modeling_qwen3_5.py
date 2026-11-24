@@ -29,7 +29,7 @@ from fsdp_turbo.ops.causal_conv1d import causal_conv1d, causal_conv1d_update
 from fsdp_turbo.ops.gdn import chunk_gdn, fused_recurrent_gdn
 from fsdp_turbo.ops.flash_attn import flash_attention_forward
 from fsdp_turbo.ops.rms_norm import rms_norm
-from fsdp_turbo.ops.rotary_mul import rotary_mul
+from fsdp_turbo.ops.rope import rotary_mul
 from ...utils import register_model
 
 

@@ -30,7 +30,7 @@ from transformers.models.glm_moe_dsa.configuration_glm_moe_dsa import GlmMoeDsaC
 from fsdp_turbo.ops.glm_indexer import attach_indexer_loss, indexer_kl_loss, lightning_indexer
 from fsdp_turbo.ops.moe import grouped_matmul
 from fsdp_turbo.ops.rms_norm import rms_norm
-from fsdp_turbo.ops.rotary_mul import rotary_mul
+from fsdp_turbo.ops.rope import rotary_mul
 from fsdp_turbo.ops.selected_attention import selected_attention
 
 LossContext = Callable[[torch.Tensor, torch.Tensor, torch.Tensor | None], torch.Tensor]

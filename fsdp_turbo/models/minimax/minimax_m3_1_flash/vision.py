@@ -28,7 +28,7 @@ from transformers.utils import TransformersKwargs
 from transformers.utils.generic import merge_with_config_defaults
 from transformers.utils.output_capturing import capture_outputs
 
-from fsdp_turbo.ops.rotary_mul import rotary_mul
+from fsdp_turbo.ops.rope import rotary_mul
 
 from .attention import eager_attention_forward, full_attention_fa_forward
 from .base import MiniMaxM31FlashPreTrainedModel
@@ -135,9 +135,8 @@ def apply_rotary_pos_emb_vision(
     cos, sin = cos[None, :, None, :], sin[None, :, None, :]
     q_rot, q_pass = q[..., :rot_dim], q[..., rot_dim:]
     k_rot, k_pass = k[..., :rot_dim], k[..., rot_dim:]
-    use_eager = q_rot.device.type == "cpu"
-    q_rot = rotary_mul(q_rot, cos, sin, use_eager=use_eager)
-    k_rot = rotary_mul(k_rot, cos, sin, use_eager=use_eager)
+    q_rot = rotary_mul(q_rot, cos, sin)
+    k_rot = rotary_mul(k_rot, cos, sin)
     return torch.cat([q_rot, q_pass], dim=-1), torch.cat([k_rot, k_pass], dim=-1)
 
 

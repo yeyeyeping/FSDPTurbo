@@ -23,11 +23,16 @@ model:
   head_compute_dtype: "bf16"
   engram_storage_backend: "host_offload"
   use_fused_lightning_indexer: true
-  use_fused_vision_flash_attn: true
 
 ops:
   compressor: eager
   sparse_flash_mla: ascendc
+  hf32_linear: ascendc
+  einsum: eager
+  vision_flash_attention: ascendc
+  rope: ascendc
+  inplace_rope: eager
+  partial_rope: eager
   mhc_pre_sinkhorn_premix: ascendc
   mhc_post: ascendc
 

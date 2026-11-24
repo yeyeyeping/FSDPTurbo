@@ -79,7 +79,6 @@ class CPAttention(Attention):
         return self._apply_attention(projections, *operands)
 
     def _project_documents(self, x: torch.Tensor, plan) -> list[_DocumentProjection]:
-        rope_dim = self.rope_head_dim
         projections = []
         for segment in plan.docs:
             doc_start = plan.cu_ends[segment.doc_id]
@@ -89,7 +88,7 @@ class CPAttention(Attention):
             qr = self.q_norm(self.wq_a(xs))
             query = self.wq_b(qr).unflatten(-1, (self.n_local_heads, self.head_dim))
             freqs_q = self.freqs_cis[segment.q_lo : segment.q_hi]
-            apply_rotary_emb(query[..., -rope_dim:], freqs_q)
+            query = apply_rotary_emb(query, freqs_q)
             projections.append(
                 _DocumentProjection(
                     segment=segment,
@@ -127,7 +126,6 @@ class CPAttention(Attention):
 
     def _assemble_documents(self, projections, plan, raw_by_doc, raw_stream, latent_by_doc, latent_stream, row_ranges):
         """Per-document attention operands plus the packed operator metadata."""
-        rope_dim = self.rope_head_dim
         window = self.window_size
         ratio = self.compress_ratio
         runtime = self.cp_runtime
@@ -143,10 +141,9 @@ class CPAttention(Attention):
             else:
                 doc_start = plan.cu_ends[segment.doc_id]
                 raw = raw_stream[:, doc_start + buffer_start : doc_start + segment.q_hi]
-            # apply_rotary_emb rotates in place, so the gathered stream must be
-            # copied first: slicing it would rotate every receiver's copy.
+            # Keep the gathered pre-RoPE stream unchanged for other readers.
             raw = raw.clone()
-            apply_rotary_emb(raw[..., -rope_dim:], self.freqs_cis[buffer_start : segment.q_hi])
+            raw = apply_rotary_emb(raw, self.freqs_cis[buffer_start : segment.q_hi])
 
             query_parts.append(projection.query)
             raw_parts.append(raw)
@@ -172,7 +169,6 @@ class CPAttention(Attention):
         runtime = self.cp_runtime
         segment = projection.segment
         ratio = self.compress_ratio
-        rope_dim = self.rope_head_dim
         device = projection.xs.device
         rows = segment.q_hi // ratio
         compress_state = runtime.state_for("compress", ratio)
@@ -187,11 +183,11 @@ class CPAttention(Attention):
                 base = plan.prefix_start(segment.doc_id, ratio)
                 latent = latent_stream[:, base : base + rows]
             compressed = latent.clone()
-            apply_rotary_emb(compressed[..., -rope_dim:], self.freqs_cis[: rows * ratio : ratio])
+            compressed = apply_rotary_emb(compressed, self.freqs_cis[: rows * ratio : ratio])
             compress_state[segment.doc_id] = compressed
             if self.is_index_source:
                 index_key = self.indexer.k_norm(self.indexer.wk(latent))
-                apply_rotary_emb(index_key[..., -rope_dim:], self.freqs_cis[: rows * ratio : ratio])
+                index_key = apply_rotary_emb(index_key, self.freqs_cis[: rows * ratio : ratio])
                 index_key_state[segment.doc_id] = index_key
         else:
             compressed = compress_state[segment.doc_id]
@@ -201,7 +197,7 @@ class CPAttention(Attention):
 
         indexer = self.indexer
         query_index = indexer.wq_b(projection.qr).unflatten(-1, (indexer.n_local_heads, indexer.index_head_dim))
-        apply_rotary_emb(query_index[..., -rope_dim:], projection.freqs_q)
+        query_index = apply_rotary_emb(query_index, projection.freqs_q)
         weights = indexer.weights_proj(projection.xs) * (indexer.softmax_scale * indexer.n_heads**-0.5)
         if indexer.use_fused_lightning_indexer:
             # The kernel derives the causal mask from the row index; keep document rows.
@@ -264,7 +260,6 @@ class CPAttention(Attention):
         return compressed, indices
 
     def _apply_attention(self, projections, query, raw, compressed, indices, positions, cu_seqlens) -> torch.Tensor:
-        rope_dim = self.rope_head_dim
         ratio = self.compress_ratio
         model_dtype = projections[0].xs.dtype
         cu_q, cu_kv, cu_cmp = cu_seqlens
@@ -292,7 +287,7 @@ class CPAttention(Attention):
             attention_output = output[offset : offset + length]
             offset += length
             attention_output = attention_output.clone().unsqueeze(0)
-            apply_rotary_emb(attention_output[..., -rope_dim:], projection.freqs_q, True)
+            attention_output = apply_rotary_emb(attention_output, projection.freqs_q, True)
             attention_output = attention_output.view(1, length, self.n_local_groups, -1)
             grouped = torch.einsum(
                 "bsgd,grd->bsgr",

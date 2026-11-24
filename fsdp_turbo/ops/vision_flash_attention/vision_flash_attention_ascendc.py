@@ -22,6 +22,7 @@ from math import sqrt
 import torch
 
 from fsdp_turbo.ops.registry import register_op
+from .vision_flash_attention_eager import vision_flash_attention as _eager
 
 
 _FULL_SEQUENCE_TOKENS = 2**31 - 1
@@ -33,33 +34,36 @@ def _get_fusion_attention():
         torch_npu = import_module("torch_npu")
         return torch_npu.npu_fusion_attention
     except (ImportError, AttributeError) as error:
-        raise RuntimeError(
-            "use_fused_vision_flash_attn=True requires "
+        raise ModuleNotFoundError(
+            "ops.vision_flash_attention='ascendc' requires "
             "torch_npu.npu_fusion_attention backed by "
             "FlashAttentionScore/FlashAttentionScoreGrad"
         ) from error
 
 
-def _validate_shape_and_dtype(tensor: torch.Tensor, name: str) -> None:
+def _validate_kernel_input(tensor: torch.Tensor) -> None:
     if tensor.device.type != "npu":
         raise ValueError("Fused vision FlashAttentionScore requires NPU tensors")
-    if tensor.dtype != torch.bfloat16:
-        raise ValueError(f"Fused vision FlashAttentionScore requires BF16 {name}, got {tensor.dtype}")
     if tensor.shape[-1] <= 0 or tensor.shape[-1] > 512:
         raise ValueError(f"FlashAttentionScore requires head_dim in [1, 512], got {tensor.shape[-1]}")
 
 
-@register_op("fused_vision_flash_attention", "npu")
-def fused_vision_flash_attention(
+@register_op("vision_flash_attention", "ascendc", devices=("npu",))
+def vision_flash_attention(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
     *,
     sequence_ends: tuple[int, ...] | None = None,
 ) -> torch.Tensor:
-    """Compute BSND or packed TND attention through CANN's autograd operator."""
-    for tensor, name in ((query, "query"), (key, "key"), (value, "value")):
-        _validate_shape_and_dtype(tensor, name)
+    """Use CANN for supported BF16 heads; retain SDPA otherwise on every call."""
+    if any(tensor.dtype != torch.bfloat16 or tensor.shape[-1] > 512 for tensor in (query, key, value)):
+        return _eager(query, key, value, sequence_ends=sequence_ends)
+    for tensor in (query, key, value):
+        _validate_kernel_input(tensor)
+    unbatched = sequence_ends is None and query.ndim == 3
+    if unbatched:
+        query, key, value = query.unsqueeze(0), key.unsqueeze(0), value.unsqueeze(0)
     query = query.contiguous()
     key = key.contiguous()
     value = value.contiguous()
@@ -82,7 +86,4 @@ def fused_vision_flash_attention(
         actual_seq_kvlen=sequence_ends,
         sparse_mode=0,
     )
-    return outputs[0]
-
-
-__all__ = ["fused_vision_flash_attention"]
+    return outputs[0].squeeze(0) if unbatched else outputs[0]

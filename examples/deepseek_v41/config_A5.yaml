@@ -24,21 +24,19 @@ model:
   # Use QuantLightningIndexer/QuantSparseLightningIndexer on Ascend950DT.
   # Ascend 910B/910C/910_93 candidate indexers are not supported yet.
   use_fused_lightning_indexer: true
-  # Use the triton in-place RoPE kernel (mindspeed_ops.api.triton.inplace_rope)
-  # over the trailing rotary block on NPU.
-  use_triton_inplace_rope: true
-  # Use CANN FlashAttn/FlashAttnGrad for full bidirectional vision attention.
-  use_fused_vision_flash_attn: true
-  # Use CANN InplacePartialRotaryMul/Grad for the large per-layer q/o RoPE.
-  # cos/sin become bf16 (the operator needs the input dtype), ~0.6% relative
-  # change against the fp32 complex path -- A/B the loss curve before enabling.
-  use_fused_partial_rotary: false
   # Select reference, PyPTO-Pro or TileKernels Engram gating.
   # The pypto backend retains its eager fallback when pypto_pro is unavailable.
   engram_gate_impl: eager  # eager, pypto, tilekernels
 ops:
   compressor: ascendc
   sparse_flash_mla: ascendc
+  hf32_linear: ascendc
+  einsum: eager
+  vision_flash_attention: ascendc
+  rope: ascendc
+  inplace_rope: triton
+  # Preserve q/o Triton rotation; AscendC partial rotation rounds coefficients to BF16.
+  partial_rope: triton
   mhc_pre_sinkhorn_premix: ascendc
   mhc_post: ascendc
 

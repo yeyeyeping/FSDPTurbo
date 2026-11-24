@@ -24,7 +24,6 @@ from fsdp_turbo.ops.npu.payload_quant import (
     fp8_payload_quant_supported_npu,
 )
 from fsdp_turbo.ops.npu.attn_res import attn_res_npu
-from fsdp_turbo.ops.npu.attention_projection import attention_output_projection_npu
 from fsdp_turbo.ops.npu.clipped_swiglu import clipped_swiglu_npu
 from fsdp_turbo.utils.log import log_warning_once
 
@@ -50,8 +49,6 @@ from fsdp_turbo.ops.npu.mx_quant import (
 )
 from fsdp_turbo.ops.npu.permute import permute_npu, unpermute_npu
 from fsdp_turbo.ops.npu.rms_norm import rms_norm_npu
-from fsdp_turbo.ops.npu.rope import inplace_rope_npu, partial_rope_npu, rope_npu
-from fsdp_turbo.ops.npu.partial_rotary import cann_partial_rotary
 from fsdp_turbo.ops.npu.fused_attention import npu_fusion_attention_npu
 from fsdp_turbo.ops.npu.glm_indexer import lightning_indexer_npu, indexer_kl_loss_npu
 from fsdp_turbo.ops.npu.selected_attention import selected_attention_npu
@@ -59,10 +56,7 @@ from fsdp_turbo.ops.npu.qsa import qsa_compress_block_keys_npu, qsa_selected_tok
 
 from fsdp_turbo.ops.npu.situ_glu import situ_glu_npu
 from fsdp_turbo.ops.npu.lightning_indexer import fused_lightning_indexer
-from fsdp_turbo.ops.npu.vision_flash_attention import fused_vision_flash_attention
-from fsdp_turbo.ops.npu.hf32_linear import hf32_linear_npu
 from fsdp_turbo.ops.npu.flash_attn import flash_attention_npu
-from fsdp_turbo.ops.npu.rotary_mul import rotary_mul_npu
 from fsdp_turbo.ops.npu.sparse_indexer_loss import sparse_indexer_gradient_npu
 
 _logger = logging.getLogger(__name__)
@@ -99,7 +93,6 @@ __all__ = [
     'indexer_kl_loss_npu',
     'selected_attention_npu',
     'sparse_indexer_gradient_npu',
-    'attention_output_projection_npu',
     'dequant_fp8_blockwise_npu',
     'dequant_int8_per_row_npu',
     'dynamic_block_quant_npu',
@@ -134,10 +127,6 @@ __all__ = [
     'unpermute_npu',
     'rms_norm_npu',
     'npu_fusion_attention_npu',
-    'inplace_rope_npu',
-    'rope_npu',
-    'partial_rope_npu',
-    'cann_partial_rotary',
     'qsa_selected_token_mask_npu',
     'qsa_compress_block_keys_npu',
     'hc_split_sinkhorn_npu',
@@ -148,9 +137,6 @@ __all__ = [
     'get_e8m0_dtype',
     'situ_glu_npu',
     'fused_lightning_indexer',
-    'fused_vision_flash_attention',
-    'hf32_linear_npu',
     'flash_attention_npu',
-    'rotary_mul_npu',
     'tilekernels_engram_gate_npu',
 ]

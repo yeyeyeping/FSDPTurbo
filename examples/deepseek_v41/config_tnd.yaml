@@ -16,12 +16,16 @@ model:
   # Use QuantLightningIndexer/QuantSparseLightningIndexer on Ascend950DT.
   # Ascend 910B/910C/910_93 candidate indexers are not supported yet.
   use_fused_lightning_indexer: false
-  # Use CANN FlashAttentionScore/FlashAttentionScoreGrad for vision attention.
-  use_fused_vision_flash_attn: false
 
 ops:
   compressor: eager
   sparse_flash_mla: ascendc
+  hf32_linear: ascendc
+  einsum: eager
+  vision_flash_attention: eager
+  rope: ascendc
+  inplace_rope: eager
+  partial_rope: eager
   mhc_pre_sinkhorn_premix: eager
   mhc_post: eager
 

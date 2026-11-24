@@ -19,7 +19,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from fsdp_turbo.ops.vision_flash_attention import fused_vision_flash_attention
+from fsdp_turbo.ops.vision_flash_attention import vision_flash_attention
 from fsdp_turbo.ops.rope import rope
 from fsdp_turbo.ops.rms_norm import rms_norm
 from .activation import packed_swiglu
@@ -74,7 +74,6 @@ class Attention(nn.Module):
         super().__init__()
         self.n_heads = args.vision_n_heads
         self.head_dim = args.vision_dim // args.vision_n_heads
-        self.use_fused_vision_flash_attn = args.use_fused_vision_flash_attn
         self.use_tnd_vision_flash_attn = args.use_tnd_vision_flash_attn
         self.wqkv = nn.Linear(args.vision_dim, 3 * args.vision_dim)
         self.wo = nn.Linear(args.vision_dim, args.vision_dim)
@@ -94,22 +93,12 @@ class Attention(nn.Module):
         k = apply_rotary(k, cos, sin)
 
         def attend(q_part, k_part, v_part):
-            if self.use_fused_vision_flash_attn:
-                return fused_vision_flash_attention(
-                    q_part.unsqueeze(0),
-                    k_part.unsqueeze(0),
-                    v_part.unsqueeze(0),
-                ).squeeze(0)
-            return F.scaled_dot_product_attention(
-                q_part.transpose(0, 1),
-                k_part.transpose(0, 1),
-                v_part.transpose(0, 1),
-            ).transpose(0, 1)
+            return vision_flash_attention(q_part, k_part, v_part)
 
         if self.use_tnd_vision_flash_attn:
             if sequence_ends is None:
                 sequence_ends = tuple(accumulate(sequence_lengths)) if sequence_lengths is not None else (n,)
-            o = fused_vision_flash_attention(q, k, v, sequence_ends=sequence_ends)
+            o = vision_flash_attention(q, k, v, sequence_ends=sequence_ends)
         elif sequence_lengths is None:
             o = attend(q, k, v)
         else:

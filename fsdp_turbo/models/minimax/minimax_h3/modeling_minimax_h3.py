@@ -34,7 +34,7 @@ from fsdp_turbo.distributed.context_parallel.ulysses.ulysses_attention import ul
 from fsdp_turbo.ops.flash_attn import flash_attention_forward
 from fsdp_turbo.ops.moe import swiglu
 from fsdp_turbo.ops.rms_norm import rms_norm
-from fsdp_turbo.ops.rotary_mul import rotary_mul
+from fsdp_turbo.ops.rope import rotary_mul
 
 from .constants import AUDIO_COND_NOISE_AUG, IMGVID_COND_NOISE_AUG
 from .flow_match import FlowMatchScheduler

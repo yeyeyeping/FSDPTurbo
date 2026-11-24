@@ -18,10 +18,9 @@ from functools import lru_cache
 import torch
 from torch import nn
 
-from fsdp_turbo.ops.attention_projection import attention_output_projection
+from fsdp_turbo.ops.einsum import einsum
 from fsdp_turbo.ops.sparse_flash_mla import indexed_sparse_attention
 from fsdp_turbo.ops.rope import partial_rope
-from fsdp_turbo.utils.device import IS_CANN_OPS_TRANSFORMER_AVAILABLE
 
 from fsdp_turbo.ops.sparse_indexer_loss import record_indexer_gradient
 
@@ -78,10 +77,6 @@ class Attention(nn.Module):
         self.o_lora_rank = args.o_lora_rank
         self.head_dim = args.head_dim
         self.rope_head_dim = args.rope_head_dim
-        self.use_triton_inplace_rope = args.use_triton_inplace_rope
-        # Only fuse when the operator is importable, so a config that enables it
-        # on a machine without cann_ops_transformer degrades to the reference path.
-        self.use_fused_partial_rotary = args.use_fused_partial_rotary and IS_CANN_OPS_TRANSFORMER_AVAILABLE
         self.nope_head_dim = args.head_dim - args.rope_head_dim
         self.n_groups = args.o_groups
         self.n_local_groups = self.n_groups
@@ -89,7 +84,6 @@ class Attention(nn.Module):
         self.compress_ratio = args.compress_ratios[layer_id]
         self.indexer_loss_coeff = args.indexer_loss_coeff
         self.use_fused_lightning_indexer_loss = args.use_fused_lightning_indexer_loss
-        self.use_deepgemm_wo_a = args.use_deepgemm_wo_a
         self.eps = args.norm_eps
 
         self.attn_sink = nn.Parameter(torch.empty(self.n_local_heads, dtype=torch.float32))
@@ -145,7 +139,7 @@ class Attention(nn.Module):
         bsz, seqlen, _ = x.size()
         win = self.window_size
         kv = self.kv_norm(self.wkv(x))
-        kv = apply_rotary_emb(kv, freqs_cis, use_triton_inplace_rope=self.use_triton_inplace_rope)
+        kv = apply_rotary_emb(kv, freqs_cis)
         if start_pos == 0:  # prefill: attend over this chunk, seeding the ring buffer for decode
             if not self.training:
                 if seqlen <= win:
@@ -223,7 +217,7 @@ class Attention(nn.Module):
                 )
             if self.indexer_loss_coeff and self.training:
                 latent = latent.clone()  # Index-key projection saved the unrotated input for backward.
-            latent = apply_rotary_emb(latent, freqs, use_triton_inplace_rope=self.use_triton_inplace_rope)
+            latent = apply_rotary_emb(latent, freqs)
             if self.training and start_pos == 0:
                 # Use the write itself: during a replay the slot holds the captured state, so
                 # re-reading it would return a different (previous-group) tensor.
@@ -236,7 +230,7 @@ class Attention(nn.Module):
         # pylint: disable-next=unsubscriptable-object
         return compress_kv[:bsz, :compress_len], idxs
 
-    def _rope_q_o(self, x: torch.Tensor, freqs_cis: torch.Tensor, inverse: bool = False):
+    def _rope_q_o(self, x: torch.Tensor, freqs_cis: torch.Tensor, inverse: bool = False) -> torch.Tensor:
         """RoPE for the large per-layer q/o tensors.
 
         These two calls dominate: at the V4.1-Flash shapes they carry 128 MiB of
@@ -244,9 +238,7 @@ class Attention(nn.Module):
         kernel. The operator locates the trailing rotary block itself, so the
         whole tensor is passed, exactly like the reference `apply_rotary_emb`.
         """
-        if self.use_fused_partial_rotary:
-            return partial_rope(x, freqs_cis.real, freqs_cis.imag, inverse=inverse)
-        return apply_rotary_emb(x, freqs_cis, inverse, use_triton_inplace_rope=self.use_triton_inplace_rope)
+        return partial_rope(x, freqs_cis.real, freqs_cis.imag, inverse=inverse)
 
     def forward(
         self,
@@ -345,6 +337,6 @@ class Attention(nn.Module):
         # Linear. convert.py dequantizes it to bf16; an fp8 grouped GEMM would halve the memory.
         o = o.view(bsz, seqlen, self.n_local_groups, -1)
         wo_a = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
-        o = attention_output_projection(o, wo_a, use_deepgemm=self.use_deepgemm_wo_a)
+        o = einsum("bsgd,grd->bsgr", o, wo_a)
         x = self.wo_b(o.flatten(2))
         return x

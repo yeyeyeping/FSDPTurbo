@@ -68,13 +68,6 @@ class ModelConfig:
     # npu_fusion_attention; 0 keeps the bit-exact eager path.
     npu_fused_attention: bool = True
     use_fused_clipped_swiglu: bool = False
-    # Use the triton in-place RoPE kernel (mindspeed_ops.api.triton.inplace_rope)
-    # over the trailing rotary block on NPU.
-    use_triton_inplace_rope: bool = False
-    use_deepgemm_wo_a: bool = False
-    use_fused_vision_flash_attn: bool = False
-    # Use CANN InplacePartialRotaryMul/Grad for the large per-layer q/o RoPE.
-    use_fused_partial_rotary: bool = False
     # Select the Engram gate backend; eager keeps the reference implementation.
     engram_gate_impl: Literal["eager", "pypto", "tilekernels"] = "eager"
     # DeepSeek-V4.1 head projection precision; cross entropy remains FP32.
@@ -712,12 +705,6 @@ class FSDPTurboConfig:
             raise ValueError("model.skip_weight_load must be a boolean.")
         if not isinstance(self.model.use_fused_clipped_swiglu, bool):
             raise ValueError("model.use_fused_clipped_swiglu must be a boolean.")
-        if not isinstance(self.model.use_triton_inplace_rope, bool):
-            raise ValueError("model.use_triton_inplace_rope must be a boolean.")
-        if not isinstance(self.model.use_deepgemm_wo_a, bool):
-            raise ValueError("model.use_deepgemm_wo_a must be a boolean.")
-        if not isinstance(self.model.use_fused_partial_rotary, bool):
-            raise ValueError("model.use_fused_partial_rotary must be a boolean.")
         if self.model.engram_gate_impl not in ("eager", "pypto", "tilekernels"):
             raise ValueError("model.engram_gate_impl must be 'eager', 'pypto' or 'tilekernels'.")
         if self.model.head_compute_dtype not in ("fp32", "bf16"):
@@ -1120,14 +1107,15 @@ class FSDPTurboConfig:
             if any(
                 (
                     self.ops.get("mhc_post") == "tilekernels",
-                    self.model.use_triton_inplace_rope,
-                    self.model.use_deepgemm_wo_a,
-                    self.model.use_fused_partial_rotary,
+                    self.ops.get("inplace_rope") != "eager",
+                    self.ops.get("einsum") != "eager",
+                    self.ops.get("partial_rope") != "eager",
                 )
             ):
                 raise ValueError(
-                    "DeepSeek-V4.1 BSND CP requires the tilekernels mhc_post backend, use_triton_inplace_rope, "
-                    "use_deepgemm_wo_a and use_fused_partial_rotary to be disabled."
+                    "DeepSeek-V4.1 BSND CP requires explicitly setting ops.inplace_rope='eager', "
+                    "ops.einsum='eager' and ops.partial_rope='eager'; "
+                    "omitted or null selections are not allowed. ops.mhc_post must not select 'tilekernels'."
                 )
 
         self._validate_kda_cp_config()
@@ -1886,6 +1874,18 @@ def load_config_from_yaml(yaml_path):
         raise ValueError(
             "model.use_fused_mhc and model.tilekernels have been removed; "
             "configure mhc_pre_sinkhorn_premix and mhc_post in top-level ops."
+        )
+    removed_ops = {
+        "use_triton_inplace_rope",
+        "use_deepgemm_wo_a",
+        "use_fused_vision_flash_attn",
+        "use_fused_partial_rotary",
+    }
+    if isinstance(model_raw, dict) and removed_ops & model_raw.keys():
+        raise ValueError(
+            f"Model operator options {sorted(removed_ops & model_raw.keys())} have been removed; "
+            "configure inplace_rope, partial_rope, einsum and vision_flash_attention "
+            "in top-level ops."
         )
     optimizer_raw = raw.pop("optimizer", None)
     data_raw = raw.pop("data", None)

@@ -19,8 +19,8 @@ import torch.nn.functional as F
 from fsdp_turbo.ops.registry import register_op
 
 
-@register_op("fused_vision_flash_attention", "cpu")
-def fused_vision_flash_attention_cpu(
+@register_op("vision_flash_attention", "eager")
+def vision_flash_attention(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
@@ -29,6 +29,12 @@ def fused_vision_flash_attention_cpu(
 ) -> torch.Tensor:
     """Evaluate each packed image separately with SDPA, preserving autograd."""
     if sequence_ends is None:
+        if query.ndim == 3:
+            return F.scaled_dot_product_attention(
+                query.transpose(0, 1),
+                key.transpose(0, 1),
+                value.transpose(0, 1),
+            ).transpose(0, 1)
         return F.scaled_dot_product_attention(
             query.transpose(1, 2),
             key.transpose(1, 2),

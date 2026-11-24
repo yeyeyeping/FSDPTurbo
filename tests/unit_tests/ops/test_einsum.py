@@ -1,9 +1,7 @@
-"""CPU contracts and explicitly enabled NPU tests for wo_a projection."""
+"""CPU contracts and explicitly enabled NPU tests for einsum."""
 
-import importlib.util
 import logging
 import os
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -11,8 +9,15 @@ import torch
 from torch.utils.checkpoint import checkpoint
 
 from fsdp_turbo.fsdp_turbo_config import DistributedConfig, FSDPTurboConfig, ModelConfig
-from fsdp_turbo.ops.attention_projection import attention_output_projection
-from fsdp_turbo.ops.registry import _OPERATOR_REGISTRY
+from fsdp_turbo.ops.einsum import einsum
+from fsdp_turbo.ops.einsum import einsum_deepgemm
+from fsdp_turbo.ops import registry
+
+
+@pytest.fixture(autouse=True)
+def isolate_backend_config(monkeypatch):
+    monkeypatch.setattr(registry, "_OPS_BACKEND_CONFIG", {})
+    monkeypatch.setattr(registry, "_CALLABLE_CACHE", {})
 
 
 class _CPUStorageWithNPUMetadata(torch.Tensor):
@@ -36,11 +41,12 @@ def test_reference_and_cpu_fallback_gradients(shape, use_deepgemm, monkeypatch):
     def unexpected_backend_import(name):
         pytest.fail(f'Reference execution must not import an optional backend: {name}')
 
-    monkeypatch.setattr('fsdp_turbo.ops.attention_projection.import_module', unexpected_backend_import)
+    monkeypatch.setattr(einsum_deepgemm, "import_module", unexpected_backend_import)
+    registry.set_ops_backend_config({"einsum": "deepgemm" if use_deepgemm else "eager"})
     inputs = torch.randn((*shape[:-1], shape[-1] * 2), dtype=torch.float64)[..., ::2].requires_grad_()
     weight = torch.randn(2, 4, 16, dtype=torch.float64)[..., ::2].requires_grad_()
     expected = torch.einsum('bsgd,grd->bsgr', inputs, weight)
-    actual = attention_output_projection(inputs, weight, use_deepgemm=use_deepgemm)
+    actual = einsum("bsgd,grd->bsgr", inputs, weight)
     grad_output = torch.randn(2, shape[1], 4, 2, dtype=torch.float64).transpose(-1, -2)
     torch.testing.assert_close(actual, expected)
     for actual_grad, expected_grad in zip(
@@ -50,36 +56,43 @@ def test_reference_and_cpu_fallback_gradients(shape, use_deepgemm, monkeypatch):
         torch.testing.assert_close(actual_grad, expected_grad)
 
 
-def test_invalid_contracts_and_boolean_config():
+def test_invalid_equations_and_backend_config():
     """
     Author: tichang
     Date: 2026-10-21
-    Description: Reject invalid dimensions, dtypes and nonboolean configuration.
+    Description: Reject invalid dimensions, dtypes and nonstring backend configuration.
     Remarks: No accelerator or external package required.
     """
-    with pytest.raises(ValueError, match='B,S,G,D'):
-        attention_output_projection(torch.randn(2, 3), torch.randn(2, 4, 3))
-    with pytest.raises(ValueError, match='same dtype'):
-        attention_output_projection(torch.randn(1, 2, 2, 8), torch.randn(2, 4, 8, dtype=torch.float64))
-    with pytest.raises(ValueError, match='use_deepgemm_wo_a must be a boolean'):
-        FSDPTurboConfig(model=ModelConfig(use_deepgemm_wo_a='true'))
-    assert ModelConfig().use_deepgemm_wo_a is False
+    with pytest.raises(RuntimeError):
+        einsum("ij,jk->ik", torch.randn(2, 3), torch.randn(4, 2))
+    with pytest.raises(RuntimeError):
+        einsum("bsgd,grd->bsgr", torch.randn(1, 2, 2, 8), torch.randn(2, 4, 8, dtype=torch.float64))
+    with pytest.raises(ValueError, match="ops.einsum"):
+        FSDPTurboConfig(ops={"einsum": True})
+
+
+def test_eager_supports_general_einsum_equations():
+    registry.set_ops_backend_config({"einsum": "eager"})
+    left = torch.randn(2, 3, 4, requires_grad=True)
+    right = torch.randn(4, 5, requires_grad=True)
+    torch.testing.assert_close(einsum("...i,ij->...j", left, right), torch.einsum("...i,ij->...j", left, right))
 
 
 @pytest.mark.parametrize(
-    "options,ops",
+    "ops",
     [
-        ({"use_deepgemm_wo_a": True}, {}),
-        ({"use_triton_inplace_rope": True}, {}),
-        ({"use_fused_partial_rotary": True}, {}),
-        ({}, {"mhc_post": "tilekernels"}),
+        {"einsum": "deepgemm"},
+        {"inplace_rope": "triton"},
+        {"partial_rope": "ascendc"},
+        {"mhc_post": "tilekernels"},
+        {"partial_rope": None},
     ],
 )
-def test_native_cp_rejects_unsupported_fused_options(options, ops):
+def test_native_cp_rejects_unsupported_fused_options(ops):
+    selections = dict.fromkeys(("inplace_rope", "partial_rope", "einsum"), "eager")
+    selections.update(ops)
     with pytest.raises(ValueError, match="DeepSeek-V4.1 BSND CP"):
-        FSDPTurboConfig(
-            model=ModelConfig(**options), ops=ops, distributed=DistributedConfig(kv_allgather_parallel_size=2)
-        )
+        FSDPTurboConfig(ops=selections, distributed=DistributedConfig(kv_allgather_parallel_size=2))
 
 
 def test_native_cp_allows_a5_fused_operators_together():
@@ -87,11 +100,18 @@ def test_native_cp_allows_a5_fused_operators_together():
         use_sparse_flash_attn=True,
         use_fused_lightning_indexer=True,
         use_fused_clipped_swiglu=True,
-        use_fused_vision_flash_attn=True,
     )
     FSDPTurboConfig(
         model=model,
-        ops={"compressor": "ascendc", "mhc_pre_sinkhorn_premix": "ascendc", "mhc_post": "ascendc"},
+        ops={
+            "compressor": "ascendc",
+            "mhc_pre_sinkhorn_premix": "ascendc",
+            "mhc_post": "ascendc",
+            "inplace_rope": "eager",
+            "partial_rope": "eager",
+            "einsum": "eager",
+            "vision_flash_attention": "ascendc",
+        },
         distributed=DistributedConfig(kv_allgather_parallel_size=2),
     )
 
@@ -100,25 +120,61 @@ def test_native_cp_allows_a5_fused_operators_together():
 def test_native_cp_allows_sparse_flash_attention_and_fused_indexer_independently(flash, indexer):
     distributed = DistributedConfig(kv_allgather_parallel_size=2)
     FSDPTurboConfig(
-        model=ModelConfig(use_sparse_flash_attn=flash, use_fused_lightning_indexer=indexer), distributed=distributed
+        model=ModelConfig(use_sparse_flash_attn=flash, use_fused_lightning_indexer=indexer),
+        distributed=distributed,
+        ops=dict.fromkeys(("inplace_rope", "partial_rope", "einsum"), "eager"),
     )
 
 
-@pytest.fixture(name='projection_backend')
-def load_projection_backend(monkeypatch):
-    """Load the NPU adapter in isolation and restore the registry after each test."""
-    source = Path(__file__).resolve().parents[3] / 'fsdp_turbo/ops/npu/attention_projection.py'
-    monkeypatch.setitem(
-        _OPERATOR_REGISTRY, 'attention_output_projection', dict(_OPERATOR_REGISTRY['attention_output_projection'])
-    )
-    spec = importlib.util.spec_from_file_location('wo_a_cpu_mock_backend', source)
-    backend = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(backend)
-    return backend
+@pytest.fixture(name="einsum_backend")
+def load_einsum_backend():
+    """Use the real lazy adapter without importing the legacy NPU package."""
+    loader = einsum_deepgemm._get_deepgemm
+    loader.cache_clear()
+    yield einsum_deepgemm
+    loader.cache_clear()
+
+
+def test_deepgemm_selection_supports_general_einsum(einsum_backend, monkeypatch):
+    def unexpected_backend_import(name):
+        pytest.fail(f"General einsum must not import an optional backend: {name}")
+
+    monkeypatch.setattr(einsum_backend, "import_module", unexpected_backend_import)
+    registry.set_ops_backend_config({"einsum": "deepgemm"})
+    left = torch.randn(2, 3, 4).as_subclass(_CPUStorageWithNPUMetadata)
+    right = torch.randn(4, 5).as_subclass(_CPUStorageWithNPUMetadata)
+    actual = einsum("...i,ij->...j", left, right)
+    expected = torch.einsum("...i,ij->...j", left, right)
+    torch.testing.assert_close(actual.as_subclass(torch.Tensor), expected.as_subclass(torch.Tensor))
+
+
+def test_einsum_mixed_dtypes_preserve_eager_and_cached_acceleration(einsum_backend, monkeypatch):
+    calls = []
+
+    def deepgemm_einsum(expression, left, right, output):
+        calls.append(left.dtype)
+        output.copy_(torch.einsum(expression, left, right))
+
+    monkeypatch.setattr(einsum_backend, "_get_deepgemm", lambda: SimpleNamespace(einsum=deepgemm_einsum))
+    registry.set_ops_backend_config({"einsum": "deepgemm"})
+    for current_dtype in (torch.bfloat16, torch.float32, torch.float16, torch.bfloat16):
+        inputs = torch.randn(1, 3, 2, 8, dtype=current_dtype).as_subclass(_CPUStorageWithNPUMetadata)
+        weight = torch.randn(2, 4, 8, dtype=current_dtype).as_subclass(_CPUStorageWithNPUMetadata)
+        inputs.requires_grad_()
+        weight.requires_grad_()
+        output = einsum("bsgd,grd->bsgr", inputs, weight)
+        expected = torch.einsum("bsgd,grd->bsgr", inputs, weight)
+        torch.testing.assert_close(output.as_subclass(torch.Tensor), expected.as_subclass(torch.Tensor))
+        for actual_grad, expected_grad in zip(
+            torch.autograd.grad(output.sum(), (inputs, weight)),
+            torch.autograd.grad(expected.sum(), (inputs, weight)),
+        ):
+            torch.testing.assert_close(actual_grad.as_subclass(torch.Tensor), expected_grad.as_subclass(torch.Tensor))
+    assert calls == [torch.bfloat16] * 6
 
 
 @pytest.mark.parametrize('rank', [0, 1])
-def test_missing_deepgemm_warns_once_and_falls_back(projection_backend, monkeypatch, caplog, rank):
+def test_missing_deepgemm_warns_once_and_falls_back(einsum_backend, monkeypatch, caplog, rank):
     """
     Author: tichang
     Date: 2026-10-29
@@ -132,17 +188,18 @@ def test_missing_deepgemm_warns_once_and_falls_back(projection_backend, monkeypa
         imports.append(name)
         raise ModuleNotFoundError(name, name=name)
 
-    monkeypatch.setattr(projection_backend, 'import_module', missing_dependency)
-    monkeypatch.setattr('fsdp_turbo.ops.attention_projection.import_module', lambda name: projection_backend)
+    monkeypatch.setattr(einsum_backend, "import_module", missing_dependency)
+    registry.set_ops_backend_config({"einsum": "deepgemm"})
     monkeypatch.setenv('RANK', str(rank))
-    caplog.set_level(logging.WARNING, logger=projection_backend.__name__)
+    caplog.set_level(logging.WARNING, logger=registry.__name__)
+    monkeypatch.setattr("fsdp_turbo.utils.log._warned_messages", set())
     inputs = torch.randn(1, 3, 2, 16, dtype=torch.bfloat16)[..., ::2]
     weight = torch.randn(2, 4, 16, dtype=torch.bfloat16)[..., ::2]
     reference_inputs, reference_weight = inputs.clone().requires_grad_(), weight.clone().requires_grad_()
     inputs = inputs.as_subclass(_CPUStorageWithNPUMetadata).detach().requires_grad_()
     weight = weight.as_subclass(_CPUStorageWithNPUMetadata).detach().requires_grad_()
     for _ in range(2):
-        actual = attention_output_projection(inputs, weight, use_deepgemm=True)
+        actual = einsum("bsgd,grd->bsgr", inputs, weight)
     expected = torch.einsum('bsgd,grd->bsgr', reference_inputs, reference_weight)
     grad_output = torch.randn(1, 3, 4, 2, dtype=torch.bfloat16).transpose(-1, -2)
     torch.testing.assert_close(actual.as_subclass(torch.Tensor), expected)
@@ -153,7 +210,7 @@ def test_missing_deepgemm_warns_once_and_falls_back(projection_backend, monkeypa
         torch.testing.assert_close(actual_grad.as_subclass(torch.Tensor), expected_grad)
     assert actual.as_subclass(torch.Tensor).device.type == 'cpu'
     assert imports == ['deep_gemm']
-    warnings = [record for record in caplog.records if 'falling back to torch.einsum' in record.message]
+    warnings = [record for record in caplog.records if "Configured ops.einsum" in record.message]
     assert len(warnings) == (1 if rank == 0 else 0)
 
 
@@ -165,25 +222,25 @@ def test_missing_deepgemm_warns_once_and_falls_back(projection_backend, monkeypa
         ImportError('incompatible binary'),
     ],
 )
-def test_broken_deepgemm_imports_are_not_hidden(projection_backend, monkeypatch, error):
+def test_unavailable_deepgemm_dependencies_preserve_cause(einsum_backend, monkeypatch, error):
     """
     Author: tichang
     Date: 2026-10-29
-    Description: Preserve errors inside an installed package instead of hiding them with fallback.
+    Description: Keep the original import failure as the unavailable-backend exception cause.
     Remarks: CPU-only import simulation; no accelerator required.
     """
 
     def broken_import(name):
         raise error
 
-    monkeypatch.setattr(projection_backend, 'import_module', broken_import)
-    with pytest.raises(type(error)) as raised:
-        projection_backend._get_deepgemm()
-    assert raised.value is error
+    monkeypatch.setattr(einsum_backend, "import_module", broken_import)
+    with pytest.raises(ModuleNotFoundError) as raised:
+        einsum_backend._get_deepgemm()
+    assert raised.value.__cause__ is error
 
 
 @pytest.mark.parametrize('failed_expression', ['bhr,hdr->bhd', 'bhd,hdr->bhr', 'bhd,bhr->hdr'])
-def test_backend_execution_errors_are_not_hidden(projection_backend, monkeypatch, failed_expression):
+def test_backend_execution_errors_are_not_hidden(einsum_backend, monkeypatch, failed_expression):
     """
     Author: tichang
     Date: 2026-10-29
@@ -191,7 +248,7 @@ def test_backend_execution_errors_are_not_hidden(projection_backend, monkeypatch
     Remarks: Simulated NPU metadata and CPU contractions; no accelerator required.
     """
 
-    def einsum(expression, left, right, output):
+    def deepgemm_einsum(expression, left, right, output):
         if expression == failed_expression:
             raise RuntimeError('backend execution failed')
         output.copy_(torch.einsum(expression, left, right))
@@ -199,40 +256,40 @@ def test_backend_execution_errors_are_not_hidden(projection_backend, monkeypatch
     def unexpected_fallback(*args):
         pytest.fail('Execution failures must not fall back')
 
-    monkeypatch.setattr(projection_backend, '_get_deepgemm', lambda: SimpleNamespace(einsum=einsum))
-    monkeypatch.setattr(projection_backend, 'attention_output_projection_cpu', unexpected_fallback)
-    monkeypatch.setattr('fsdp_turbo.ops.attention_projection.import_module', lambda name: projection_backend)
+    monkeypatch.setattr(einsum_backend, "_get_deepgemm", lambda: SimpleNamespace(einsum=deepgemm_einsum))
+    monkeypatch.setattr(einsum_backend, "_eager", unexpected_fallback)
+    registry.set_ops_backend_config({"einsum": "deepgemm"})
     inputs = torch.randn(1, 3, 2, 8, dtype=torch.bfloat16)
     weight = torch.randn(2, 4, 8, dtype=torch.bfloat16)
     inputs = inputs.as_subclass(_CPUStorageWithNPUMetadata).detach().requires_grad_()
     weight = weight.as_subclass(_CPUStorageWithNPUMetadata).detach().requires_grad_()
     with pytest.raises(RuntimeError, match='backend execution failed'):
-        output = attention_output_projection(inputs, weight, use_deepgemm=True)
+        output = einsum("bsgd,grd->bsgr", inputs, weight)
         torch.autograd.grad(output, (inputs, weight), torch.ones_like(output))
 
 
-def test_mocked_backend_recompute_and_two_updates(projection_backend, monkeypatch):
+def test_mocked_backend_recompute_and_two_updates(einsum_backend, monkeypatch):
     """
     Author: tichang
     Date: 2026-10-21
     Description: Check all contractions, strided dy, saved storage and recompute.
     Remarks: Load just the backend source; substitute CPU contractions for kernels.
     """
-    backend = projection_backend
+    backend = einsum_backend
     calls = []
 
-    def einsum(expression, left, right, output):
+    def deepgemm_einsum(expression, left, right, output):
         calls.append(expression)
         output.copy_(torch.einsum(expression, left, right))
 
-    monkeypatch.setattr(backend, '_get_deepgemm', lambda: SimpleNamespace(einsum=einsum))
+    monkeypatch.setattr(backend, "_get_deepgemm", lambda: SimpleNamespace(einsum=deepgemm_einsum))
     inputs = torch.randn(3, 2, 8, dtype=torch.float64, requires_grad=True)
     weight = torch.randn(2, 4, 8, dtype=torch.float64, requires_grad=True)
     reference_weight = weight.detach().clone().requires_grad_()
     first_output = None
     first_value = None
     for _ in range(2):
-        output = checkpoint(backend._DeepGemmAttentionProjection.apply, inputs, weight, use_reentrant=False)
+        output = checkpoint(backend._DeepGemmEinsum.apply, inputs, weight, use_reentrant=False)
         reference = torch.einsum('bhr,hdr->bhd', inputs, reference_weight)
         grad_output = torch.randn(3, 4, 2, dtype=torch.float64).transpose(1, 2)
         if first_output is None:
@@ -267,7 +324,10 @@ def test_real_npu_three_way_projection(record_property):
     inputs = (torch.randn(1, 128, 8, 4096, device=device) * 0.25).bfloat16().requires_grad_()
     weight = (torch.randn(8, 1024, 4096, device=device) * 0.02).bfloat16().requires_grad_()
     grad_output = (torch.randn(1, 128, 1024, 8, device=device) * 0.25).bfloat16().transpose(-1, -2)
-    outputs = [attention_output_projection(inputs, weight, use_deepgemm=flag) for flag in (False, True)]
+    outputs = []
+    for backend in ("eager", "deepgemm"):
+        registry.set_ops_backend_config({"einsum": backend})
+        outputs.append(einsum("bsgd,grd->bsgr", inputs, weight))
     gradients = [torch.autograd.grad(output, (inputs, weight), grad_output) for output in outputs]
     ref_inputs = inputs.detach().float().requires_grad_()
     ref_weight = weight.detach().float().requires_grad_()

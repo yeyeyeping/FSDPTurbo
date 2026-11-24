@@ -38,6 +38,10 @@ def test_load_config_from_yaml_preserves_ops_without_setting_dispatch(tmp_path, 
         ("model:\n  ops:\n    mhc_post: eager", "top-level YAML"),
         ("model:\n  use_fused_mhc: true", "have been removed"),
         ("model:\n  tilekernels:\n    tilekernels_mhc_post: true", "have been removed"),
+        ("model:\n  use_triton_inplace_rope: false", "have been removed"),
+        ("model:\n  use_fused_partial_rotary: false", "have been removed"),
+        ("model:\n  use_deepgemm_wo_a: false", "have been removed"),
+        ("model:\n  use_fused_vision_flash_attn: false", "have been removed"),
     ],
 )
 def test_load_config_from_yaml_rejects_invalid_and_removed_ops(tmp_path, content, message):

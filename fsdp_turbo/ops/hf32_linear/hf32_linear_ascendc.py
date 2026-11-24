@@ -30,7 +30,7 @@ def _hf32_matmul():
         mode = npu.CubeMathType.USE_HF32
         previous = matmul.cube_math_type
     except (ImportError, AttributeError) as error:
-        raise RuntimeError(
+        raise ModuleNotFoundError(
             "head_compute_dtype='hf32' requires torch_npu.npu.matmul.cube_math_type "
             "and torch_npu.npu.CubeMathType.USE_HF32."
         ) from error
@@ -71,12 +71,9 @@ class _HF32Linear(torch.autograd.Function):
         return grad_x, grad_weight
 
 
-@register_op("hf32_linear", "npu")
-def hf32_linear_npu(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+@register_op("hf32_linear", "ascendc", devices=("npu",))
+def hf32_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     """Project NPU inputs in HF32 with FP32 output and independent storage dtype."""
     if x.device.type != "npu" or weight.device.type != "npu":
         raise ValueError("head_compute_dtype='hf32' requires NPU tensors.")
     return _HF32Linear.apply(x.float(), weight.float())
-
-
-__all__ = ["hf32_linear_npu"]

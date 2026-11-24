@@ -24,10 +24,10 @@ import torch
 
 from fsdp_turbo.ops import legacy_registry
 from fsdp_turbo.ops.legacy_registry import _OPERATOR_REGISTRY, get_device_ops_module
-from fsdp_turbo.utils.log import log_warning_once
+from fsdp_turbo.utils.log import log_warning_once, print_rank
 
-Backend = Literal["ascendc", "tilelang", "tilekernels", "triton", "eager"]
-BACKEND_PRIORITY: tuple[Backend, ...] = ("ascendc", "tilelang", "tilekernels", "triton", "eager")
+Backend = Literal["ascendc", "tilelang", "tilekernels", "triton", "deepgemm", "eager"]
+BACKEND_PRIORITY: tuple[Backend, ...] = ("ascendc", "tilelang", "tilekernels", "triton", "deepgemm", "eager")
 # _BACKEND_REGISTRY Structure: op_name -> backend -> device_type -> callable.
 # Example: {op_name: {backend: {device_type: impl_func, "*": portable_func}}}.
 # "*" denotes a device-independent implementation.
@@ -47,7 +47,7 @@ def register_op(
     Args:
         op_name: Name of the operator (e.g., 'my_op').
         backend: Implementation backend: 'ascendc', 'tilelang', 'tilekernels',
-            'triton' or 'eager'. Legacy 'cpu', 'npu' and 'cuda' registrations
+            'triton', 'deepgemm' or 'eager'. Legacy 'cpu', 'npu' and 'cuda' registrations
             are forwarded to the separate device registry.
         devices: Supported device types (e.g., ('npu',) or ('cuda',)).
             If None, the implementation is device-independent. Device types
@@ -201,8 +201,8 @@ def _dispatch_with_fallback(
         except ModuleNotFoundError as error:
             last_error = error
         if backend == selected:
-            log_warning_once(
-                _logger,
+            print_rank(
+                partial(log_warning_once, _logger),
                 f"Configured ops.{op_name}={selected!r} is unavailable: {last_error} "
                 f"Falling back in priority order {BACKEND_PRIORITY}.",
             )

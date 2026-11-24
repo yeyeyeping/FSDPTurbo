@@ -18,8 +18,17 @@ import torch
 from fsdp_turbo.ops.registry import register_op
 
 
-@register_op("rope", "cpu")
-def rope_torch(x, cos, sin, *, interleaved=False, inverse=False):
+@register_op("rope", "eager")
+def rope(
+    x: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    *,
+    interleaved: bool = False,
+    inverse: bool = False,
+    inplace: bool = False,
+) -> torch.Tensor:
+    """Rotate in FP32 and retain the input dtype and optional storage alias."""
     value = x.float()
     cos, sin = cos.float(), sin.float()
     if inverse:
@@ -34,11 +43,12 @@ def rope_torch(x, cos, sin, *, interleaved=False, inverse=False):
         output = torch.stack((real, imag), dim=-1).flatten(-2)
     else:
         output = torch.cat((real, imag), dim=-1)
-    return output.to(x.dtype)
+    result = output.to(x.dtype)
+    return x.copy_(result) if inplace else result
 
 
-@register_op("inplace_rope", "cpu")
-def inplace_rope_cpu(
+@register_op("inplace_rope", "eager")
+def inplace_rope(
     x: torch.Tensor,
     cos: torch.Tensor,
     sin: torch.Tensor,
@@ -51,11 +61,11 @@ def inplace_rope_cpu(
     rotary_dim = 2 * cos.shape[-1]
     rope_x = x[..., -rotary_dim:]
     if cos.ndim == 2:
-        # rope_torch expects the broadcast shape produced by the `rope` wrapper.
+        # Normalize sequence coefficients for batch/head broadcasting.
         coeff_shape = (1, cos.shape[0], *([1] if rope_x.ndim == 4 else []), cos.shape[-1])
         cos = cos.reshape(coeff_shape)
         sin = sin.reshape(coeff_shape)
-    rotated = rope_torch(rope_x, cos, sin, interleaved=interleaved, inverse=inverse)
+    rotated = rope(rope_x, cos, sin, interleaved=interleaved, inverse=inverse)
     if inplace:
         x[..., -rotary_dim:] = rotated
         return x
@@ -64,8 +74,8 @@ def inplace_rope_cpu(
     return out
 
 
-@register_op("partial_rope", "cpu")
-def partial_rope_cpu(
+@register_op("partial_rope", "eager")
+def partial_rope(
     x: torch.Tensor,
     cos: torch.Tensor,
     sin: torch.Tensor,
@@ -73,4 +83,12 @@ def partial_rope_cpu(
     inverse: bool = False,
 ) -> torch.Tensor:
     """Device-agnostic fallback for ``partial_rope``; the reference semantics."""
-    return inplace_rope_cpu(x, cos, sin, interleaved=True, inverse=inverse, inplace=True)
+    return inplace_rope(x, cos, sin, interleaved=True, inverse=inverse, inplace=True)
+
+
+@register_op("rotary_mul", "eager")
+def rotary_mul(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    """Apply half rotation with full-width coefficients in the operand dtype."""
+    left = x[..., : x.shape[-1] // 2]
+    right = x[..., x.shape[-1] // 2 :]
+    return (x * cos) + (torch.cat((-right, left), dim=-1) * sin)

@@ -17,9 +17,10 @@
 import torch
 
 from fsdp_turbo.ops.registry import dispatch_op
+from . import vision_flash_attention_ascendc, vision_flash_attention_eager  # noqa: F401
 
 
-def fused_vision_flash_attention(
+def vision_flash_attention(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
@@ -28,15 +29,16 @@ def fused_vision_flash_attention(
 ) -> torch.Tensor:
     """Full bidirectional attention, isolated per image.
 
-    Without ``sequence_ends``, inputs have shape [1,S,N,D] (BSND).
+    Without ``sequence_ends``, inputs have shape [1,S,N,D] (BSND) or [S,N,D].
+    Unbatched inputs retain the model's original three-dimensional SDPA call.
     Otherwise inputs are [T,N,D] (TND); ends are cumulative image token
     counts, without a leading zero. NPU uses one fused call for all images.
     """
     if query.shape != key.shape or query.shape != value.shape:
         raise ValueError("Vision attention requires identical Q/K/V shapes")
     if sequence_ends is None:
-        if query.ndim != 4 or query.shape[0] != 1:
-            raise ValueError("Vision BSND attention expects [1,S,N,D] inputs")
+        if query.ndim != 3 and (query.ndim != 4 or query.shape[0] != 1):
+            raise ValueError("Vision single-image attention expects [S,N,D] or [1,S,N,D] inputs")
     elif (
         query.ndim != 3
         or not sequence_ends
@@ -45,13 +47,9 @@ def fused_vision_flash_attention(
     ):
         raise ValueError("Vision TND attention requires increasing image ends covering all tokens")
     return dispatch_op(
-        "fused_vision_flash_attention",
+        "vision_flash_attention",
         query,
         key,
         value,
         sequence_ends=sequence_ends,
-        device_type=query.device.type,
     )
-
-
-__all__ = ["fused_vision_flash_attention"]

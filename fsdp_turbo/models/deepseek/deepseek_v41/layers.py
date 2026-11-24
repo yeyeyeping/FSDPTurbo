@@ -129,12 +129,11 @@ def apply_rotary_emb(
     x: torch.Tensor,
     freqs_cis: torch.Tensor,
     inverse: bool = False,
-    *,
-    use_triton_inplace_rope: bool = False,
 ) -> torch.Tensor:
     """Rotate the trailing rotary block of `x` in place. Accepts [b, s, d] and [b, s, h, d];
     `inverse` conjugates the rotation, which is how the attention output gets the query's rotation
-    removed again so the cache can stay in one shared rotated form.
+    removed again so the cache can stay in one shared rotated form. Callers must
+    consume the returned tensor to retain the selected backend's autograd edge.
     """
     return inplace_rope(
         x,
@@ -143,7 +142,6 @@ def apply_rotary_emb(
         interleaved=True,
         inverse=inverse,
         inplace=True,
-        device_type="cpu" if not use_triton_inplace_rope else x.device.type,
     )
 
 

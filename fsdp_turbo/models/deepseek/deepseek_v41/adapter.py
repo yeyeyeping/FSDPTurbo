@@ -483,11 +483,7 @@ def build_deepseek_v41_model(
     indexer_loss_coeff: float = 0.0,
     ops: dict[str, Backend | None] | None = None,
     use_fused_clipped_swiglu: bool = False,
-    use_triton_inplace_rope: bool = False,
-    use_deepgemm_wo_a: bool = False,
-    use_fused_vision_flash_attn: bool = False,
     use_tnd_vision_flash_attn: bool = False,
-    use_fused_partial_rotary: bool = False,
     engram_gate_impl: Literal["eager", "pypto", "tilekernels"] = "eager",
     head_compute_dtype: Literal["fp32", "bf16"] = "fp32",
     chunk_loss: bool = False,
@@ -499,12 +495,13 @@ def build_deepseek_v41_model(
     Host Engram tables start on meta storage. FSDPTurbo later shards and
     initializes them without allocating their full storage. chunk_loss enables
     the public chunk-loss head, using this adapter's loss_function.
-    ``use_deepgemm_wo_a`` selects the optional BF16 NPU output projection;
-    its DeepGEMM dependency is loaded on the first projection call.
+    ``ops.einsum`` selects the optional BF16 DeepGEMM
+    backend; its dependency is loaded on the first projection call.
     ``use_tnd_vision_flash_attn`` packs isolated images into one fused call.
     ``engram_gate_impl`` selects reference, PyPTO-Pro or TileKernels gating.
     ``ops`` selects implementation backends per operator. None preserves
-    model_args.ops; an empty dict selects backends by default priority.
+    model_args.ops. Missing/None partial_rope selects eager to retain FP32
+    coefficients; other missing/None entries use default backend priority.
     """
     if model_args is None:
         model_args = build_deepseek_v41_model_args(config_path=config_path, model_name_or_path=model_name_or_path)
@@ -524,11 +521,7 @@ def build_deepseek_v41_model(
         indexer_loss_coeff=indexer_loss_coeff,
         ops=dict(selected_ops),
         use_fused_clipped_swiglu=use_fused_clipped_swiglu,
-        use_triton_inplace_rope=use_triton_inplace_rope,
-        use_deepgemm_wo_a=use_deepgemm_wo_a,
-        use_fused_vision_flash_attn=use_fused_vision_flash_attn,
         use_tnd_vision_flash_attn=use_tnd_vision_flash_attn,
-        use_fused_partial_rotary=use_fused_partial_rotary,
         engram_gate_impl=engram_gate_impl,
     )
     return _build_deepseek_v41_model(

@@ -20,7 +20,6 @@ from fsdp_turbo.ops.cpu.payload_quant import (
     fp8_payload_quant_supported_cpu,
 )
 from fsdp_turbo.ops.cpu.attn_res import attn_res_cpu
-from fsdp_turbo.ops.cpu.attention_projection import attention_output_projection_cpu
 from fsdp_turbo.ops.cpu.clipped_swiglu import clipped_swiglu_cpu
 from fsdp_turbo.ops.cpu.causal_conv1d import causal_conv1d_cpu, causal_conv1d_update_cpu
 from fsdp_turbo.ops.cpu.gdn import chunk_gdn_cpu, recurrent_gdn_cpu
@@ -49,24 +48,19 @@ from fsdp_turbo.ops.cpu.mx_quant import (
 from fsdp_turbo.ops.cpu.permute import permute_cpu, unpermute_cpu
 from fsdp_turbo.ops.cpu.qsa import qsa_compress_block_keys_cpu, qsa_reference_mask, qsa_selected_token_mask_cpu
 from fsdp_turbo.ops.cpu.rms_norm import rms_norm_cpu
-from fsdp_turbo.ops.cpu.rope import rope_torch
 from fsdp_turbo.ops.cpu.sinkhorn import hc_split_sinkhorn_cpu
 from fsdp_turbo.ops.cpu.situ_glu import situ_glu_cpu
 from fsdp_turbo.ops.cpu.flash_attn import flash_attention_cpu
-from fsdp_turbo.ops.cpu.rotary_mul import rotary_mul_cpu
 from fsdp_turbo.ops.cpu.tilekernels_engram import tilekernels_engram_gate_cpu
 
 from fsdp_turbo.ops.cpu.sparse_indexer_loss import sparse_indexer_gradient_torch
 
-from fsdp_turbo.ops.cpu.vision_flash_attention import fused_vision_flash_attention_cpu
 
 __all__ = [
     'lightning_indexer_cpu',
     'indexer_kl_loss_cpu',
     'selected_attention_cpu',
-    'fused_vision_flash_attention_cpu',
     'sparse_indexer_gradient_torch',
-    'attention_output_projection_cpu',
     'dequant_fp8_blockwise_cpu',
     'dequant_int8_per_row_cpu',
     'dynamic_block_quant_cpu',
@@ -105,11 +99,9 @@ __all__ = [
     'qsa_selected_token_mask_cpu',
     'qsa_compress_block_keys_cpu',
     'rms_norm_cpu',
-    'rope_torch',
     'hc_split_sinkhorn_cpu',
     'mx_to_block_mx_quant_cpu',
     'situ_glu_cpu',
     'flash_attention_cpu',
-    'rotary_mul_cpu',
     'tilekernels_engram_gate_cpu',
 ]

@@ -158,3 +158,15 @@ def test_block_mhc_post_preserves_arguments_and_parameter_ownership(layers_modul
     assert layers.Block.hc_post(block, *inputs) is implementation.return_value
     implementation.assert_called_once_with(*inputs)
     assert block.mhc_post.state_dict() == {}
+
+
+@pytest.mark.parametrize(
+    "selections,expected",
+    [({}, "eager"), ({"partial_rope": None}, "eager"), ({"partial_rope": "triton"}, "triton")],
+)
+def test_model_args_preserves_partial_rope_default_and_copies_selections(selections, expected):
+    original = selections.copy()
+    args = ModelArgs(ops=selections)
+    assert args.ops == {**selections, "partial_rope": expected}
+    assert args.ops is not selections
+    assert selections == original
