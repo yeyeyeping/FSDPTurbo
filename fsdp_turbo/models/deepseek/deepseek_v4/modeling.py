@@ -57,7 +57,7 @@ from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
     DeepseekV4ForCausalLM as HFDeepseekV4ForCausalLM,
     DeepseekV4Model as HFDeepseekV4Model,
     DeepseekV4SparseMoeBlock as HFDeepseekV4SparseMoeBlock,
-    apply_rotary_pos_emb,
+    apply_rotary_pos_emb as _stock_apply_rotary_pos_emb,
     eager_attention_forward,
 )
 
@@ -70,6 +70,7 @@ from fsdp_turbo.distributed.expert_parallel.utils import (
     fixed_router_for_debug,
     normalize_expert_args,
 )
+from fsdp_turbo.ops.rope import rope
 from fsdp_turbo.ops.moe import grouped_matmul
 from fsdp_turbo.ops.lightning_indexer_v2 import lightning_indexer_v2
 from fsdp_turbo.ops.rms_norm import rms_norm
@@ -81,6 +82,28 @@ from .mtp import MTPLossAutoScaler, MultiTokenPredictionBlock, MTPCausalLMOutput
 from fsdp_turbo.ops.sparse_flash_mla import indexed_sparse_attention
 from fsdp_turbo.utils.env import sparse_flash_mla_validation_enabled
 from .context_parallel import deepseek_v4_cp_attention_forward
+
+
+def apply_rotary_pos_emb(
+    x: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> torch.Tensor:
+    """Use the existing NPU RoPE op, retaining stock RoPE on other devices.
+
+    Coefficients are [B,S,R/2]. The input and its leading non-rotary channels
+    remain unchanged; negating sin applies the attention output rotation.
+    """
+    if x.device.type != "npu":
+        return _stock_apply_rotary_pos_emb(x, cos, sin)
+    rotary_dim = 2 * cos.shape[-1]
+    rotated = rope(
+        x[..., -rotary_dim:].transpose(1, 2),
+        cos.unsqueeze(2),
+        sin.unsqueeze(2),
+        interleaved=True,
+    ).transpose(1, 2)
+    return torch.cat((x[..., :-rotary_dim], rotated), dim=-1)
 
 
 @dataclass

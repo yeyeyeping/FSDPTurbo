@@ -67,9 +67,10 @@ def deepseek_v4_cp_attention_forward(
     kwargs: dict[str, object],
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Compute DeepSeek-V4 attention using CP-prepared global compressor inputs."""
+    from .modeling import apply_rotary_pos_emb
+
     from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
     from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
-        apply_rotary_pos_emb,
         eager_attention_forward,
     )
 
