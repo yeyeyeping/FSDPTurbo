@@ -127,41 +127,9 @@ def lightning_indexer_score(
     return dispatch_op("lightning_indexer_score", q, pool_keys, weights, valid_candidates, scale)
 
 
-@torch.no_grad()
-def lightning_indexer_compressed_topk(
-    query: torch.Tensor,
-    compressed_kv: torch.Tensor,
-    weights: torch.Tensor,
-    *,
-    topk: int,
-    compress_ratio: int,
-    layout: str = "BSND",
-) -> torch.Tensor:
-    """Select full-sequence compressed keys using the original BSND contract.
-
-    Q[B,S,H,D], KV[B,K,D], W[B,S,H] produce int32[B,S,topk], padded
-    with -1. Layout is passed to native metadata and computation. Other
-    layouts are not implemented by this wrapper. Selection has no gradient.
-    """
-    if layout != "BSND":
-        raise NotImplementedError("Compressed-key selection currently implements only BSND")
-    if topk < 0 or compress_ratio < 1:
-        raise ValueError("topk must be non-negative and compress_ratio positive")
-    return dispatch_op(
-        "lightning_indexer_compressed_topk",
-        query,
-        compressed_kv,
-        weights,
-        topk,
-        compress_ratio=compress_ratio,
-        layout=layout,
-    )
-
-
 __all__ = [
     'fused_lightning_indexer',
     'lightning_indexer_topk',
     'lightning_indexer_kl_loss',
     'lightning_indexer_score',
-    'lightning_indexer_compressed_topk',
 ]

@@ -23,6 +23,7 @@ import fsdp_turbo.ops.cpu
 from fsdp_turbo.ops import (
     block_sparse_attention,
     compressor,
+    lightning_indexer_v2,
     einsum,
     hf32_linear,
     lightning_indexer,
@@ -61,6 +62,7 @@ __all__ = [
     '_OPERATOR_REGISTRY',
     'block_sparse_attention',
     'compressor',
+    'lightning_indexer_v2',
     'lightning_indexer',
     'sparse_flash_attention',
     'sparse_flash_mla',

@@ -6,7 +6,6 @@ from .lightning_indexer import (
     lightning_indexer_topk,
     lightning_indexer_kl_loss,
     lightning_indexer_score,
-    lightning_indexer_compressed_topk,
 )
 
 __all__ = [
@@ -14,5 +13,4 @@ __all__ = [
     'lightning_indexer_topk',
     'lightning_indexer_kl_loss',
     'lightning_indexer_score',
-    'lightning_indexer_compressed_topk',
 ]

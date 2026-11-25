@@ -71,7 +71,7 @@ from fsdp_turbo.distributed.expert_parallel.utils import (
     normalize_expert_args,
 )
 from fsdp_turbo.ops.moe import grouped_matmul
-from fsdp_turbo.ops.lightning_indexer import lightning_indexer_compressed_topk
+from fsdp_turbo.ops.lightning_indexer_v2 import lightning_indexer_v2
 from fsdp_turbo.ops.rms_norm import rms_norm
 from fsdp_turbo.ops.indexer_kl_metric import indexer_kl_metric
 from fsdp_turbo.ops.sparse_flash_mla import sparse_flash_mla, sparse_flash_mla_backward
@@ -338,7 +338,7 @@ class DeepseekV4Indexer(HFDeepseekV4Indexer):
         if fused and topk:
             # Selection remains detached; fused attention backward supplies KL gradients.
             with torch.no_grad():
-                indices = lightning_indexer_compressed_topk(
+                indices = lightning_indexer_v2(
                     query,
                     compressed,
                     weights,
