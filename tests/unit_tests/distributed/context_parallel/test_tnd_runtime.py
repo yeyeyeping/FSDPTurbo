@@ -60,16 +60,37 @@ def test_geometry_covers_the_stream_for_every_layout(name):
                 assert hi >= q_hi
 
 
-def test_tnd_cp_rejects_attention_recompute():
-    """packed-TND shares one KV-source state slot per compression ratio.
-
-    A replay would read the state a later source layer overwrote, so the
-    combination is rejected at config time instead of producing wrong gradients.
-    """
+@pytest.mark.parametrize("chunk_loss", [False, True])
+def test_tnd_cp_accepts_explicit_state_recompute(chunk_loss):
+    """TND checkpoints retain each layer's cross-layer state explicitly."""
     from fsdp_turbo.fsdp_turbo_config import DataConfig, FSDPTurboConfig, MemoryConfig
 
-    with pytest.raises(ValueError, match="memory.recompute"):
-        FSDPTurboConfig(data=DataConfig(sfa_layout="TND"), memory=MemoryConfig(recompute=True))
+    config = FSDPTurboConfig(
+        data=DataConfig(sfa_layout="TND"),
+        memory=MemoryConfig(
+            chunk_loss=chunk_loss,
+            recompute=True,
+            recompute_plan={"apply_modules": ["model.layers.{*}"], "flatten_inputs": True, "early_stop": False},
+        ),
+    )
+    assert config.distributed.cp_plan.tnd_enabled
+    assert config.memory.recompute_plan.flatten_inputs
+    assert not config.memory.recompute_plan.early_stop
+
+
+@pytest.mark.parametrize(
+    "plan",
+    [
+        ["model.layers.{*}"],
+        {"apply_modules": ["model.layers.{*}"], "flatten_inputs": False, "early_stop": False},
+        {"apply_modules": ["model.layers.{*}"], "flatten_inputs": True, "early_stop": True},
+    ],
+)
+def test_tnd_cp_rejects_incomplete_replay_plans(plan):
+    from fsdp_turbo.fsdp_turbo_config import DataConfig, FSDPTurboConfig, MemoryConfig
+
+    with pytest.raises(ValueError, match="TND recompute requires flatten_inputs=true and early_stop=false"):
+        FSDPTurboConfig(data=DataConfig(sfa_layout="TND"), memory=MemoryConfig(recompute=True, recompute_plan=plan))
 
 
 def test_tnd_cp_accepts_chunk_loss():

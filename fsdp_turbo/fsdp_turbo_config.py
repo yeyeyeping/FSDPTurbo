@@ -951,12 +951,10 @@ class FSDPTurboConfig:
             )
         if plan.kv_allgather_function_patches:
             raise ValueError("packed-TND CP is native; it cannot be combined with KV-AllGather function patches.")
-        if self.memory.recompute:
-            # Replay would read a state slot that later source layers already overwrote.
-            raise ValueError(
-                "packed-TND CP does not support memory.recompute: a replay reads the KV source "
-                "state that later source layers have already overwritten. Set memory.recompute=false."
-            )
+        if self.memory.recompute and self.memory.recompute_plan:
+            replay = self.memory.recompute_plan
+            if not isinstance(replay, RecomputePlanConfig) or replay.early_stop or not replay.flatten_inputs:
+                raise ValueError("TND recompute requires flatten_inputs=true and early_stop=false.")
 
     def validate_cp_config(self) -> None:
         """Validate native CP or normalize function patches and parallel constraints."""

@@ -450,8 +450,8 @@ class Block(nn.Module):
         image_mask: [b, s] bool, True inside image spans (selects the VL routing bias).
         attn_args: Additional tensor inputs consumed by specialized attention subclasses.
         cp_group: Explicit KV-AllGather group for this block's attention, or None.
-        cp_state: CP tensors from the preceding layer; returned alongside hidden
-            states so activation checkpointing retains the correct dependencies.
+        cp_state: BSND CP or packed-TND tensors from the preceding layer, returned
+            as a fresh state so checkpoint replay cannot observe later KV sources.
         """
         # Run inside Block.forward so its FSDP pre-hook has materialized the
         # small Engram projection/gates. The embedding itself stays sharded.
@@ -469,9 +469,10 @@ class Block(nn.Module):
             attention_mask=attention_mask,
             sfa_layout=sfa_layout,
             cu_seqlens=cu_seqlens,
-            **({"cp_group": cp_group, "cp_state": cp_state} if cp_group is not None else {}),
+            **({"cp_group": cp_group} if cp_group is not None else {}),
+            **({"cp_state": cp_state} if cp_state is not None else {}),
         )
-        if cp_group is not None:
+        if cp_group is not None or cp_state is not None:
             x, cp_state = x
         x = self.hc_post(x, residual, attn_post, attn_comb)
 
@@ -486,7 +487,7 @@ class Block(nn.Module):
             shared_expert_chunk_size=self.shared_expert_chunk_size if cp_group is not None else 0,
         )
         x = self.hc_post(x, residual, ffn_post, ffn_comb)
-        return (x, ffn_pre, cp_state) if cp_group is not None else (x, ffn_pre)
+        return (x, ffn_pre, cp_state) if cp_state is not None else (x, ffn_pre)
 
 
 def make_identity_pre_mix(x: torch.Tensor, hc_mult: int) -> torch.Tensor:

@@ -36,7 +36,7 @@ GLM-5.2的原生KV-AllGather在模型内完成label对齐，允许与`memory.chu
 
 DeepSeek-V4.1的原生KV-AllGather CP支持`enable_chunk_loss: true`，并以`chunk_loss_size`控制每次输出头投影的token数。它通过输出头回调复用`cp_chunk_lm_loss`的标签移位、CP切分和全局归一化，同时保留DeepSeek输出头的计算精度设置。这样既保留跨rank边界的下一个token目标，也避免物化完整本地序列的logits。用法见[上下文并行](./context_parallel.md)。
 
-DeepSeek-V4.1的packed-TND CP也支持`memory.chunk_loss: true`。完整labels先全局移位并屏蔽文档边界，再按runtime切点取本地目标；分母使用整条打包流的有效目标数，CP汇总loss并补偿FSDP梯度平均。支持不等长shard和全忽略标签，后者返回零loss及零梯度。padding标签须由上游数据处理设为`-100`。输出采用Transformers的`ModelOutput`，使FSDP能够识别loss并安装反向钩子。packed-TND与`memory.recompute`仍互斥。
+DeepSeek-V4.1的packed-TND CP也支持`memory.chunk_loss: true`。完整labels先全局移位并屏蔽文档边界，再按runtime切点取本地目标；分母使用整条打包流的有效目标数，CP汇总loss并补偿FSDP梯度平均。支持不等长shard和全忽略标签，后者返回零loss及零梯度。padding标签须由上游数据处理设为`-100`。输出采用Transformers的`ModelOutput`，使FSDP能够识别loss并安装反向钩子。可与Block级重计算同时启用，须设置`flatten_inputs: true`、`early_stop: false`，且重计算范围不能包含head或根模块；详见[激活重计算](recompute.md)。
 
 BSND与TND共用`cp_chunk_lm_loss`完成分块计算、CP归约和全局归一化。TND通过可选参数`local_shift_labels`传入已移位、已屏蔽文档边界且已按runtime切分的本地标签，形状须与`hidden_states.shape[:-1]`一致；该参数优先于`labels`，函数不再对其移位、补齐或切分。TND同时通过`num_items_in_batch`传入全局有效目标数。未提供`local_shift_labels`时，函数保持原有的完整标签移位及等长CP切分行为。
 

@@ -248,6 +248,8 @@ class Transformer(nn.Module):
         main_hiddens = []
         collected_hidden_states = [h] if output_hidden_states else None
         cp_state = ContextParallelAttentionState() if cp_group is not None else None
+        if getattr(self, "cp_runtime", None) is not None:
+            cp_state = ContextParallelAttentionState(tnd_documents={})
 
         for layer_id, layer in enumerate(self.layers):
             engram_hash_ids = (
@@ -271,9 +273,9 @@ class Transformer(nn.Module):
                 engram_hash_ids=engram_hash_ids,
                 engram_mask=engram_mask,
                 cp_group=cp_group,
-                **({"cp_state": cp_state} if cp_group is not None else {}),
+                **({"cp_state": cp_state} if cp_state is not None else {}),
             )
-            if cp_group is not None:
+            if cp_state is not None:
                 h, pre_mix, cp_state = layer_output
             else:
                 h, pre_mix = layer_output

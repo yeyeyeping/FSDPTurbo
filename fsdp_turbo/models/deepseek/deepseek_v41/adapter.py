@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import math
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -69,7 +70,10 @@ def _shared_attn_replay_isolation(module):
     back on exit so earlier layers' backward keeps consuming the tensors it saved. Capturing only
     at that point is also why the state cannot come from the end of the forward: with several
     ``kv_source_layers`` groups the slots then belong to the last group.
+    TND blocks pass cross-layer state explicitly and bypass these slots.
     """
+    if module is not None and any(getattr(child, "cp_runtime", None) is not None for child in module.modules()):
+        return nullcontext()
     runtime = reference_model.shared_attn
     return runtime.replay_window(runtime.snapshot())
 

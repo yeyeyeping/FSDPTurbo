@@ -316,7 +316,7 @@ memory:
 
 `chunk_loss_size`是本卡每块的token数，须为正整数。有`labels`时，输出头分块计算词表投影和FP32交叉熵，返回`loss`和`logits=None`。没有`labels`时仍返回完整logits。投影支持FP32、BF16和HF32，HF32需要配套的Ascend环境。
 
-BSND CP先在完整序列上移位标签，再切给各rank，保留跨卡边界的预测目标。CP组汇总各卡的loss之和，按全局有效目标数取平均，忽略padding和`-100`。packed-TND CP同样支持`memory.chunk_loss`：在完整打包流上移位并屏蔽文档边界，再按runtime切点分块计算，支持不等长shard和全忽略标签。padding标签须由上游数据处理设为`-100`。packed-TND仍须关闭`memory.recompute`。
+BSND CP先在完整序列上移位标签，再切给各rank，保留跨卡边界的预测目标。CP组汇总各卡的loss之和，按全局有效目标数取平均，忽略padding和`-100`。packed-TND CP同样支持`memory.chunk_loss`：在完整打包流上移位并屏蔽文档边界，再按runtime切点分块计算，支持不等长shard和全忽略标签。padding标签须由上游数据处理设为`-100`。可同时启用Block级`memory.recompute`，须设置`flatten_inputs: true`、`early_stop: false`，且重计算范围不能包含head或根模块。
 
 Recompute 与 activation swap 的 plan 可继续匹配 decoder 层，但不能覆盖
 `model.head` 或根模块（包括匹配它们的通配符）。分块求导使用的 `torch.func`

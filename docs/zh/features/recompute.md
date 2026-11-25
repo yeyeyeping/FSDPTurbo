@@ -23,7 +23,7 @@ memory:
 | `distributed.ep_plan.reuse_dispatch_splits` | MoE a2a同步点缓存开关，默认`false`；详见[MoE a2a同步点缓存](#moe-a2a同步点缓存) |
 | `distributed.ep_plan.dispatch_split_cache_cap` | 缓存栈每模块深度上限，默认`8`；梯度累积步数大于该值时建议调大以保持缓存全命中 |
 
-YAML的`recompute_plan`可以沿用模块匹配列表，也可以使用以下字段配置。
+YAML的`recompute_plan`可以沿用模块匹配列表，也可以使用以下字段配置。DeepSeek-V4.1的packed-TND按Block重计算时必须使用结构化配置，设置`apply_modules: ["model.layers.{*}"]`、`flatten_inputs: true`、`early_stop: false`。跨层文档状态随checkpoint输入输出传递，indexer在反向重放时重新计算；配置示例见[上下文并行](context_parallel.md)。
 Python调用方可直接传入`RecomputePlanConfig`，并通过`MemoryConfig.op_replay_scopes`配置算子重放。
 
 | 字段 | 默认值 | 说明 |

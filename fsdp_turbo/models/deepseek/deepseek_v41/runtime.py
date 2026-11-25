@@ -25,11 +25,18 @@ import torch
 from typing import NamedTuple
 
 
+TNDDocumentState = dict[
+    tuple[str, int] | tuple[str],
+    dict[int, torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None],
+]
+
+
 class ContextParallelAttentionState(NamedTuple):
     """Pass cross-layer CP tensors explicitly across activation-checkpoint boundaries.
 
     Each layer returns a new state; replay never reads a later layer's mutable
     cache. Floating tensors keep their autograd edges to the source layers.
+    TND uses per-document maps, copying their containers before each layer writes.
     """
 
     compress_kv: torch.Tensor | None = None
@@ -37,6 +44,7 @@ class ContextParallelAttentionState(NamedTuple):
     topk_idxs: torch.Tensor | None = None
     candidates: torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None = None
     indexer_inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+    tnd_documents: TNDDocumentState | None = None
 
 
 _SLOTS = (

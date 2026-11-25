@@ -256,7 +256,7 @@ packed-TND的关键约束与行为：
 3. `data.batch_size`必须为1，`ulysses_parallel_size`与`kcp_parallel_size`必须为1。
 4. loss在完整流上真正移位并按文档边界屏蔽，再按全局有效token数归一化，与BSND路径的归一化口径一致。
 5. 图文（image批次）在packed-TND下由`TNDVisionTransformer`按本rank的切点取图像的本地交集写入，图像跨度可以跨rank；`images`与`token_types`必须成对出现。
-6. 与`memory.recompute`互斥：注意力重计算会重放前向，而KV源层按压缩比共用同一份运行时状态，重放读到的是后续源层覆盖后的值，因此配置初始化时直接报错拒绝该组合。
+6. 支持按Block开启`memory.recompute`：设置`flatten_inputs: true`、`early_stop: false`，并匹配`model.layers.{*}`或具体层。跨层KV与索引状态作为显式输入输出传递，每层复制文档状态容器并保留张量的梯度连接，避免重放读到后续源层覆盖的状态；反向重放仍会重新计算indexer。
 7. 支持`memory.chunk_loss`：先对完整labels移位并屏蔽文档边界，按runtime切点取本地目标，通过`local_shift_labels`传给`cp_chunk_lm_loss`，并通过`num_items_in_batch`传入全局有效目标数；与BSND共用输出头分块计算、CP归约和梯度补偿。支持不等长shard及全忽略标签。上游数据处理须将padding标签设为`-100`，runtime保留完整labels。
 
 ```yaml
@@ -268,6 +268,13 @@ distributed:
   ulysses_parallel_size: 1
   cp_plan:
     tnd_exchange_style: "full_prefix"
+memory:
+  recompute: true
+  recompute_plan:
+    apply_modules:
+      - model.layers.{*}
+    flatten_inputs: true
+    early_stop: false
 ```
 
 packed-TND的runtime由 `tnd.py` 统一装配：CP阶段调用 `install_tnd_context_parallel(model, group, cp_plan)`，把runtime挂到模型后返回同一个模型；trainer只需调用 `split_tnd_batch(model, batch)` 取本rank的切分，非packed-TND批次返回`None`。runtime的查找、布局判断和分段逻辑都留在`tnd.py`，trainer不感知模型包装层级。

@@ -482,7 +482,7 @@ def compute_context_parallel_attention(
     batch, length, _ = hidden_states.shape
     size, rank = dist.get_world_size(group), dist.get_rank(group)
     start, total = rank * length, size * length
-    compress_kv, index_k, topk_idxs, candidates, indexer_inputs = (
+    compress_kv, index_k, topk_idxs, candidates, indexer_inputs, _ = (
         state if state is not None else ContextParallelAttentionState()
     )
     rope_head_dim = attention.rope_head_dim

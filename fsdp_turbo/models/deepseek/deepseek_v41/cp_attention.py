@@ -34,6 +34,7 @@ from .indexer import (
     select_candidate_blocks,
 )
 from .layers import apply_rotary_emb
+from .runtime import ContextParallelAttentionState, TNDDocumentState
 
 
 @dataclass
@@ -53,28 +54,42 @@ class CPAttention(Attention):
 
     cp_runtime = None
 
-    def forward(self, x: torch.Tensor, start_pos: int, **kwargs):
+    def forward(
+        self,
+        x: torch.Tensor,
+        start_pos: int,
+        *,
+        cp_state: ContextParallelAttentionState | None = None,
+        **kwargs: object,
+    ) -> torch.Tensor | tuple[torch.Tensor, ContextParallelAttentionState]:
+        """Return a fresh cross-layer state when called from a TND decoder block."""
         if self.cp_runtime is None:
-            return super().forward(x, start_pos, **kwargs)
+            return super().forward(x, start_pos, cp_state=cp_state, **kwargs)
         if self.cp_runtime.plan is None or not self.cp_runtime.plan.docs:
             # Missing plan means the trainer did not split; treat it as a config error.
             raise RuntimeError(
                 "CPAttention received a batch without a packed-TND plan; set "
                 "data.sfa_layout='TND' and keep batch_size=1."
             )
-        return self.forward_tnd(x)
+        if cp_state is None:
+            return self.forward_tnd(x)
+        documents = {key: dict(values) for key, values in cp_state.tnd_documents.items()}
+        output = self.forward_tnd(x, documents)
+        return output, cp_state._replace(tnd_documents=documents)
 
     # --- Pipeline ---
 
-    def forward_tnd(self, x: torch.Tensor) -> torch.Tensor:
+    def forward_tnd(self, x: torch.Tensor, state: TNDDocumentState | None = None) -> torch.Tensor:
+        """Evaluate local document segments, publishing into the caller-owned state."""
         if x.shape[1] == 0:
             return x
         plan = self.cp_runtime.plan
         projections = self._project_documents(x, plan)
         raw_by_doc, raw_stream, row_ranges = self._exchange_raw(projections, plan)
         latent_by_doc, latent_stream = self._exchange_latent(projections, plan)
+        state = self.cp_runtime.shared if state is None else state
         operands = self._assemble_documents(
-            projections, plan, raw_by_doc, raw_stream, latent_by_doc, latent_stream, row_ranges
+            projections, plan, raw_by_doc, raw_stream, latent_by_doc, latent_stream, row_ranges, state
         )
         return self._apply_attention(projections, *operands)
 
@@ -124,7 +139,9 @@ class CPAttention(Attention):
         )
         return latent_by_doc, None
 
-    def _assemble_documents(self, projections, plan, raw_by_doc, raw_stream, latent_by_doc, latent_stream, row_ranges):
+    def _assemble_documents(
+        self, projections, plan, raw_by_doc, raw_stream, latent_by_doc, latent_stream, row_ranges, state
+    ):
         """Per-document attention operands plus the packed operator metadata."""
         window = self.window_size
         ratio = self.compress_ratio
@@ -149,7 +166,7 @@ class CPAttention(Attention):
             raw_parts.append(raw)
             if not ratio:
                 continue
-            compressed, indices = self._compressed_rows(projection, plan, latent_by_doc, latent_stream)
+            compressed, indices = self._compressed_rows(projection, plan, latent_by_doc, latent_stream, state)
             comp_parts.append(compressed)
             cmp_parts.append(indices)
 
@@ -164,17 +181,16 @@ class CPAttention(Attention):
             (cu_q, cu_kv, cu_cmp),
         )
 
-    def _compressed_rows(self, projection, plan, latent_by_doc, latent_stream):
+    def _compressed_rows(self, projection, plan, latent_by_doc, latent_stream, state):
         """Compressed KV and index top-k for one document."""
-        runtime = self.cp_runtime
         segment = projection.segment
         ratio = self.compress_ratio
         device = projection.xs.device
         rows = segment.q_hi // ratio
-        compress_state = runtime.state_for("compress", ratio)
-        index_key_state = runtime.state_for("index_k", ratio)
-        topk_state = runtime.state_for("topk", ratio)
-        candidate_state = runtime.state_for("candidates")
+        compress_state = state.setdefault(("compress", ratio), {})
+        index_key_state = state.setdefault(("index_k", ratio), {})
+        topk_state = state.setdefault(("topk", ratio), {})
+        candidate_state = state.setdefault(("candidates",), {})
 
         if self.is_kv_source:
             if latent_by_doc is not None:

@@ -80,7 +80,7 @@ FSDPTurbo与HuggingFace Transformers原生训练的主要差异：
 DeepSeek-V4.1在`data.sfa_layout: "TND"`时可同时开启`memory.chunk_loss: true`，
 通过`memory.chunk_loss_size`控制输出头每块的token数。标签按完整打包流移位、屏蔽文档边界并全局归一化，
 支持不等长CP分片及全忽略标签；padding标签须由上游数据处理设为`-100`。
-该组合仍须设置`memory.recompute: false`。详见[分块损失计算](../features/chunk_loss.md)。
+该组合可同时启用Block级重计算，须设置`flatten_inputs: true`、`early_stop: false`，且重计算范围不能包含head或根模块。详见[分块损失计算](../features/chunk_loss.md)和[激活重计算](../features/recompute.md)。
 
 EP 通信方式通过 `distributed.ep_plan.dispatcher` 选择（默认 `all2all`）；融合算子通过
 `use_fused_ops` 控制（默认 `true`）。
