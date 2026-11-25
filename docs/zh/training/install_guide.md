@@ -38,9 +38,112 @@
 
 ## 安装FSDPTurbo
 
-### 源码安装
+### 方式一：镜像安装
 
-FSDPTurbo当前仅支持源码安装。请参考如下操作获取对应源码及安装相关依赖，完成FSDPTurbo的安装。
+> [!NOTE]
+>
+> - 使用镜像前，请先确认机器型号和系统架构，并选择对应的镜像标签。
+> - 最新镜像已预装CANN 9.2.0、PyTorch 2.10.0、TorchNPU 26.2.0、Triton-Ascend 3.6.0、FSDPTurbo 26.2.0及相关源码依赖。
+> - 若当前环境与提供的镜像不兼容，请选择[方式二：源码安装](#方式二源码安装)。
+> - 如需自定义构建镜像，请参考[Dockerfile](../../../docker/Dockerfile)和[Docker镜像构建说明](../../../docker/OVERVIEW.zh.md)。
+
+1. 获取镜像
+
+   最新镜像均配套[FSDPTurbo的26.2.0分支](https://gitcode.com/Ascend/FSDPTurbo/tree/26.2.0)，请按需[获取镜像](https://www.hiascend.com/developer/ascendhub/detail/e2284cdcb23647538a9ec51b8c9988c7)。
+   
+   <!-- npu="950" id1 -->
+   - <term>Ascend 950PR&950DT系列产品</term>：v26.2.0-cann9.2.0-torch_npu2.10.0.post7-950-ubuntu22.04-py3.12
+
+   - <term>Ascend 950PR&950DT系列产品</term>：v26.2.0-cann9.2.0-torch_npu2.10.0.post7-950-openeuler24.03-py3.12
+   <!-- end id1 -->
+   <!-- npu="A3" id2 -->
+   - <term>Atlas A3训练系列产品</term>：v26.2.0-cann9.2.0-torch_npu2.10.0.post7-a3-ubuntu22.04-py3.12
+
+   - <term>Atlas A3训练系列产品</term>：v26.2.0-cann9.2.0-torch_npu2.10.0.post7-a3-openeuler24.03-py3.12
+   <!-- end id2 -->
+   <!-- npu="910b" id3 -->
+   - <term>Atlas A2训练系列产品</term>：v26.2.0-cann9.2.0-torch_npu2.10.0.post7-910b-ubuntu22.04-py3.12
+
+   - <term>Atlas A2训练系列产品</term>：v26.2.0-cann9.2.0-torch_npu2.10.0.post7-910b-openeuler24.03-py3.12
+   <!-- end id3 -->
+   
+   请根据机器型号选择对应的镜像标签，并将以下命令中的占位符替换为正式发布的镜像仓库地址和标签：
+
+   ```shell
+   docker pull IMAGE_REPOSITORY/fsdpturbo:IMAGE_TAG
+
+   # 确认是否成功获取镜像
+   docker image list
+   ```
+
+2. 创建容器
+
+   以下命令以单卡训练环境为例。请将`IMAGE_NAME`、设备编号及数据挂载路径替换为实际值：
+
+   ```shell
+   docker run -it -d \
+     --name fsdpturbo \
+     --privileged \
+     --network host \
+     --ipc=host \
+     --device=/dev/davinci0 \
+     --device=/dev/davinci_manager \
+     --device=/dev/hisi_hdc \
+     --device=/dev/devmm_svm \
+     -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
+     -v /usr/local/dcmi:/usr/local/dcmi \
+     -v /usr/local/sbin/npu-smi:/usr/local/sbin/npu-smi \
+     -v /etc/ascend_install.info:/etc/ascend_install.info \
+     -v /data:/data \
+     IMAGE_NAME \
+     bash
+   ```
+
+   > [!NOTE]
+   >
+   > - 当前默认驱动和固件安装在`/usr/local/Ascend`，如有差异请修改挂载路径。
+   > - 请将`/data`替换为宿主机上的真实数据目录。
+   > - 如需使用多个NPU，请根据实际设备编号增加`--device=/dev/davinci<X>`参数。
+   > - 镜像默认工作目录为`/FSDPTurbo`，FSDPTurbo源码位于`/FSDPTurbo`。
+
+   **表 2** 参数说明
+
+   |参数|说明|
+   |---|---|
+   |`-it`|启动交互式终端。其中，`-i`保持容器标准输入打开，`-t`为容器分配伪终端。|
+   |`-d`|使容器在后台运行，不阻塞当前终端。|
+   |`--name`|指定容器名称。示例中为`fsdpturbo`，同一 Docker 环境中的容器名称不能重复。|
+   |`--privileged`|赋予容器访问宿主机NPU设备及相关管理工具所需的权限。|
+   |`--network host`|使容器使用宿主机网络栈。|
+   |`--ipc=host`|使容器使用宿主机IPC命名空间，适用于需要较大共享内存或跨进程通信的训练任务。|
+   |`--device`|将宿主机设备映射到容器。`/dev/davinci<X>`为NPU设备；`/dev/davinci_manager`、`/dev/hisi_hdc`和`/dev/devmm_svm`分别用于NPU管理、HDC通信和内存管理。|
+   |`-v /usr/local/Ascend/driver:/usr/local/Ascend/driver`|将宿主机NPU驱动目录挂载到容器中的相同路径。|
+   |`-v /usr/local/dcmi:/usr/local/dcmi`|挂载DCMI管理工具目录。|
+   |`-v /usr/local/sbin/npu-smi:/usr/local/sbin/npu-smi`|挂载`npu-smi`工具。实际安装路径不同时需同步修改。|
+   |`-v /etc/ascend_install.info:/etc/ascend_install.info`|挂载宿主机昇腾软件安装信息文件。|
+   |`-v /data:/data`|将宿主机数据目录挂载到容器。冒号左侧路径应替换为宿主机上的真实目录。|
+   |`IMAGE_NAME`|待启动的完整镜像名称及标签，可通过`docker image list`查询。|
+   |`bash`|容器启动后执行的命令。示例中启动Bash终端。|
+
+3. 加载容器并确认环境状态
+
+   ```shell
+   # 查询本地容器 ID 或名称
+   docker ps -a
+
+   # 加载容器
+   docker exec -it CONTAINER_ID_OR_NAME bash
+
+   # 确认NPU是否可以正常使用
+   npu-smi info
+
+   # 确认Python软件栈版本
+   python3 -c "import torch; import torch_npu; import triton; print(torch.__version__); print(triton.__version__); print(torch.npu.is_available())"
+   ```
+
+### 方式二：源码安装
+
+请参考如下操作获取对应源码及安装相关依赖，完成FSDPTurbo的源码安装。
 
 1. （可选）创建虚拟环境
 
@@ -136,6 +239,6 @@ python -c "import torch; import torch_npu; print(torch.npu.is_available())"
 
 > [!NOTE]
 >
-> 每个新终端执行训练任务前，需先加载CANN环境变量（参见[源码安装](#源码安装)步骤2）。更多训练相关环境变量说明请参考[环境变量说明](../features/environment_variable.md)。
+> 每个新终端执行训练任务前，需先加载CANN环境变量（参见[源码安装](#方式二源码安装)步骤2）。更多训练相关环境变量说明请参考[环境变量说明](../features/environment_variable.md)。
 
 安装成功后，可参考[快速入门](./quick_start_fsdpturbo.md)启动第一个训练任务。

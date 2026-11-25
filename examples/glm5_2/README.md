@@ -15,7 +15,7 @@ MLA注意力 + DSA稀疏注意力索引器 + DeepSeek风格sigmoid路由MoE（25
 
 ## 目录结构
 
-```
+```text
 glm5_2/
 ├── README.md    # 本文档
 ├── config.yaml  # 训练配置（默认被run.sh使用）

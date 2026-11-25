@@ -7,7 +7,7 @@ Human-facing documentation lives in [README.md](README.md).
 
 This repository enforces a development guide as a skill:
 
-```
+```shell
 .agent/skills/fsdp-turbo-dev-guide/SKILL.md
 ```
 
