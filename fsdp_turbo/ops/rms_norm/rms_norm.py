@@ -13,22 +13,24 @@
 # limitations under the License.
 import torch
 
-from fsdp_turbo.ops import dispatch_op
+from fsdp_turbo.ops.registry import dispatch_op
+from . import rms_norm_ascendc, rms_norm_eager, rms_norm_transformer_engine  # noqa: F401
 
 
 def rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float, use_eager: bool = False) -> torch.Tensor:
     """
-    Root Mean Square Layer Normalization with automatic device dispatch.
+    Root Mean Square Layer Normalization with configured implementation dispatch.
 
     Args:
         x: Input tensor
         weight: Scale parameter
         eps: Epsilon for numerical stability
-        use_eager: If False, use fused (optimized) implementation for current device.
-                   If True, use CPU implementation.
+        use_eager: Compatibility reference override for existing callers.
+                   New callers should select the backend through ops.rms_norm.
 
     Returns:
         Normalized output tensor
     """
-    device_type = 'cpu' if use_eager else x.device.type
-    return dispatch_op('rms_norm', x, weight, eps, device_type=device_type)
+    if use_eager:
+        return rms_norm_eager.rms_norm_eager(x, weight, eps)
+    return dispatch_op("rms_norm", x, weight, eps)

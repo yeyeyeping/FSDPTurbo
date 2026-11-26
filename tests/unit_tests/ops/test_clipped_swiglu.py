@@ -126,7 +126,7 @@ def test_cann_backward_binding_compatibility(monkeypatch):
     Description: CANN backward binding compatibility.
     Remarks: Synthetic tensors; no checkpoint or dataset required.
     """
-    backend = pytest.importorskip("fsdp_turbo.ops.npu.clipped_swiglu")
+    backend = pytest.importorskip("fsdp_turbo.ops.clipped_swiglu.clipped_swiglu_ascendc")
 
     calls = []
 
@@ -159,7 +159,7 @@ def test_minimax_moe_clipped_swiglu_npu_dispatch(monkeypatch):
     Description: MiniMax MoE clipped_swiglu dispatches alpha=1.702, limit=7.0, bias=1.0 to CANN NPU kernel.
     Remarks: Synthetic tensors; no checkpoint or dataset required.
     """
-    backend = pytest.importorskip("fsdp_turbo.ops.npu.clipped_swiglu")
+    backend = pytest.importorskip("fsdp_turbo.ops.clipped_swiglu.clipped_swiglu_ascendc")
     from fsdp_turbo.ops.moe import eager_clipped_swiglu
 
     fwd_calls = []
@@ -214,7 +214,7 @@ def test_unrelated_backward_errors_are_not_hidden(monkeypatch):
     Description: Unrelated backward errors are not hidden.
     Remarks: Synthetic tensors; no checkpoint or dataset required.
     """
-    backend = pytest.importorskip("fsdp_turbo.ops.npu.clipped_swiglu")
+    backend = pytest.importorskip("fsdp_turbo.ops.clipped_swiglu.clipped_swiglu_ascendc")
 
     def broken(*args, **kwargs):
         raise TypeError("unexpected kernel contract")

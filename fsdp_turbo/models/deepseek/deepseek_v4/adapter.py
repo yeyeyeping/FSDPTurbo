@@ -34,6 +34,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 import torch
+from fsdp_turbo.ops.registry import Backend, validate_op_backends
 from torch import nn
 
 from transformers.models.deepseek_v4.configuration_deepseek_v4 import DeepseekV4Config
@@ -105,6 +106,7 @@ class DeepseekV4CausalLMOutput:
 
 
 def _validate_training_args(model_args: DeepseekV4Config) -> None:
+    validate_op_backends(getattr(model_args, "ops", {}))
     if len(model_args.layer_types) < model_args.num_hidden_layers:
         raise ValueError("layer_types must contain at least one entry per backbone layer.")
     if model_args.n_routed_experts <= 0 or model_args.num_experts_per_tok > model_args.n_routed_experts:
@@ -171,7 +173,7 @@ def build_deepseek_v4_model_args(
     mtp_loss_scaling_factor: float = 0.1,
     use_fused_lightning_indexer: bool = True,
     indexer_loss_coeff: float = 1.0,
-    use_fused_rmsnorm: bool = True,
+    ops: dict[str, Backend | None] | None = None,
 ) -> DeepseekV4Config:
     """Build model-owned options with registered mHC calls enabled by default.
 
@@ -185,7 +187,7 @@ def build_deepseek_v4_model_args(
         mtp_loss_scaling_factor=mtp_loss_scaling_factor,
         use_fused_lightning_indexer=use_fused_lightning_indexer,
         indexer_loss_coeff=indexer_loss_coeff,
-        use_fused_rmsnorm=use_fused_rmsnorm,
+        ops=dict(ops or {}),
     )
     _validate_training_args(model_args)
     return model_args

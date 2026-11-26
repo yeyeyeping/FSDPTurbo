@@ -24,7 +24,6 @@ from fsdp_turbo.ops.npu.payload_quant import (
     fp8_payload_quant_supported_npu,
 )
 from fsdp_turbo.ops.npu.attn_res import attn_res_npu
-from fsdp_turbo.ops.npu.clipped_swiglu import clipped_swiglu_npu
 from fsdp_turbo.utils.log import log_warning_once
 
 from fsdp_turbo.ops.npu.engram import engram_backward_npu, engram_forward_npu, engram_wkv_npu
@@ -48,7 +47,6 @@ from fsdp_turbo.ops.npu.mx_quant import (
     get_e8m0_dtype,
 )
 from fsdp_turbo.ops.npu.permute import permute_npu, unpermute_npu
-from fsdp_turbo.ops.npu.rms_norm import rms_norm_npu
 from fsdp_turbo.ops.npu.fused_attention import npu_fusion_attention_npu
 from fsdp_turbo.ops.npu.glm_indexer import lightning_indexer_npu, indexer_kl_loss_npu
 from fsdp_turbo.ops.npu.selected_attention import selected_attention_npu
@@ -100,7 +98,6 @@ __all__ = [
     'fp8_payload_quant_supported_npu',
     'cce_loss_npu',
     'attn_res_npu',
-    'clipped_swiglu_npu',
     'causal_conv1d_npu',
     'causal_conv1d_update_npu',
     'chunk_gdn_npu',
@@ -125,7 +122,6 @@ __all__ = [
     'swiglu_npu',
     'permute_npu',
     'unpermute_npu',
-    'rms_norm_npu',
     'npu_fusion_attention_npu',
     'qsa_selected_token_mask_npu',
     'qsa_compress_block_keys_npu',

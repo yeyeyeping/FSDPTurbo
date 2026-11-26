@@ -95,7 +95,7 @@ class DeepseekV4Trainer(BaseTrainer):
                 mtp_loss_scaling_factor=getattr(model_config, "mtp_loss_scaling_factor", 0.1),
                 use_fused_lightning_indexer=model_config.use_fused_lightning_indexer,
                 indexer_loss_coeff=model_config.indexer_loss_coeff,
-                use_fused_rmsnorm=getattr(model_config, "use_fused_rmsnorm", True),
+                ops=self.config.ops,
             )
         return self._cached_model_args
 
@@ -259,7 +259,15 @@ def parse_arguments():
 def main():
     parsed = parse_arguments()
     config_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), parsed.config)
-    fsdp_config = _expand_config_env(load_config_from_yaml(config_path))
+    fsdp_config = _expand_config_env(
+        load_config_from_yaml(
+            config_path,
+            model_option_migrations={
+                "use_fused_clipped_swiglu": "ops.clipped_swiglu",
+                "use_fused_rmsnorm": "ops.rms_norm",
+            },
+        )
+    )
 
     # Command-line overrides construct a new validated config instead of
     # mutating an already-created FSDPTurboConfig at runtime.

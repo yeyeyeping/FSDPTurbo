@@ -144,6 +144,9 @@ def experts_computation(
     """
 
     def activation(intermediate: torch.Tensor) -> torch.Tensor:
+        callback = getattr(weight_owner, "apply_expert_activation", None)
+        if callback is not None:
+            return callback(intermediate)
         if getattr(weight_owner, "use_fused_clipped_swiglu", False) and act_limit is not None and act_limit > 0:
             return clipped_swiglu_activation(intermediate, act_limit)
         if quant_config is not None:

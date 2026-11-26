@@ -56,6 +56,7 @@ from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
     DeepseekV4HyperConnection as HFDeepseekV4HyperConnection,
     DeepseekV4Experts as HFDeepseekV4Experts,
     DeepseekV4ForCausalLM as HFDeepseekV4ForCausalLM,
+    DeepseekV4MLP as HFDeepseekV4MLP,
     DeepseekV4Model as HFDeepseekV4Model,
     DeepseekV4SparseMoeBlock as HFDeepseekV4SparseMoeBlock,
     apply_rotary_pos_emb as _stock_apply_rotary_pos_emb,
@@ -71,6 +72,7 @@ from fsdp_turbo.distributed.expert_parallel.utils import (
     fixed_router_for_debug,
     normalize_expert_args,
 )
+from fsdp_turbo.ops.clipped_swiglu import clipped_swiglu
 from fsdp_turbo.ops.rope import rope
 from fsdp_turbo.ops.moe import grouped_matmul
 from fsdp_turbo.ops.mhc import mhc_post, mhc_pre_sinkhorn
@@ -307,30 +309,25 @@ def _compress_training_key_value(
 
 
 class DeepseekV4RMSNorm(HFDeepseekV4RMSNorm):
-    """MTP norm retaining LLM's optional fused path through the shared op."""
-
-    def __init__(self, hidden_size: int, eps: float = 1e-6, use_fused: bool = False) -> None:
-        super().__init__(hidden_size, eps)
-        self.use_fused = use_fused
+    """Weighted RMSNorm with stock FP32 arithmetic and configured operator dispatch."""
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """Use the native norm unless fusion was explicitly requested."""
-        if not self.use_fused:
-            return super().forward(hidden_states)
+        """Normalize in FP32 and return the input dtype without replacing weights."""
         return rms_norm(
-            hidden_states.to(self.weight.dtype),
-            self.weight,
+            hidden_states.float(),
+            self.weight.float(),
             self.variance_epsilon,
-            use_eager=hidden_states.device.type == "cpu",
-        )
+        ).to(hidden_states.dtype)
 
 
 class DeepseekV4Indexer(HFDeepseekV4Indexer):
     """PR indexer parameters with LLM fused selection and trainable KL scores."""
 
     def __init__(self, config: DeepseekV4Config) -> None:
+        """Build stock projections and select the compressed-key RMSNorm path."""
         super().__init__(config)
         self.config = config
+        self.kv_norm = DeepseekV4RMSNorm(self.head_dim, config.rms_norm_eps)
 
     def forward(
         self,
@@ -398,6 +395,11 @@ class DeepseekV4Indexer(HFDeepseekV4Indexer):
 class DeepseekV4HCACompressor(HFDeepseekV4HCACompressor):
     """Stock HCA with a mask-free full-sequence training output for sparse attention."""
 
+    def __init__(self, config: DeepseekV4Config) -> None:
+        """Assemble the stock compressor with the model-owned RMSNorm path."""
+        super().__init__(config)
+        self.kv_norm = DeepseekV4RMSNorm(self.head_dim, config.rms_norm_eps)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -420,7 +422,9 @@ class DeepseekV4CSACompressor(HFDeepseekV4CSACompressor):
     """Stock CSA with direct indexer output for full-sequence sparse attention."""
 
     def __init__(self, config: DeepseekV4Config) -> None:
+        """Assemble compressor and indexer norms with shared operator dispatch."""
         super().__init__(config)
+        self.kv_norm = DeepseekV4RMSNorm(self.head_dim, config.rms_norm_eps)
         self.indexer = DeepseekV4Indexer(config)
 
     def forward(
@@ -551,8 +555,11 @@ def _deepseek_v4_sparse_attention(
 class DeepseekV4Attention(HFDeepseekV4Attention):
     """Stock DeepSeek-V4 attention with the shared NPU SparseFlashMla backend."""
 
-    def __init__(self, config: DeepseekV4Config, layer_idx: int):
+    def __init__(self, config: DeepseekV4Config, layer_idx: int) -> None:
+        """Assemble attention and compressor norms with shared operator dispatch."""
         super().__init__(config, layer_idx)
+        self.q_a_norm = DeepseekV4RMSNorm(config.q_lora_rank, config.rms_norm_eps)
+        self.kv_norm = DeepseekV4RMSNorm(self.head_dim, config.rms_norm_eps)
         if self.layer_type == "compressed_sparse_attention":
             self.compressor = DeepseekV4CSACompressor(config)
         elif self.layer_type == "heavily_compressed_attention":
@@ -725,17 +732,29 @@ class DeepseekV4Attention(HFDeepseekV4Attention):
 
 
 class DeepseekV4Experts(HFDeepseekV4Experts):
-    """Routed experts with the FSDPTurbo expert-parallel execution path.
+    """Routed experts with stock routing and an overridden clipped activation.
 
-    The stock ``forward`` keeps the pure-PyTorch fallback (per-expert ``F.linear``
-    loop) and is used whenever no dispatcher replaces this module's
-    ``forward``. Under FSDPTurbo, ``expert_parallelize_modules`` re-points
-    ``forward`` at the configured dispatcher, which calls
-    :meth:`native_eager_forward` with the FSDPTurbo EP group. The expert
-    weights keep the stock layout (``gate_up_proj`` ``[E, 2*I, H]``,
-    ``down_proj`` ``[E, H, I]``), which is exactly what the EP sharding plan
-    (``Shard(0)``) and ``grouped_matmul`` expect.
+    Both the inherited forward and native_eager_forward use _apply_gate.
+    EP weights retain the stock [E, 2*I, H] and [E, H, I] projection layouts.
     """
+
+    def __init__(self, config: DeepseekV4Config) -> None:
+        """Keep stock expert weights and select the model-owned activation."""
+        super().__init__(config)
+        self.activation_name = config.hidden_act
+
+    def _apply_gate(self, gate_up: torch.Tensor) -> torch.Tensor:
+        return self.apply_expert_activation(gate_up)
+
+    def apply_expert_activation(self, gate_up: torch.Tensor) -> torch.Tensor:
+        """Apply model-defined clipping/activation through configured operator backends."""
+        if self.activation_name == "silu" and self.limit is not None and self.limit > 0:
+            return clipped_swiglu(gate_up, self.limit)
+        gate, up = gate_up.chunk(2, dim=-1)
+        if self.limit is not None:
+            gate = gate.clamp(max=self.limit)
+            up = up.clamp(min=-self.limit, max=self.limit)
+        return self.act_fn(gate) * up
 
     def native_eager_forward(
         self,
@@ -799,12 +818,9 @@ class DeepseekV4Experts(HFDeepseekV4Experts):
             gate_up_proj,
             use_eager=False,
         ).float()
-        gate, up = gate_up.chunk(2, dim=-1)
-        if self.limit is not None:
-            gate = gate.clamp(max=self.limit)
-            up = up.clamp(min=-self.limit, max=self.limit)
-        intermediate = self.act_fn(gate) * up
-        intermediate *= router_weights.float().unsqueeze(-1)
+        intermediate = self._apply_gate(gate_up)
+        # Do not mutate an activation output that a fused backward may save.
+        intermediate = intermediate * router_weights.float().unsqueeze(-1)
         expert_output = grouped_matmul(
             intermediate.to(hidden_states.dtype),
             local_counts,
@@ -827,16 +843,34 @@ class DeepseekV4Experts(HFDeepseekV4Experts):
         return output.view(*original_shape)
 
 
+class DeepseekV4MLP(HFDeepseekV4MLP):
+    """Shared expert MLP with clipped SwiGLU and the stock projection dtype."""
+
+    def __init__(self, config: DeepseekV4Config) -> None:
+        """Build stock projections and select the model-owned activation."""
+        super().__init__(config)
+        self.activation_name = config.hidden_act
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Apply clipped gate/up activation before the shared down projection."""
+        if self.activation_name != "silu" or self.limit is None or self.limit <= 0:
+            return super().forward(x)
+        gate_up = torch.cat((self.gate_proj(x), self.up_proj(x)), dim=-1)
+        return self.down_proj(clipped_swiglu(gate_up, self.limit))
+
+
 class DeepseekV4SparseMoeBlock(HFDeepseekV4SparseMoeBlock):
     """MoE block whose routed experts use the FSDPTurbo subclass above.
 
-    The gate (top-k or hash) and the shared expert MLP are kept from the stock
-    implementation untouched; only the routed-expert container is swapped.
+    The gate (top-k or hash) retains the stock implementation. Routed and
+    shared experts select the model-owned SwiGLU activation.
     """
 
-    def __init__(self, config: DeepseekV4Config, layer_idx: int):
+    def __init__(self, config: DeepseekV4Config, layer_idx: int) -> None:
+        """Assemble the stock router and SwiGLU-aware expert subclasses."""
         super().__init__(config, layer_idx)
         self.experts = DeepseekV4Experts(config)
+        self.shared_experts = DeepseekV4MLP(config)
 
     def forward(self, hidden_states: torch.Tensor, input_ids: torch.Tensor | None = None) -> torch.Tensor:
         # Stock flow (routing + shared-expert mixing), but the routed-expert
@@ -886,6 +920,8 @@ class DeepseekV4DecoderLayer(HFDeepseekV4DecoderLayer):
         self.mlp = DeepseekV4SparseMoeBlock(config, layer_idx)
         self.attn_hc = DeepseekV4HyperConnection(config)
         self.ffn_hc = DeepseekV4HyperConnection(config)
+        self.input_layernorm = DeepseekV4RMSNorm(config.hidden_size, config.rms_norm_eps)
+        self.post_attention_layernorm = DeepseekV4RMSNorm(config.hidden_size, config.rms_norm_eps)
 
     def forward(
         self,
@@ -924,11 +960,13 @@ class DeepseekV4Model(HFDeepseekV4Model):
 
     context_parallel_attention_class = DeepseekV4Attention
 
-    def __init__(self, config: DeepseekV4Config):
+    def __init__(self, config: DeepseekV4Config) -> None:
+        """Build local decoders and the final norm before stock initialization."""
         super().__init__(config)
         self.layers = nn.ModuleList(
             [DeepseekV4DecoderLayer(config, layer_idx) for layer_idx in range(config.num_hidden_layers)]
         )
+        self.norm = DeepseekV4RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.post_init()
 
     def forward(
@@ -1043,7 +1081,8 @@ class DeepseekV4ForCausalLM(HFDeepseekV4ForCausalLM):
     applies unchanged.
     """
 
-    def __init__(self, config: DeepseekV4Config):
+    def __init__(self, config: DeepseekV4Config) -> None:
+        """Assemble the model without changing process-wide operator selections."""
         super().__init__(config)
         self.model = DeepseekV4Model(config)
         self.mtp = MultiTokenPredictionBlock(config, DeepseekV4DecoderLayer, DeepseekV4RMSNorm)

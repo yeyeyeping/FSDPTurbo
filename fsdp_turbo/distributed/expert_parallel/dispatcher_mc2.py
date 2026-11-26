@@ -92,7 +92,10 @@ def mc2_experts_forward_fn(
         group_list_device=recv_totals if splits_reuse else None,
     )
 
-    if getattr(expert_module, "use_fused_clipped_swiglu", False) and act_limit is not None and act_limit > 0:
+    callback = getattr(expert_module, "apply_expert_activation", None)
+    if callback is not None:
+        hidden_states = callback(hidden_states)
+    elif getattr(expert_module, "use_fused_clipped_swiglu", False) and act_limit is not None and act_limit > 0:
         hidden_states = clipped_swiglu(hidden_states, act_limit)
     else:
         hidden_states = apply_activation(

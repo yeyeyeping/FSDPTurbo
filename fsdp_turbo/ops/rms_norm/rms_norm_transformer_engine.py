@@ -11,12 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import logging
 import torch
 from fsdp_turbo.ops.registry import register_op
-from fsdp_turbo.utils.log import log_warning_once
-
-logger = logging.getLogger(__name__)
 
 try:
     from transformer_engine_torch import rmsnorm_bwd, rmsnorm_fwd
@@ -59,13 +55,13 @@ class RMSNormCUDA(torch.autograd.Function):
         return dx.view(ctx.input_shape), dw.view(w_1d.shape), None
 
 
-@register_op('rms_norm', 'cuda')
-def rms_norm_cuda(x, weight, eps):
+@register_op("rms_norm", "transformer_engine", devices=("cuda",))
+def rms_norm_transformer_engine(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
     """
     CUDA implementation of RMSNorm backed by the TransformerEngine fused
     ``rmsnorm_fwd``/``rmsnorm_bwd`` kernels.
 
-    Falls back to the CPU implementation when TransformerEngine is not installed.
+    Missing TransformerEngine triggers the shared registry's backend fallback.
 
     Args:
         x: Input tensor
@@ -76,11 +72,6 @@ def rms_norm_cuda(x, weight, eps):
         Normalized output tensor
     """
     if not _HAS_TRANSFORMER_ENGINE:
-        log_warning_once(
-            logger, "TransformerEngine is not installed, falling back to CPU implementation for 'rms_norm'"
-        )
-        from fsdp_turbo.ops.cpu.rms_norm import rms_norm_cpu
-
-        return rms_norm_cpu(x, weight, eps)
+        raise ModuleNotFoundError("CUDA RMSNorm requires TransformerEngine")
 
     return RMSNormCUDA.apply(x, weight, eps)

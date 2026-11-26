@@ -22,6 +22,8 @@ from fsdp_turbo.ops.registry import (
 import fsdp_turbo.ops.cpu
 from fsdp_turbo.ops import (
     block_sparse_attention,
+    clipped_swiglu,
+    rms_norm,
     compressor,
     lightning_indexer_v2,
     einsum,
@@ -61,6 +63,8 @@ __all__ = [
     'set_ops_backend_config',
     '_OPERATOR_REGISTRY',
     'block_sparse_attention',
+    'clipped_swiglu',
+    'rms_norm',
     'compressor',
     'lightning_indexer_v2',
     'lightning_indexer',

@@ -102,7 +102,7 @@ def main():
     args_ns = ap.parse_args()
 
     from fsdp_turbo.models.deepseek.deepseek_v41.adapter import build_deepseek_v41_model_args
-    from fsdp_turbo.ops.rope.partial_rotary_ascendc import _cann_ops
+    from fsdp_turbo.ops.rope.rope_ascendc import _cann_ops
     from fsdp_turbo.utils.device import set_accelerator_compatible
 
     set_accelerator_compatible()

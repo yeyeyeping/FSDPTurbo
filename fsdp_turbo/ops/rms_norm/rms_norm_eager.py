@@ -11,14 +11,15 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import torch
 from fsdp_turbo.ops.registry import register_op
 
-try:
-    import torch_npu
-except ImportError:
-    torch_npu = None
 
-
-@register_op('rms_norm', 'npu')
-def rms_norm_npu(x, weight, eps):
-    return torch_npu.npu_rms_norm(x, weight, epsilon=eps)[0]
+@register_op("rms_norm", "eager")
+def rms_norm_eager(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    """Normalize and multiply the scale in FP32, preserving the input dtype."""
+    input_dtype = x.dtype
+    x = x.float()
+    variance = x.pow(2).mean(-1, keepdim=True)
+    x = x * torch.rsqrt(variance + eps)
+    return (weight * x).to(input_dtype)

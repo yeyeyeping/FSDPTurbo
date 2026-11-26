@@ -1863,7 +1863,14 @@ def _parse_dram_pool_config(data):
     return cfg
 
 
-def load_config_from_yaml(yaml_path):
+def load_config_from_yaml(
+    yaml_path: str | Path, *, model_option_migrations: Dict[str, str] | None = None
+) -> FSDPTurboConfig:
+    """Load validated YAML, optionally rejecting caller-defined obsolete model options.
+
+    Validation does not install process-wide operator selections. The
+    training entry applies config.ops before the first operator invocation.
+    """
     yaml_path = Path(yaml_path)
     if not yaml_path.exists():
         raise FileNotFoundError(f"Config file not found: {yaml_path}")
@@ -1895,6 +1902,11 @@ def load_config_from_yaml(yaml_path):
             "configure inplace_rope, partial_rope, einsum and vision_flash_attention "
             "in top-level ops."
         )
+    if isinstance(model_raw, dict) and model_option_migrations:
+        obsolete = model_raw.keys() & model_option_migrations.keys()
+        if obsolete:
+            targets = {name: model_option_migrations[name] for name in sorted(obsolete)}
+            raise ValueError(f"Model operator options have been removed; migrate to top-level ops: {targets}")
     optimizer_raw = raw.pop("optimizer", None)
     data_raw = raw.pop("data", None)
     run_raw = raw.pop("run", None)

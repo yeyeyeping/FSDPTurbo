@@ -15,11 +15,11 @@
 """Clipped SwiGLU with a contiguous gate/up layout."""
 
 import math
-from importlib import import_module
 
 import torch
 
 from fsdp_turbo.ops.registry import dispatch_op
+from . import clipped_swiglu_ascendc, clipped_swiglu_eager  # noqa: F401
 
 
 def clipped_swiglu(
@@ -43,7 +43,7 @@ def clipped_swiglu(
         dim: Dimension containing the gate/up halves.
         alpha: Sigmoid scale for the gate half.
         bias: Additive bias applied to the up half.
-        use_eager: If True, use the reference implementation for the current device.
+        use_eager: Compatibility override for existing callers; prefer ops.clipped_swiglu=eager.
     """
     if not 1 <= x.ndim <= 8:
         raise ValueError("clipped_swiglu requires a rank 1-8 tensor with an even split dimension")
@@ -60,9 +60,6 @@ def clipped_swiglu(
     real_dim = dim if dim >= 0 else x.ndim + dim
     if x.shape[real_dim] % 2:
         raise ValueError("clipped_swiglu requires a rank 1-8 tensor with an even split dimension")
-    backend = "npu" if x.device.type == "npu" and not use_eager and x.numel() else "cpu"
-    if backend == "npu":
-        # Do not let optional-backend import failures silently select eager
-        # execution when the user explicitly requested fused activation.
-        import_module("fsdp_turbo.ops.npu.clipped_swiglu")
-    return dispatch_op("clipped_swiglu", x, limit, alpha, bias, dim, device_type=backend)
+    if use_eager or not x.numel():
+        return clipped_swiglu_eager.clipped_swiglu_eager(x, limit, alpha, bias, dim)
+    return dispatch_op("clipped_swiglu", x, limit, alpha, bias, dim)

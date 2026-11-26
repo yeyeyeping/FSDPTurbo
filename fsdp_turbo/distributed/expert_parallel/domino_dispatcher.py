@@ -43,10 +43,13 @@ def experts_computation(
     fused: bool,
     use_fused_clipped_swiglu: bool = False,
     compute_forward: Optional[Callable] = None,
+    activation_callback: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
 ) -> torch.Tensor:
     """Compute a local Domino slice, preserving its dtype and original activation fallback."""
 
     def activation(intermediate: torch.Tensor) -> torch.Tensor:
+        if activation_callback is not None:
+            return activation_callback(intermediate)
         if use_fused_clipped_swiglu and act_limit is not None and act_limit > 0:
             return clipped_swiglu(intermediate, act_limit)
         gate, up = intermediate.chunk(2, dim=-1)
@@ -241,6 +244,7 @@ def dispatch_mlp_combine(
                 act_limit,
                 fused,
                 use_fused_clipped_swiglu=use_fused_clipped_swiglu,
+                activation_callback=getattr(expert_module, "apply_expert_activation", None),
                 compute_forward=compute_forward,
             )
         elif expert_module is not None and hasattr(expert_module, "ep_forward"):
@@ -255,6 +259,7 @@ def dispatch_mlp_combine(
                 act_limit,
                 fused,
                 use_fused_clipped_swiglu=use_fused_clipped_swiglu,
+                activation_callback=getattr(expert_module, "apply_expert_activation", None),
             )
 
         up2_out = unpermute(mlp_out, up_idx2, use_eager=not fused)

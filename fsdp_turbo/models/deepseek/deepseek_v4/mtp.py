@@ -150,24 +150,21 @@ class MultiTokenPredictionBlock(nn.Module):
             }
         )
         if self.layers:
-            use_fused = getattr(config, "use_fused_rmsnorm", False)
-            self.enorm = norm_cls(config.hidden_size, eps=config.rms_norm_eps, use_fused=use_fused)
-            self.hnorm = norm_cls(config.hidden_size, eps=config.rms_norm_eps, use_fused=use_fused)
+            self.enorm = norm_cls(config.hidden_size, eps=config.rms_norm_eps)
+            self.hnorm = norm_cls(config.hidden_size, eps=config.rms_norm_eps)
             self.e_proj = nn.Linear(config.hidden_size, config.hidden_size, bias=False)
             self.h_proj = nn.Linear(config.hidden_size, config.hidden_size, bias=False)
-            self.final_layernorm = norm_cls(config.hidden_size, eps=config.rms_norm_eps, use_fused=use_fused)
+            self.final_layernorm = norm_cls(config.hidden_size, eps=config.rms_norm_eps)
             # Keep the existing one-layer checkpoint names; deeper predictors own their weights.
             self.additional_projections = nn.ModuleDict(
                 {
                     layer_id: nn.ModuleDict(
                         {
-                            "enorm": norm_cls(config.hidden_size, eps=config.rms_norm_eps, use_fused=use_fused),
-                            "hnorm": norm_cls(config.hidden_size, eps=config.rms_norm_eps, use_fused=use_fused),
+                            "enorm": norm_cls(config.hidden_size, eps=config.rms_norm_eps),
+                            "hnorm": norm_cls(config.hidden_size, eps=config.rms_norm_eps),
                             "e_proj": nn.Linear(config.hidden_size, config.hidden_size, bias=False),
                             "h_proj": nn.Linear(config.hidden_size, config.hidden_size, bias=False),
-                            "final_layernorm": norm_cls(
-                                config.hidden_size, eps=config.rms_norm_eps, use_fused=use_fused
-                            ),
+                            "final_layernorm": norm_cls(config.hidden_size, eps=config.rms_norm_eps),
                         }
                     )
                     for layer_id in list(self.layers)[1:]

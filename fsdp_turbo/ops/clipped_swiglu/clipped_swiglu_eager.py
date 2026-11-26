@@ -20,8 +20,11 @@ import torch.nn.functional as F
 from fsdp_turbo.ops.registry import register_op
 
 
-@register_op("clipped_swiglu", "cpu")
-def clipped_swiglu_cpu(x, limit, alpha=1.0, bias=0.0, dim=-1):
+@register_op("clipped_swiglu", "eager")
+def clipped_swiglu_eager(
+    x: torch.Tensor, limit: float, alpha: float = 1.0, bias: float = 0.0, dim: int = -1
+) -> torch.Tensor:
+    """Compute clipped gate/up activation using portable PyTorch operations."""
     gate, up = x.chunk(2, dim=dim)
     gate = gate.clamp(max=limit)
     up = up.clamp(min=-limit, max=limit)

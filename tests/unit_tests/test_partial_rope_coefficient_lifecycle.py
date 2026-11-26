@@ -10,7 +10,7 @@ interleaved partial rotation, and nothing here needs an NPU.
 import pytest
 import torch
 
-from fsdp_turbo.ops.rope import partial_rotary_ascendc as partial_rotary, rope_ascendc as npu_rope
+from fsdp_turbo.ops.rope import rope_ascendc as npu_rope
 from fsdp_turbo.ops.rope.rope_eager import inplace_rope as inplace_rope_cpu, rope as rope_torch
 
 
@@ -40,7 +40,6 @@ def _fused_operator_replacement(monkeypatch):
     """Route the fused leg through the PyTorch replacement and reset the cache."""
     replacement = _FusedPartialRotaryReplacement()
     monkeypatch.setattr(npu_rope, "_cann_ops", lambda: replacement)
-    monkeypatch.setattr(partial_rotary, "_cann_ops", lambda: replacement)
     npu_rope.clear_rope_cache()
     yield replacement
     npu_rope.clear_rope_cache()

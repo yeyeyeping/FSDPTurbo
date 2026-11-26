@@ -20,7 +20,6 @@ from fsdp_turbo.ops.cpu.payload_quant import (
     fp8_payload_quant_supported_cpu,
 )
 from fsdp_turbo.ops.cpu.attn_res import attn_res_cpu
-from fsdp_turbo.ops.cpu.clipped_swiglu import clipped_swiglu_cpu
 from fsdp_turbo.ops.cpu.causal_conv1d import causal_conv1d_cpu, causal_conv1d_update_cpu
 from fsdp_turbo.ops.cpu.gdn import chunk_gdn_cpu, recurrent_gdn_cpu
 from fsdp_turbo.ops.cpu.chunk_kda import chunk_kda_cpu
@@ -47,7 +46,6 @@ from fsdp_turbo.ops.cpu.mx_quant import (
 )
 from fsdp_turbo.ops.cpu.permute import permute_cpu, unpermute_cpu
 from fsdp_turbo.ops.cpu.qsa import qsa_compress_block_keys_cpu, qsa_reference_mask, qsa_selected_token_mask_cpu
-from fsdp_turbo.ops.cpu.rms_norm import rms_norm_cpu
 from fsdp_turbo.ops.cpu.sinkhorn import hc_split_sinkhorn_cpu
 from fsdp_turbo.ops.cpu.situ_glu import situ_glu_cpu
 from fsdp_turbo.ops.cpu.flash_attn import flash_attention_cpu
@@ -68,7 +66,6 @@ __all__ = [
     'fp8_payload_quant_supported_cpu',
     'cce_loss_cpu',
     'attn_res_cpu',
-    'clipped_swiglu_cpu',
     'causal_conv1d_cpu',
     'causal_conv1d_update_cpu',
     'chunk_kda_cpu',
@@ -98,7 +95,6 @@ __all__ = [
     'qsa_reference_mask',
     'qsa_selected_token_mask_cpu',
     'qsa_compress_block_keys_cpu',
-    'rms_norm_cpu',
     'hc_split_sinkhorn_cpu',
     'mx_to_block_mx_quant_cpu',
     'situ_glu_cpu',

@@ -160,10 +160,13 @@ def test_all_full_attention_layers_are_dsa():
 def test_optional_gdn_does_not_disable_other_npu_operators():
     if importlib.util.find_spec("torch_npu") is None:
         pytest.skip("torch_npu is not installed")
-    from fsdp_turbo.ops.registry import get_op
+    from fsdp_turbo.ops import registry
+    from fsdp_turbo.ops.rms_norm.rms_norm_ascendc import rms_norm_ascendc
 
-    for operator in ("flash_attention", "chunk_kda", "grouped_matmul", "permute", "rms_norm"):
-        assert get_op(operator, "npu").__module__.startswith("fsdp_turbo.ops.npu.")
+    for operator in ("flash_attention", "chunk_kda", "grouped_matmul", "permute"):
+        assert registry.get_op(operator, "npu").__module__.startswith("fsdp_turbo.ops.npu.")
+    assert registry._BACKEND_REGISTRY["rms_norm"]["ascendc"]["npu"] is rms_norm_ascendc
+    assert callable(registry.get_op("rms_norm"))
 
 
 def test_packed_latent_moe_against_per_token_formula():

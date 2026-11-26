@@ -34,7 +34,7 @@ def _get_clipped_swiglu_ops():
         # without backward support fails before starting training.
         return SimpleNamespace(forward=ops.clipped_swiglu, backward=ops.clipped_swiglu_grad)
     except (ImportError, AttributeError) as error:
-        raise RuntimeError(
+        raise ModuleNotFoundError(
             "Fused clipped SwiGLU requires cann_ops_nn.clipped_swiglu and "
             "cann_ops_nn.clipped_swiglu_grad from a compatible CANN package"
         ) from error
@@ -88,8 +88,11 @@ class _ClippedSwiglu(torch.autograd.Function):
         return grad_x, None, None, None, None
 
 
-@register_op("clipped_swiglu", "npu")
-def clipped_swiglu_npu(x, limit, alpha=1.0, bias=0.0, dim=-1):
+@register_op("clipped_swiglu", "ascendc", devices=("npu",))
+def clipped_swiglu_ascendc(
+    x: torch.Tensor, limit: float, alpha: float = 1.0, bias: float = 0.0, dim: int = -1
+) -> torch.Tensor:
+    """Use CANN clipping and SwiGLU with an unclipped input saved for backward."""
     if x.device.type != "npu" or x.dtype not in _SUPPORTED_DTYPES:
         raise ValueError("Fused clipped SwiGLU requires FP16, BF16 or FP32 NPU tensors")
     # Keep the original, unclipped input for the backward clamp masks.

@@ -52,7 +52,6 @@ def _config():
         layer_types=["sliding_attention"],
         mlp_layer_types=["moe"],
         num_nextn_predict_layers=1,
-        use_fused_rmsnorm=False,
         use_fused_lightning_indexer=False,
         indexer_loss_coeff=0.0,
     )
@@ -137,7 +136,7 @@ def test_model_config_mtp_and_state_dict_compatibility():
     selected_backends = dict(registry._OPS_BACKEND_CONFIG)
     args = build_deepseek_v4_model_args()
     assert "use_fused_mhc" not in args.to_dict()
-    assert "ops" not in args.to_dict()
+    assert args.ops == {}
     assert registry._OPS_BACKEND_CONFIG == selected_backends
     with torch.device("meta"):
         reference = DeepseekV4ForCausalLM(_config())

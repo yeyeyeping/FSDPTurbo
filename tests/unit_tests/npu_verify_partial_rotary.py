@@ -87,8 +87,7 @@ def main():
     args = ap.parse_args()
 
     from fsdp_turbo.ops import set_ops_backend_config
-    from fsdp_turbo.ops.rope.rope_ascendc import _pack_partial_coefficients
-    from fsdp_turbo.ops.rope.partial_rotary_ascendc import _cann_ops
+    from fsdp_turbo.ops.rope.rope_ascendc import _cann_ops, _pack_partial_coefficients
     from fsdp_turbo.ops.rope import partial_rope
     from fsdp_turbo.utils.device import set_accelerator_compatible
 
@@ -143,7 +142,7 @@ def main():
     g_ref = base.grad[..., -rd:]
 
     g = torch.ones_like(x)
-    from cann_ops_transformer import ops as _ops
+    _ops = _cann_ops()
 
     r1, r2 = _pack_partial_coefficients(freqs.real, freqs.imag, inverse=False, dtype=dt)
     stage(f"cos/sin cached shapes r1={tuple(r1.shape)} r2={tuple(r2.shape)} dtype={r1.dtype} dev={r1.device}")
