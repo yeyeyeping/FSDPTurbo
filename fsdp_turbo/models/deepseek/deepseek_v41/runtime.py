@@ -16,13 +16,36 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
 from collections.abc import Callable, Iterator
-from torch.utils._pytree import tree_map
-from typing import Any
+from contextlib import AbstractContextManager, contextmanager
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
-from typing import NamedTuple
+from torch.utils._pytree import tree_map
+
+if TYPE_CHECKING:
+    from fsdp_turbo.distributed.context_parallel.kv_allgather.tnd import TNDRuntime
+
+
+def _tnd_indexer_state(runtime: TNDRuntime) -> dict:
+    return runtime.state_for("dsv41_indexer_replay")
+
+
+class _TNDIndexerReplay(AbstractContextManager):
+    """Replay indexer results for one non-nested block checkpoint."""
+
+    def __init__(self, runtime: TNDRuntime) -> None:
+        self.indexer = _tnd_indexer_state(runtime)
+        cache = self.indexer.setdefault("cache", [])
+        self.position = len(cache)
+
+    def __enter__(self):
+        self.indexer["position"] = self.position
+        return self
+
+    def __exit__(self, *exc_info) -> bool:
+        self.indexer.pop("position", None)
+        return False
 
 
 TNDDocumentState = dict[

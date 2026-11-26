@@ -34,7 +34,8 @@ from .indexer import (
     select_candidate_blocks,
 )
 from .layers import apply_rotary_emb
-from .runtime import ContextParallelAttentionState, TNDDocumentState
+from .model_args import ModelArgs
+from .runtime import ContextParallelAttentionState, TNDDocumentState, _tnd_indexer_state
 
 
 @dataclass
@@ -53,6 +54,10 @@ class CPAttention(Attention):
     """Attention that reads the KV prefix from an injected TND runtime."""
 
     cp_runtime = None
+
+    def __init__(self, layer_id: int, args: ModelArgs) -> None:
+        super().__init__(layer_id, args)
+        self.reuse_tnd_indexer_on_recompute = args.reuse_tnd_indexer_on_recompute
 
     def forward(
         self,
@@ -212,45 +217,17 @@ class CPAttention(Attention):
             return compressed, topk_state[segment.doc_id]
 
         indexer = self.indexer
+        if indexer.use_fused_lightning_indexer:
+            indices, candidates = self._index_document(
+                projection, index_key_state[segment.doc_id], candidate_state.get(segment.doc_id)
+            )
+            if indexer.is_candidate_source:
+                candidate_state[segment.doc_id] = candidates
+            topk_state[segment.doc_id] = indices
+            return compressed, indices
         query_index = indexer.wq_b(projection.qr).unflatten(-1, (indexer.n_local_heads, indexer.index_head_dim))
         query_index = apply_rotary_emb(query_index, projection.freqs_q)
         weights = indexer.weights_proj(projection.xs) * (indexer.softmax_scale * indexer.n_heads**-0.5)
-        if indexer.use_fused_lightning_indexer:
-            # The kernel derives the causal mask from the row index; keep document rows.
-            query_padded = query_index.new_zeros(1, segment.q_hi, *query_index.shape[2:])
-            query_padded[:, segment.q_lo : segment.q_hi] = query_index
-            weights_padded = weights.new_zeros(1, segment.q_hi, weights.shape[-1])
-            weights_padded[:, segment.q_lo : segment.q_hi] = weights
-            candidate_kwargs = {}
-            if indexer.uses_candidates:
-                # The source published padded rows in exactly this layout.
-                candidate_blocks, candidate_lengths = candidate_state[segment.doc_id]
-                candidate_kwargs = dict(
-                    candidate_block_size=indexer.candidate_block_size,
-                    candidate_block_indices=candidate_blocks,
-                    candidate_block_length=candidate_lengths,
-                )
-            elif indexer.is_candidate_source:
-                candidate_kwargs = dict(
-                    candidate_topk_blocks=indexer.candidate_topk_blocks,
-                    candidate_block_size=indexer.candidate_block_size,
-                )
-            indices, candidates, candidate_lengths = fused_lightning_indexer(
-                query_padded,
-                index_key_state[segment.doc_id][:, :rows],
-                weights_padded,
-                topk=indexer.index_topk,
-                compress_ratio=ratio,
-                index_offset=0,
-                attention_mask=None,
-                page_size=indexer.lightning_indexer_page_size,
-                **candidate_kwargs,
-            )
-            if indexer.is_candidate_source:
-                candidate_state[segment.doc_id] = (candidates, candidate_lengths)
-            indices = canonical_index_order(indices[:, segment.q_lo : segment.q_hi])
-            topk_state[segment.doc_id] = indices
-            return compressed, indices
         score = _compute_index_score(query_index, index_key_state[segment.doc_id], weights)
         visible = ((segment.q_lo + torch.arange(1, segment.q_hi - segment.q_lo + 1, device=device)) // ratio).unsqueeze(
             -1
@@ -274,6 +251,62 @@ class CPAttention(Attention):
             indices = torch.nn.functional.pad(indices, (0, indexer.index_topk - width), value=-1)
         topk_state[segment.doc_id] = indices
         return compressed, indices
+
+    @torch.no_grad()
+    def _index_document(self, projection, keys, candidates):
+        state = _tnd_indexer_state(self.cp_runtime) if self.reuse_tnd_indexer_on_recompute else {}
+        cache = state.get("cache")
+        position = state.get("position")
+        segment = projection.segment
+        key = (self.layer_id, segment.doc_id, segment.q_lo, segment.q_hi)
+        if position is not None:
+            if position >= len(cache) or cache[position][0] != key:
+                raise RuntimeError("TND indexer replay does not match the forward layer/document order.")
+            state["position"] += 1
+            return cache[position][1]
+        result = self._compute_fused_index(projection, keys, candidates)
+        if cache is not None:
+            cache.append((key, result))
+        return result
+
+    def _compute_fused_index(self, projection, keys, candidates):
+        segment = projection.segment
+        indexer = self.indexer
+        query_index = indexer.wq_b(projection.qr).unflatten(-1, (indexer.n_local_heads, indexer.index_head_dim))
+        query_index = apply_rotary_emb(query_index, projection.freqs_q)
+        weights = indexer.weights_proj(projection.xs) * (indexer.softmax_scale * indexer.n_heads**-0.5)
+        # The kernel derives the causal mask from the row index; keep document rows.
+        query_padded = query_index.new_zeros(1, segment.q_hi, *query_index.shape[2:])
+        query_padded[:, segment.q_lo : segment.q_hi] = query_index
+        weights_padded = weights.new_zeros(1, segment.q_hi, weights.shape[-1])
+        weights_padded[:, segment.q_lo : segment.q_hi] = weights
+        candidate_kwargs = {}
+        if indexer.uses_candidates:
+            # The source published padded rows in this document layout.
+            candidate_blocks, candidate_lengths = candidates
+            candidate_kwargs = {
+                "candidate_block_size": indexer.candidate_block_size,
+                "candidate_block_indices": candidate_blocks,
+                "candidate_block_length": candidate_lengths,
+            }
+        elif indexer.is_candidate_source:
+            candidate_kwargs = {
+                "candidate_topk_blocks": indexer.candidate_topk_blocks,
+                "candidate_block_size": indexer.candidate_block_size,
+            }
+        indices, candidates, candidate_lengths = fused_lightning_indexer(
+            query_padded,
+            keys[:, : segment.q_hi // self.compress_ratio],
+            weights_padded,
+            topk=indexer.index_topk,
+            compress_ratio=self.compress_ratio,
+            index_offset=0,
+            attention_mask=None,
+            page_size=indexer.lightning_indexer_page_size,
+            **candidate_kwargs,
+        )
+        indices = canonical_index_order(indices[:, segment.q_lo : segment.q_hi])
+        return indices, (candidates, candidate_lengths)
 
     def _apply_attention(self, projections, query, raw, compressed, indices, positions, cu_seqlens) -> torch.Tensor:
         ratio = self.compress_ratio

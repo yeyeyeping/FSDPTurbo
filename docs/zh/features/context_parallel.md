@@ -256,7 +256,7 @@ packed-TND的关键约束与行为：
 3. `data.batch_size`必须为1，`ulysses_parallel_size`与`kcp_parallel_size`必须为1。
 4. loss在完整流上真正移位并按文档边界屏蔽，再按全局有效token数归一化，与BSND路径的归一化口径一致。
 5. 图文（image批次）在packed-TND下由`TNDVisionTransformer`按本rank的切点取图像的本地交集写入，图像跨度可以跨rank；`images`与`token_types`必须成对出现。
-6. 支持按Block开启`memory.recompute`：设置`flatten_inputs: true`、`early_stop: false`，并匹配`model.layers.{*}`或具体层。跨层KV与索引状态作为显式输入输出传递，每层复制文档状态容器并保留张量的梯度连接，避免重放读到后续源层覆盖的状态；反向重放仍会重新计算indexer。
+6. 支持按Block开启`memory.recompute`：设置`flatten_inputs: true`、`early_stop: false`，并匹配`model.layers.{*}`或具体层。跨层KV与索引状态作为显式输入输出传递，每层复制文档状态容器并保留张量的梯度连接，避免重放读到后续源层覆盖的状态；反向默认重新计算indexer，可通过下文的模型开关复用索引结果。
 7. 支持`memory.chunk_loss`：先对完整labels移位并屏蔽文档边界，按runtime切点取本地目标，通过`local_shift_labels`传给`cp_chunk_lm_loss`，并通过`num_items_in_batch`传入全局有效目标数；与BSND共用输出头分块计算、CP归约和梯度补偿。支持不等长shard及全忽略标签。上游数据处理须将padding标签设为`-100`，runtime保留完整labels。
 
 ```yaml
@@ -278,3 +278,11 @@ memory:
 ```
 
 packed-TND的runtime由 `tnd.py` 统一装配：CP阶段调用 `install_tnd_context_parallel(model, group, cp_plan)`，把runtime挂到模型后返回同一个模型；trainer只需调用 `split_tnd_batch(model, batch)` 取本rank的切分，非packed-TND批次返回`None`。runtime的查找、布局判断和分段逻辑都留在`tnd.py`，trainer不感知模型包装层级。
+
+### TND indexer结果缓存
+
+模型参数`reuse_tnd_indexer_on_recompute`默认为`false`，只接受布尔值。启用后，packed-TND的fused indexer在原始前向保存top-k索引和候选块，Block重计算按层号、文档号和查询区间复用这些无梯度结果，省去反向中的indexer查询投影和索引选择。压缩KV的梯度连接仍由显式跨层状态保留。缓存以额外的索引显存换取重计算时间；eager indexer和BSND路径不使用该缓存。
+
+Turbo示例沿用模型参数加载入口：在`model.config_path`指向的模型JSON中加入`"reuse_tnd_indexer_on_recompute": true`，或在Python中传入`ModelArgs(reuse_tnd_indexer_on_recompute=True)`。同时开启训练YAML中的`model.use_fused_lightning_indexer: true`和上文的Block重计算配置。该开关属于模型参数，不是`FSDPTurboConfig`字段；未开启重计算时不保存索引结果。
+
+缓存按批次管理，`TNDRuntime.start_batch`创建新缓存状态；同一计算图的重复backward会从各自Block的起点重新读取。重放顺序不匹配时报错，重放正常结束或异常退出时均清除游标。使用非嵌套Block checkpoint，并在开始下一批次前完成当前批次的backward。可与`memory.chunk_loss`同时使用。

@@ -30,16 +30,17 @@ from torch.distributed.tensor import DTensor
 from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
 from transformers.utils import ModelOutput
 
+from fsdp_turbo.memory.chunk_loss.chunk_loss import calculate_lm_loss
+from fsdp_turbo.memory.chunk_loss.chunk_loss import chunk_loss as compute_chunk_loss
 from fsdp_turbo.memory.chunk_loss.chunkloss_lm_head import apply_chunkloss_module
-from fsdp_turbo.memory.chunk_loss.chunk_loss import calculate_lm_loss, chunk_loss as compute_chunk_loss
 from fsdp_turbo.memory.recompute.recompute import register_replay_context
 from fsdp_turbo.ops.indexer_kl_metric import current_indexer_kl_metrics
-from fsdp_turbo.ops.sparse_indexer_loss import collect_indexer_gradients
 from fsdp_turbo.ops.registry import Backend, validate_op_backends
-
-from .engram.host_offload_engram import HostOffloadEngram
+from fsdp_turbo.ops.sparse_indexer_loss import collect_indexer_gradients
 
 from . import model as reference_model
+from .engram.host_offload_engram import HostOffloadEngram
+from .runtime import _TNDIndexerReplay
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
@@ -76,6 +77,17 @@ def _shared_attn_replay_isolation(module):
         return nullcontext()
     runtime = reference_model.shared_attn
     return runtime.replay_window(runtime.snapshot())
+
+
+@register_replay_context
+def _tnd_indexer_replay_context(module):
+    """Optionally reuse indexer results while replaying a TND layer."""
+    if module is not None:
+        for child in module.modules():
+            runtime = getattr(child, "cp_runtime", None)
+            if runtime is not None and getattr(child, "reuse_tnd_indexer_on_recompute", False):
+                return _TNDIndexerReplay(runtime)
+    return nullcontext()
 
 
 @dataclass
