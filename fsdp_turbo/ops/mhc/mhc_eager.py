@@ -53,6 +53,41 @@ def _hc_split_sinkhorn(
     return pre.to(output_dtype), post.to(output_dtype), comb.to(output_dtype)
 
 
+def _project_sinkhorn(
+    x: torch.Tensor,
+    phi: torch.Tensor,
+    alpha: torch.Tensor,
+    bias: torch.Tensor,
+    hc_mult: int,
+    num_iters: int,
+    hc_eps: float,
+    norm_eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    flat_x = x.flatten(-2).float()
+    inv_rms = torch.rsqrt(flat_x.square().mean(dim=-1, keepdim=True) + norm_eps)
+    mixes = F.linear(flat_x, phi.float()) * inv_rms
+    return _hc_split_sinkhorn(mixes, alpha, bias, hc_mult=hc_mult, sinkhorn_iters=num_iters, eps=hc_eps)
+
+
+@register_op("mhc_pre_sinkhorn", "eager")
+def mhc_pre_sinkhorn(
+    x: torch.Tensor,
+    phi: torch.Tensor,
+    alpha: torch.Tensor,
+    bias: torch.Tensor,
+    *,
+    hc_mult: int = 4,
+    num_iters: int = 20,
+    hc_eps: float = 1e-6,
+    norm_eps: float = 1e-6,
+    sequence_tile_size: int = 2048,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Collapse with current pre weights; sequence tiling applies to AscendC."""
+    h_pre, h_post, h_res = _project_sinkhorn(x, phi, alpha, bias, hc_mult, num_iters, hc_eps, norm_eps)
+    h_in = torch.sum(h_pre.unsqueeze(-1) * x.float(), dim=-2).to(x.dtype)
+    return h_in, h_post, h_res
+
+
 @register_op("mhc_pre_sinkhorn_premix", "eager")
 def mhc_pre_sinkhorn_premix(
     x: torch.Tensor,
@@ -68,10 +103,7 @@ def mhc_pre_sinkhorn_premix(
     sequence_tile_size: int = 2048,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Match reference arithmetic; sequence_tile_size applies only to AscendC."""
-    flat_x = x.flatten(-2).float()
-    inv_rms = torch.rsqrt(flat_x.square().mean(dim=-1, keepdim=True) + norm_eps)
-    mixes = F.linear(flat_x, phi.float()) * inv_rms
-    h_pre, h_post, h_res = _hc_split_sinkhorn(mixes, alpha, bias, hc_mult=hc_mult, sinkhorn_iters=num_iters, eps=hc_eps)
+    h_pre, h_post, h_res = _project_sinkhorn(x, phi, alpha, bias, hc_mult, num_iters, hc_eps, norm_eps)
     h_in = torch.sum(premix.unsqueeze(-1) * x.float(), dim=-2).to(x.dtype)
     return h_in, h_post, h_res, h_pre
 

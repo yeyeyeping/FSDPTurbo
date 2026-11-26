@@ -21,6 +21,39 @@ from fsdp_turbo.ops.registry import dispatch_op
 from . import mhc_ascendc, mhc_eager, mhc_tilekernels  # noqa: F401
 
 
+def mhc_pre_sinkhorn(
+    x: torch.Tensor,
+    phi: torch.Tensor,
+    alpha: torch.Tensor,
+    bias: torch.Tensor,
+    *,
+    hc_mult: int = 4,
+    num_iters: int = 20,
+    hc_eps: float = 1e-6,
+    norm_eps: float = 1e-6,
+    sequence_tile_size: int = 2048,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Project and collapse streams using this call's Sinkhorn pre weights.
+
+    x is [B,S,N,D], phi [N*N+2*N,N*D], alpha [3], bias [N*N+2*N].
+    Returns h_in [B,S,D] in x.dtype and FP32 h_post [B,S,N] and
+    h_res [B,S,N,N]. All four inputs receive gradients. AscendC sequence
+    tiles bound saved activation memory; zero disables tiling.
+    """
+    return dispatch_op(
+        "mhc_pre_sinkhorn",
+        x,
+        phi,
+        alpha,
+        bias,
+        hc_mult=hc_mult,
+        num_iters=num_iters,
+        hc_eps=hc_eps,
+        norm_eps=norm_eps,
+        sequence_tile_size=sequence_tile_size,
+    )
+
+
 def mhc_pre_sinkhorn_premix(
     x: torch.Tensor,
     phi: torch.Tensor,

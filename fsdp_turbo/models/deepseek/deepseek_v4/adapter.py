@@ -173,7 +173,11 @@ def build_deepseek_v4_model_args(
     indexer_loss_coeff: float = 1.0,
     use_fused_rmsnorm: bool = True,
 ) -> DeepseekV4Config:
-    """Build the reduced DeepSeek-V4-Flash config with model-owned options."""
+    """Build model-owned options with registered mHC calls enabled by default.
+
+    Callers apply process-wide backends explicitly with set_ops_backend_config;
+    constructing the config or model does not change backend selections.
+    """
     model_args = DeepseekV4Config(
         **_REFERENCE_MODEL_KWARGS,
         index_topk=index_topk,

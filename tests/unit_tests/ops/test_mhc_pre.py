@@ -8,6 +8,8 @@ These tests call the AscendC adapter directly on CPU, replacing the CANN
 operators with an equivalent torch reference implementation.
 """
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -67,7 +69,7 @@ class _CpuMhcOps:
         for _ in range(num_iters - 1):
             comb = comb / (comb.sum(dim=-1, keepdim=True) + hc_eps)
             comb = comb / (comb.sum(dim=-2, keepdim=True) + hc_eps)
-        h_in = _reference_collapse(x, premix)
+        h_in = _reference_collapse(x, h_pre if premix is None else premix)
         return h_in, h_post, comb.flatten(-2), h_pre
 
     def pre(self, x, phi, alpha, bias, premix, hc_mult, num_iters, hc_eps, norm_eps, is_training):
@@ -113,7 +115,7 @@ class _CpuMhcOps:
 def fixture_cpu_mhc_ops(monkeypatch):
     """Swap the CANN operators and the NPU-only input validation for CPU stand-ins."""
     ops = _CpuMhcOps()
-    monkeypatch.setattr(mhc_ascendc, "_get_mhc_ops", lambda: ops)
+    monkeypatch.setattr(mhc_ascendc, "_get_mhc_ops", lambda name: (ops.pre, ops.pre_backward))
     monkeypatch.setattr(mhc_ascendc, "_validate_pre_inputs", lambda *args, **kwargs: None)
     return ops
 
@@ -235,3 +237,149 @@ def test_mhc_pre_ascendc_tiled_supports_outer_recompute(cpu_mhc_ops):
     _reference_pre(*reference_inputs[:4]).sum().backward()
     for actual, expected in zip(inputs[:4], reference_inputs[:4], strict=True):
         torch.testing.assert_close(actual.grad, expected.grad, rtol=1e-5, atol=1e-5)
+
+
+class _CpuSinkhornOps:
+    """Stand-in for the standard CANN current-pre forward/backward schemas."""
+
+    def __init__(self):
+        self._config = None
+        self.grad_h_in = None
+
+    def pre(self, x, phi, alpha, bias, hc_mult, num_iters, hc_eps, norm_eps, is_training):
+        assert is_training
+        self._config = (hc_mult, num_iters, hc_eps, norm_eps)
+        h_in, h_post, h_res, h_pre = _CpuMhcOps._forward_math(
+            x, phi, alpha, bias, None, hc_mult, num_iters, hc_eps, norm_eps
+        )
+        flat_x = x.flatten(-2).float()
+        inv_rms = torch.rsqrt(flat_x.square().mean(dim=-1, keepdim=True) + norm_eps)
+        return h_in, h_post, h_res, h_pre, flat_x, inv_rms, flat_x.sum(-1), flat_x.square().sum(-1)
+
+    def pre_backward(
+        self,
+        grad_h_in,
+        grad_h_post,
+        grad_h_res,
+        x,
+        phi,
+        alpha,
+        bias,
+        h_pre,
+        hc_before_norm,
+        inv_rms,
+        sum_out,
+        norm_out,
+        hc_eps,
+    ):
+        self.grad_h_in = grad_h_in
+        hc_mult, num_iters, _, norm_eps = self._config
+        with torch.enable_grad():
+            inputs = [tensor.detach().clone().requires_grad_(True) for tensor in (x, phi, alpha, bias)]
+            outputs = _CpuMhcOps._forward_math(*inputs, None, hc_mult, num_iters, hc_eps, norm_eps)[:3]
+            return torch.autograd.grad(outputs, inputs, (grad_h_in, grad_h_post, grad_h_res.flatten(-2)))
+
+
+@pytest.fixture(name="cpu_sinkhorn_ops")
+def fixture_cpu_sinkhorn_ops(monkeypatch):
+    ops = _CpuSinkhornOps()
+
+    def get_ops(name):
+        assert name == "mhc_pre_sinkhorn"
+        return ops.pre, ops.pre_backward
+
+    monkeypatch.setattr(mhc_ascendc, "_get_mhc_ops", get_ops)
+    monkeypatch.setattr(mhc_ascendc, "_validate_pre_inputs", lambda *args, **kwargs: None)
+    return ops
+
+
+@pytest.mark.parametrize("tile_size", [0, 2])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_v4_current_pre_collapse_backpropagates_through_native_adapter(cpu_sinkhorn_ops, monkeypatch, tile_size, dtype):
+    """V4 uses the standard pre operator's collapsed output and native backward."""
+    from transformers.models.deepseek_v4.configuration_deepseek_v4 import DeepseekV4Config
+    from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4HyperConnection
+
+    from fsdp_turbo.models.deepseek.deepseek_v4 import modeling
+
+    def native_pre(*args, **kwargs):
+        assert len(args) == 4
+        return mhc_ascendc.mhc_pre_sinkhorn(*args, sequence_tile_size=tile_size, **kwargs)
+
+    monkeypatch.setattr(modeling, "mhc_pre_sinkhorn", native_pre)
+    torch.manual_seed(9)
+    config = DeepseekV4Config(hidden_size=8, hc_mult=4, hc_sinkhorn_iters=20)
+    reference = DeepseekV4HyperConnection(config).to(dtype)
+    for parameter in reference.parameters():
+        torch.nn.init.uniform_(parameter, -0.5, 0.5)
+    fused = modeling.DeepseekV4HyperConnection(config).to(dtype)
+    fused.load_state_dict(reference.state_dict())
+    inputs = torch.randn(1, 5, 4, 8, dtype=dtype, requires_grad=True)
+    reference_inputs = inputs.detach().clone().requires_grad_()
+    actual = fused(inputs)
+    expected = reference(reference_inputs)
+    with torch.no_grad():
+        inference_outputs = fused(inputs)
+    for output, inference_output in zip(actual, inference_outputs, strict=True):
+        torch.testing.assert_close(output, inference_output, rtol=0, atol=0)
+    upstream = tuple(torch.randn_like(output) for output in actual)
+    actual_gradients = torch.autograd.grad(actual, (inputs, *fused.parameters()), upstream)
+    expected_gradients = torch.autograd.grad(expected, (reference_inputs, *reference.parameters()), upstream)
+    assert cpu_sinkhorn_ops.grad_h_in is not None and cpu_sinkhorn_ops.grad_h_in.norm() > 0
+    tolerance = 1e-2 if dtype == torch.bfloat16 else 2e-5
+    for output, reference_output in zip(actual, expected, strict=True):
+        torch.testing.assert_close(output, reference_output, rtol=2e-5, atol=2e-6)
+    for gradient, reference_gradient in zip(actual_gradients, expected_gradients, strict=True):
+        torch.testing.assert_close(gradient, reference_gradient, rtol=tolerance, atol=tolerance * 0.1)
+
+
+@pytest.mark.parametrize("output_index", [0, 1, 2])
+@pytest.mark.parametrize("tile_size", [0, 2])
+def test_standard_pre_unused_outputs_and_outer_recompute(cpu_sinkhorn_ops, output_index, tile_size):
+    inputs = _clone_with_grad(_make_inputs(seed=13, batch=1, seq=5)[:4])
+    output = checkpoint(
+        lambda *tensors: mhc_ascendc.mhc_pre_sinkhorn(*tensors, sequence_tile_size=tile_size)[output_index],
+        *inputs,
+        use_reentrant=False,
+    )
+    upstream = torch.randn_like(output)
+    actual = torch.autograd.grad(output, inputs, upstream)
+    reference_inputs = _clone_with_grad(_make_inputs(seed=13, batch=1, seq=5)[:4])
+    from fsdp_turbo.ops.mhc.mhc_eager import mhc_pre_sinkhorn
+
+    expected_output = mhc_pre_sinkhorn(*reference_inputs)[output_index]
+    expected = torch.autograd.grad(expected_output, reference_inputs, upstream)
+    torch.testing.assert_close(output, expected_output)
+    for gradient, reference_gradient in zip(actual, expected, strict=True):
+        torch.testing.assert_close(gradient, reference_gradient, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("operator_name", ["mhc_pre_sinkhorn", "mhc_pre_sinkhorn_premix", "mhc_post"])
+def test_native_loader_resolves_only_requested_operator_pair(monkeypatch, operator_name):
+    forward, backward = object(), object()
+    names = (operator_name, f"{operator_name}_backward")
+    namespace = SimpleNamespace(**{name: SimpleNamespace(default=op) for name, op in zip(names, (forward, backward))})
+    monkeypatch.setattr(torch.ops, "cann_ops_transformer", namespace)
+    requested = []
+
+    class Exports:
+        def __getattr__(self, name):
+            requested.append(name)
+            if name not in names:
+                raise AttributeError(name)
+            return object()
+
+    def import_package(name):
+        if name == "cann_ops_transformer":
+            return object()
+        if name == "cann_ops_transformer.ops":
+            return Exports()
+        raise ImportError(name)
+
+    monkeypatch.setattr(mhc_ascendc, "import_module", import_package)
+    mhc_ascendc._get_mhc_ops.cache_clear()
+    try:
+        assert mhc_ascendc._get_mhc_ops(operator_name) == (forward, backward)
+        assert requested == list(names)
+    finally:
+        mhc_ascendc._get_mhc_ops.cache_clear()

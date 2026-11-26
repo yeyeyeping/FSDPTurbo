@@ -14,6 +14,6 @@
 
 """Public mHC operator interfaces."""
 
-from .mhc import mhc_post, mhc_pre_sinkhorn_premix
+from .mhc import mhc_post, mhc_pre_sinkhorn, mhc_pre_sinkhorn_premix
 
-__all__ = ["mhc_post", "mhc_pre_sinkhorn_premix"]
+__all__ = ["mhc_post", "mhc_pre_sinkhorn", "mhc_pre_sinkhorn_premix"]

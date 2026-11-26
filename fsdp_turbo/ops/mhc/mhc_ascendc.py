@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from functools import lru_cache
 from importlib import import_module
 
@@ -24,23 +25,10 @@ from torch.utils.checkpoint import checkpoint
 from fsdp_turbo.ops.registry import register_op
 
 
-class _MhcOps:
-    def __init__(self, pre, pre_backward, post, post_backward):
-        self.pre = pre
-        self.pre_backward = pre_backward
-        self.post = post
-        self.post_backward = post_backward
-
-
-@lru_cache(maxsize=1)
-def _get_mhc_ops() -> _MhcOps:
+@lru_cache(maxsize=None)
+def _get_mhc_ops(operator_name: str) -> tuple[Callable, Callable]:
     errors = []
-    operator_names = (
-        "mhc_pre_sinkhorn_premix",
-        "mhc_pre_sinkhorn_premix_backward",
-        "mhc_post",
-        "mhc_post_backward",
-    )
+    operator_names = (operator_name, f"{operator_name}_backward")
     for registration_package in (
         "cann_ops_transformer_customize",
         "cann_ops_transformer_custom",
@@ -56,14 +44,14 @@ def _get_mhc_ops() -> _MhcOps:
         except ImportError as error:
             errors.append(f"{registration_package}.ops: {error!r}")
             ops = None
-        for operator_name in operator_names:
+        for name in operator_names:
             try:
                 # Lazy exports and entry points register operators in the
                 # shared torch.ops.cann_ops_transformer namespace.
-                getattr(ops, operator_name)
+                getattr(ops, name)
             except (ImportError, AttributeError) as error:
-                errors.append(f"{registration_package}.ops.{operator_name}: {error!r}")
-                module_name = f"{registration_package}.ops.mhc.{operator_name}"
+                errors.append(f"{registration_package}.ops.{name}: {error!r}")
+                module_name = f"{registration_package}.ops.mhc.{name}"
                 try:
                     # Experimental operators may be absent from lazy exports.
                     import_module(module_name)
@@ -72,19 +60,53 @@ def _get_mhc_ops() -> _MhcOps:
 
     try:
         namespace = torch.ops.cann_ops_transformer
-        return _MhcOps(
-            namespace.mhc_pre_sinkhorn_premix.default,
-            namespace.mhc_pre_sinkhorn_premix_backward.default,
-            namespace.mhc_post.default,
-            namespace.mhc_post_backward.default,
-        )
+        return tuple(getattr(namespace, name).default for name in operator_names)
     except AttributeError as error:
         raise ModuleNotFoundError(
-            "The mHC ascendc backend requires mhc_pre_sinkhorn_premix, "
-            "mhc_pre_sinkhorn_premix_backward, mhc_post and mhc_post_backward from "
-            "matching cann_ops_transformer packages, including experimental premix "
-            "forward/backward operators (Ascend 950 requires PR #13280). " + "; ".join(errors)
+            f"The mHC ascendc backend requires {operator_names[0]} and "
+            f"{operator_names[1]} from matching cann_ops_transformer packages. " + "; ".join(errors)
         ) from error
+
+
+class _MhcPreSinkhornFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, phi, alpha, bias, hc_mult, num_iters, hc_eps, norm_eps):
+        forward, _ = _get_mhc_ops("mhc_pre_sinkhorn")
+        h_in, h_post, h_res, h_pre, hc_before_norm, inv_rms, sum_out, norm_out = forward(
+            x, phi, alpha, bias, hc_mult, num_iters, hc_eps, norm_eps, True
+        )
+        ctx.save_for_backward(x, phi, alpha, bias, h_pre, hc_before_norm, inv_rms, sum_out, norm_out)
+        ctx.hc_eps = hc_eps
+        ctx.set_materialize_grads(False)
+        return h_in, h_post, h_res
+
+    @staticmethod
+    def backward(ctx, grad_h_in, grad_h_post, grad_h_res):
+        x, phi, alpha, bias, h_pre, hc_before_norm, inv_rms, sum_out, norm_out = ctx.saved_tensors
+        if grad_h_in is None:
+            grad_h_in = torch.zeros_like(x.select(-2, 0))
+        if grad_h_post is None:
+            grad_h_post = torch.zeros_like(h_pre)
+        if grad_h_res is None:
+            grad_h_res = h_pre.new_zeros((*h_pre.shape[:-1], h_pre.shape[-1] ** 2))
+        _, backward = _get_mhc_ops("mhc_pre_sinkhorn")
+        # Current-pre collapse and its projection gradient are owned by CANN.
+        gradients = backward(
+            grad_h_in.contiguous(),
+            grad_h_post.contiguous(),
+            grad_h_res.unflatten(-1, (h_pre.shape[-1], h_pre.shape[-1])).contiguous(),
+            x,
+            phi,
+            alpha,
+            bias,
+            h_pre,
+            hc_before_norm,
+            inv_rms,
+            sum_out,
+            norm_out,
+            ctx.hc_eps,
+        )
+        return (*gradients, None, None, None, None)
 
 
 class _MhcPreSinkhornPremixFunction(torch.autograd.Function):
@@ -101,8 +123,8 @@ class _MhcPreSinkhornPremixFunction(torch.autograd.Function):
         hc_eps,
         norm_eps,
     ):
-        ops = _get_mhc_ops()
-        outputs = ops.pre(
+        forward, _ = _get_mhc_ops("mhc_pre_sinkhorn_premix")
+        outputs = forward(
             x,
             phi,
             alpha,
@@ -172,7 +194,8 @@ class _MhcPreSinkhornPremixFunction(torch.autograd.Function):
         # The premix backward handles both the external collapse weights and
         # the cross-layer gradient of this call's h_pre. Its h_res contract is
         # [B,S,N,N], while the raw forward returns [B,S,N*N].
-        grad_x, grad_phi, grad_alpha, grad_bias, grad_premix = _get_mhc_ops().pre_backward(
+        _, backward = _get_mhc_ops("mhc_pre_sinkhorn_premix")
+        grad_x, grad_phi, grad_alpha, grad_bias, grad_premix = backward(
             grad_h_in.contiguous(),
             grad_h_post.contiguous(),
             grad_h_res.unflatten(-1, (h_pre.shape[-1], h_pre.shape[-1])).contiguous(),
@@ -205,14 +228,16 @@ class _MhcPreSinkhornPremixFunction(torch.autograd.Function):
 class _MhcPostFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, residual, h_res, h_out, h_post):
-        output = _get_mhc_ops().post(residual, h_res, h_out, h_post)
+        forward, _ = _get_mhc_ops("mhc_post")
+        output = forward(residual, h_res, h_out, h_post)
         ctx.save_for_backward(residual, h_res, h_out, h_post)
         return output
 
     @staticmethod
     def backward(ctx, grad_output):
         residual, h_res, h_out, h_post = ctx.saved_tensors
-        return _get_mhc_ops().post_backward(grad_output.contiguous(), residual, h_res, h_out, h_post)
+        _, backward = _get_mhc_ops("mhc_post")
+        return backward(grad_output.contiguous(), residual, h_res, h_out, h_post)
 
 
 def _validate_pre_inputs(
@@ -220,7 +245,7 @@ def _validate_pre_inputs(
     phi: torch.Tensor,
     alpha: torch.Tensor,
     bias: torch.Tensor,
-    premix: torch.Tensor,
+    premix: torch.Tensor | None,
     hc_mult: int,
     num_iters: int,
 ) -> None:
@@ -233,10 +258,50 @@ def _validate_pre_inputs(
         raise ValueError(f"MHC phi must have shape {(expected_mix, hc_mult * x.shape[-1])}, got {tuple(phi.shape)}")
     if alpha.shape != (3,) or bias.shape != (expected_mix,):
         raise ValueError("MHC alpha/bias shapes do not match hc_mult")
-    if premix.shape != x.shape[:-1]:
+    if premix is not None and premix.shape != x.shape[:-1]:
         raise ValueError(f"MHC premix must have shape {tuple(x.shape[:-1])}, got {tuple(premix.shape)}")
     if hc_mult != 4 or num_iters != 20:
         raise ValueError("Fused MHC operators currently require hc_mult=4 and num_iters=20")
+
+
+@register_op("mhc_pre_sinkhorn", "ascendc", devices=("npu",))
+def mhc_pre_sinkhorn(
+    x: torch.Tensor,
+    phi: torch.Tensor,
+    alpha: torch.Tensor,
+    bias: torch.Tensor,
+    *,
+    hc_mult: int = 4,
+    num_iters: int = 20,
+    hc_eps: float = 1e-6,
+    norm_eps: float = 1e-6,
+    sequence_tile_size: int = 2048,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fuse current-pre collapse and its backward without a premix input.
+
+    Long sequences use recomputed token tiles to bound FP32 activation memory.
+    """
+    _validate_pre_inputs(x, phi, alpha, bias, None, hc_mult, num_iters)
+    phi, alpha, bias = (tensor.float().contiguous() for tensor in (phi, alpha, bias))
+
+    def forward_tile(tile_x, tile_phi, tile_alpha, tile_bias):
+        h_in, h_post, h_res = _MhcPreSinkhornFunction.apply(
+            tile_x.contiguous(), tile_phi, tile_alpha, tile_bias, hc_mult, num_iters, hc_eps, norm_eps
+        )
+        return h_in, h_post, h_res.unflatten(-1, (hc_mult, hc_mult))
+
+    if sequence_tile_size and x.shape[1] > sequence_tile_size:
+        output_chunks = ([], [], [])
+        for start in range(0, x.shape[1], sequence_tile_size):
+            tile_inputs = (x[:, start : start + sequence_tile_size], phi, alpha, bias)
+            if torch.is_grad_enabled():
+                outputs = checkpoint(forward_tile, *tile_inputs, use_reentrant=False, preserve_rng_state=False)
+            else:
+                outputs = forward_tile(*tile_inputs)
+            for chunks, output in zip(output_chunks, outputs, strict=True):
+                chunks.append(output)
+        return tuple(torch.cat(chunks, dim=1) for chunks in output_chunks)
+    return forward_tile(x, phi, alpha, bias)
 
 
 @register_op("mhc_pre_sinkhorn_premix", "ascendc", devices=("npu",))
@@ -335,4 +400,4 @@ def mhc_post(
     )
 
 
-__all__ = ["mhc_post", "mhc_pre_sinkhorn_premix"]
+__all__ = ["mhc_post", "mhc_pre_sinkhorn", "mhc_pre_sinkhorn_premix"]

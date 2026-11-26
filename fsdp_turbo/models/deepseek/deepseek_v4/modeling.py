@@ -53,6 +53,7 @@ from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
     DeepseekV4CSACompressor as HFDeepseekV4CSACompressor,
     DeepseekV4HCACompressor as HFDeepseekV4HCACompressor,
     DeepseekV4DecoderLayer as HFDeepseekV4DecoderLayer,
+    DeepseekV4HyperConnection as HFDeepseekV4HyperConnection,
     DeepseekV4Experts as HFDeepseekV4Experts,
     DeepseekV4ForCausalLM as HFDeepseekV4ForCausalLM,
     DeepseekV4Model as HFDeepseekV4Model,
@@ -72,6 +73,7 @@ from fsdp_turbo.distributed.expert_parallel.utils import (
 )
 from fsdp_turbo.ops.rope import rope
 from fsdp_turbo.ops.moe import grouped_matmul
+from fsdp_turbo.ops.mhc import mhc_post, mhc_pre_sinkhorn
 from fsdp_turbo.ops.lightning_indexer_v2 import lightning_indexer_v2
 from fsdp_turbo.ops.rms_norm import rms_norm
 from fsdp_turbo.ops.indexer_kl_metric import indexer_kl_metric
@@ -856,15 +858,48 @@ class DeepseekV4SparseMoeBlock(HFDeepseekV4SparseMoeBlock):
 # routed call hits ``self.experts`` -> the FSDPTurbo subclass.
 
 
-class DeepseekV4DecoderLayer(HFDeepseekV4DecoderLayer):
-    """Decoder block with FSDPTurbo attention and routed experts."""
+class DeepseekV4HyperConnection(HFDeepseekV4HyperConnection):
+    """Use registered mHC coefficients with V4's current-sublayer collapse."""
 
-    def __init__(self, config: DeepseekV4Config, layer_idx: int):
+    def forward(self, hidden_streams: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return FP32 post/mixer coefficients and collapsed activation streams."""
+        collapsed, post, comb = mhc_pre_sinkhorn(
+            hidden_streams,
+            self.fn,
+            self.scale,
+            self.base,
+            hc_mult=self.hc_mult,
+            num_iters=self.hc_sinkhorn_iters,
+            hc_eps=self.hc_eps,
+            norm_eps=self.input_norm.eps,
+        )
+        return post, comb, collapsed
+
+
+class DeepseekV4DecoderLayer(HFDeepseekV4DecoderLayer):
+    """Decoder block with FSDPTurbo attention, experts and registered mHC ops."""
+
+    def __init__(self, config: DeepseekV4Config, layer_idx: int) -> None:
+        """Assemble model subclasses; the ops registry selects mHC backends."""
         super().__init__(config, layer_idx)
         self.self_attn = DeepseekV4Attention(config, layer_idx)
         self.mlp = DeepseekV4SparseMoeBlock(config, layer_idx)
+        self.attn_hc = DeepseekV4HyperConnection(config)
+        self.ffn_hc = DeepseekV4HyperConnection(config)
 
-    # ``forward`` is inherited (flow through attn_hc / self_attn / ffn_hc / mlp).
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        input_ids: torch.Tensor | None = None,
+        **kwargs: object,
+    ) -> torch.Tensor:
+        """Apply current-sublayer mHC and mix residuals through registered post ops."""
+        post, comb, collapsed = self.attn_hc(hidden_states)
+        attn_output, _ = self.self_attn(self.input_layernorm(collapsed), **kwargs)
+        hidden_states = mhc_post(attn_output, hidden_states, post, comb)
+        post, comb, collapsed = self.ffn_hc(hidden_states)
+        mlp_output = self.mlp(self.post_attention_layernorm(collapsed), input_ids=input_ids)
+        return mhc_post(mlp_output, hidden_states, post, comb)
 
 
 @dataclass

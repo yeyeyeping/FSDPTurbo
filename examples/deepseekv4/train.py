@@ -45,6 +45,7 @@ from fsdp_turbo.models.deepseek.deepseek_v4 import (
     prepare_deepseek_v4_model_for_fsdp,
 )
 from fsdp_turbo.training.trainer import BaseTrainer
+from fsdp_turbo.ops import set_ops_backend_config
 from fsdp_turbo.utils.log import print_rank
 
 from load_weights import load_weights_into
@@ -149,10 +150,12 @@ class DeepseekV4Trainer(BaseTrainer):
             self.config.model.tokenizer_name_or_path,
         )
 
-    def build_model(self):
+    def build_model(self) -> torch.nn.Module:
+        """Apply process-wide backends and build the model with training parallelism."""
         from fsdp_turbo.fsdp_turbo import FSDPTurbo
 
         print_rank(logger.info, "> Building DeepSeek-V4-Flash reference model (transformers >= 5.8.1)...")
+        set_ops_backend_config(self.config.ops)
         training_model = build_deepseek_v4_model(
             model_args=self._model_args(),
             tokenizer=self.tokenizer,
