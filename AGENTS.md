@@ -18,7 +18,7 @@ your harness has already loaded it into context, treat the loaded content as
 authoritative; if you cannot confirm that, read the file from disk. Do not rely on
 this file as a substitute — it is only a pointer and a summary.
 
-The guide currently defines 25 rules grouped into 9 categories: device and backend
+The guide currently defines 26 rules grouped into 9 categories: device and backend
 (`torch.accelerator` abstraction, `torch_npu` import isolation, fused-operator
 registration with an `eager` fallback, and one directory per operator with
 `<op>.py` as the interface plus `<op>_<implementation>.py` per implementation
@@ -37,8 +37,10 @@ environment variables centralized with new ones strongly discouraged), code styl
 English and sparse comments), interfaces and docs (type annotations and docstrings
 on public APIs, docs kept in sync with code), documentation conventions (no spaces
 between Chinese and English, standard product terms instead of A2/A3/A5, no
-numbered feature-doc titles), collaboration (a fresh AI review session before
-opening a PR), and security (no unsafe deserialization or command execution).
+numbered feature-doc titles, and leaving `docs/zh/_menu.md` / `docs/en/_menu.md`
+untouched because they are manually curated lists of commercially released
+features), collaboration (a fresh AI review session before opening a PR), and
+security (no unsafe deserialization or command execution).
 
 ## Required behavior
 
@@ -71,8 +73,9 @@ opening a PR), and security (no unsafe deserialization or command execution).
    - a new operator added as a single `ops/<op>.py` file instead of the
      `ops/<op>/` directory (`<op>.py` interface plus `<op>_<implementation>.py`
      per backend, as in `fsdp_turbo/ops/mhc/`);
-   - code changes without the matching documentation update (and, for new docs,
-     a `docs/zh/_menu.md` entry);
+   - code changes without the matching documentation update;
+   - editing `docs/zh/_menu.md` or `docs/en/_menu.md`, which are manually curated
+     lists of commercially released features;
    - `torch.load(..., weights_only=False)` on untrusted files, `pickle.load`,
      `eval`/`exec`, `os.system`, or `shell=True`;
    - comments or docstrings written in Chinese, or long comment blocks above a

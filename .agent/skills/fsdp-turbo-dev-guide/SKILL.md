@@ -1,11 +1,11 @@
 ---
 name: "fsdp-turbo-dev-guide"
-description: "FSDPTurbo 仓库开发守则：按设备与后端、模块设计、模型适配、配置日志与环境、代码风格、接口与文档、资料守则、协作与提交、安全共 9 类 25 条规则。在编写或修改 fsdp_turbo 代码、或编写资料文档时必须遵循。"
+description: "FSDPTurbo 仓库开发守则：按设备与后端、模块设计、模型适配、配置日志与环境、代码风格、接口与文档、资料守则、协作与提交、安全共 9 类 26 条规则。在编写或修改 fsdp_turbo 代码、或编写资料文档时必须遵循。"
 ---
 
 # FSDPTurbo 开发守则
 
-本守则是 FSDPTurbo 仓库的强制开发规范。当 Agent 在 `fsdp_turbo/` 目录下新增、修改、审查代码，或在 `docs/` 等资料文档中编写内容时，**必须**遵循以下 9 类共 25 条规则，并在产出后逐条自检。
+本守则是 FSDPTurbo 仓库的强制开发规范。当 Agent 在 `fsdp_turbo/` 目录下新增、修改、审查代码，或在 `docs/` 等资料文档中编写内容时，**必须**遵循以下 9 类共 26 条规则，并在产出后逐条自检。
 
 ## 规则分类索引
 
@@ -17,9 +17,9 @@ description: "FSDPTurbo 仓库开发守则：按设备与后端、模块设计�
 | 四、配置、日志与环境 | 11–14 | 配置校验、配置归属、日志、环境变量 |
 | 五、代码风格 | 15–18 | 命名、精简、复用、注释 |
 | 六、接口与文档 | 19–20 | 公共 API 契约、文档同步 |
-| 七、资料守则 | 21–23 | 文档排版、设备术语、标题规范 |
-| 八、协作与提交 | 24 | PR 前的 AI 检视 |
-| 九、安全 | 25 | 反序列化与命令执行 |
+| 七、资料守则 | 21–24 | 文档排版、设备术语、标题规范、菜单维护 |
+| 八、协作与提交 | 25 | PR 前的 AI 检视 |
+| 九、安全 | 26 | 反序列化与命令执行 |
 
 仓库顶层模块结构（用于理解规则的作用范围）：
 
@@ -174,7 +174,6 @@ try:  # NPU backends import torch_npu; skip them where it is unavailable
     from . import <op>_ascendc  # noqa: F401
 except ImportError:
     pass
-
 
 def <op>(x, *, scale: float = 1.0):
     return dispatch_op("<op>", x, scale=scale)
@@ -751,10 +750,10 @@ def all_to_all(tokens, splits):   # forbidden: public API without type annotatio
 | 新增/变更环境变量 | `docs/zh/features/environment_variable.md`（见规则 14） |
 | 新增/变更模型支持 | `docs/zh/models/supported_models.md`、`docs/zh/develop/model_adaptation.md` |
 
-- 新增文档必须在 `docs/zh/_menu.md` 登记，否则视为未交付；
+- 新增文档需在文档目录内就绪即可；`docs/zh/_menu.md`、`docs/en/_menu.md` 由人工维护，默认不修改（见规则 24）；
 - 文档中的路径、模块名、函数名、配置键必须能在仓库中检索到；文档与代码不一致时优先修正文档，不得为迁就过时文档而改动已发布的接口。
 
-**存量待整改**：`docs/zh/_menu.md` 目前未收录 13 个文档——`appendixes.md`、`docs_guide.md`、`models/supported_models.md`、`training/user_guide.md`、`training/finetune/finetune.md`、`training/pretrain/pretrain.md`、`training/quick_start_fsdpturbo.md`、`training/geo3k_finetune_guide.md`、`project_guide.md`、`SECURITYNOTE.md`、`tools/profiling.md`、`develop/model_adaptation.md`、`release_notes_fsdpturbo.md`，需补齐或确认有意不收录。
+**说明**：`docs/zh/_menu.md`、`docs/en/_menu.md` 的收录范围由文档责任人人工决定，未收录的文档不视为「未交付」，也不作为待整改项（见规则 24）。
 
 ---
 
@@ -826,11 +825,32 @@ def all_to_all(tokens, splits):   # forbidden: public API without type annotatio
 
 现状：`docs/zh/features/` 下 15 个特性文档标题均已无序号，新增文档保持一致即可。
 
+### 规则 24：文档菜单 `_menu.md` 由人工维护，默认不修改
+
+- `docs/zh/_menu.md` 与 `docs/en/_menu.md` 是对外发布的**商发特性**清单（中英文文档导航），由文档责任人人工维护与评审；
+- **默认不修改这两个文件**：新增或修改特性、编写或调整文档时，不得顺手在任一 `_menu.md` 中增删条目；
+- 确需变更菜单（新增商发特性、调整发布结构）时，必须由人工确认，并在 PR 中单独说明变更原因；
+- 菜单未收录某文档不代表该文档「未交付」：文档本身仍按规则 20 维护，只是不要求在菜单中登记。
+
+正确：新增特性文档后只更新文档本身，不改 `_menu.md`。
+
+```text
+docs/zh/features/new_feature.md     # new document
+docs/en/features/new_feature.md     # English counterpart
+# docs/{zh,en}/_menu.md unchanged   # curated and released manually
+```
+
+错误：在特性 PR 里顺手往菜单加条目。
+
+```markdown
+- [新特性](./features/new_feature.md)   # forbidden: the menu is curated manually
+```
+
 ---
 
 ## 八、协作与提交
 
-### 规则 24：提交 PR 前用新会话做 AI 代码检视
+### 规则 25：提交 PR 前用新会话做 AI 代码检视
 
 提交 PR 前，**新开一个会话**（不复用开发会话），让 AI 以本守则为唯一标准检视本次改动：
 
@@ -839,7 +859,7 @@ def all_to_all(tokens, splits):   # forbidden: public API without type annotatio
 - 可直接使用下面这段提示词：
 
 ```text
-阅读 .agent/skills/fsdp-turbo-dev-guide/SKILL.md，按其中 25 条规则逐条检查本次改动（git diff），
+阅读 .agent/skills/fsdp-turbo-dev-guide/SKILL.md，按其中 26 条规则逐条检查本次改动（git diff），
 只输出违规项与修改建议，不要修改代码。
 ```
 
@@ -850,7 +870,7 @@ def all_to_all(tokens, splits):   # forbidden: public API without type annotatio
 
 ## 九、安全
 
-### 规则 25：禁止不安全反序列化与命令执行
+### 规则 26：禁止不安全反序列化与命令执行
 
 - 禁止用 `torch.load(..., weights_only=False)` 加载来源不可信的文件；确需加载自产 checkpoint 时，必须在文档或 docstring 中写明信任边界，并保证文件路径来源受控；
 - 禁止 `eval` / `exec`、`os.system`、`os.popen`、`subprocess(..., shell=True)`；
@@ -908,18 +928,19 @@ os.system(f"cp {src} {dst}")                                  # forbidden: comma
 ### 接口与文档
 
 - [ ] 规则 19：新增/修改的公共 API 有完整类型注解与 docstring，内部辅助函数未被迫补注解；
-- [ ] 规则 20：代码改动已同步对应文档（特性/配置项/环境变量/模型支持），新增文档已在 `docs/zh/_menu.md` 登记；
+- [ ] 规则 20：代码改动已同步对应文档（特性/配置项/环境变量/模型支持），文档已在文档目录内就绪；
 
 ### 资料守则
 
 - [ ] 规则 21：资料文档中中文与英文、数字之间未加空格，专有名词保留原文大小写；
 - [ ] 规则 22：设备型号使用 `<term>` 规范全称（`Ascend 950PR&950DT系列产品` / `Atlas A3训练系列产品` / `Atlas A2训练系列产品`），未使用 A2/A3/A5 简称；
 - [ ] 规则 23：特性文档标题未加序号，标题只写特性名；
+- [ ] 规则 24：未修改 `docs/zh/_menu.md`、`docs/en/_menu.md`（商发特性清单，人工维护）；确需变更时已在 PR 中单独说明；
 
 ### 协作与提交
 
-- [ ] 规则 24：已在新会话中用 AI 按本守则检视本轮改动，结论已附在 PR 描述中；
+- [ ] 规则 25：已在新会话中用 AI 按本守则检视本轮改动，结论已附在 PR 描述中；
 
 ### 安全
 
-- [ ] 规则 25：未引入不安全反序列化（`weights_only=False` 加载不可信文件、`pickle.load`、非 `SafeLoader` 的 `yaml.load`）与命令执行（`eval`/`exec`/`os.system`/`shell=True`）。
+- [ ] 规则 26：未引入不安全反序列化（`weights_only=False` 加载不可信文件、`pickle.load`、非 `SafeLoader` 的 `yaml.load`）与命令执行（`eval`/`exec`/`os.system`/`shell=True`）。
