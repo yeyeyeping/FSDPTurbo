@@ -1,4 +1,4 @@
-# Copyright (c) 2026, HUAWEI CORPORATION. All rights reserved.
+# Copyright 2026 Huawei Technologies Co., Ltd.
 #
 # Portions of this file are derived from the DeepSeek Sparse Attention
 # indexer-loss implementation in megatron-glm5.2 (Copyright (c) 2025,

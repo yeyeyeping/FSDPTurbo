@@ -1,11 +1,11 @@
 ---
 name: "fsdp-turbo-dev-guide"
-description: "FSDPTurbo 仓库开发守则：按设备与后端、模块设计、模型适配、配置日志与环境、代码风格、接口与文档、资料守则、协作与提交、安全共 9 类 26 条规则。在编写或修改 fsdp_turbo 代码、或编写资料文档时必须遵循。"
+description: "FSDPTurbo仓库开发守则：按设备与后端、模块设计、模型适配、配置日志与环境、代码风格、接口与文档、资料守则、协作与提交、安全共9类27条规则。在编写或修改fsdp_turbo代码、或编写资料文档时必须遵循。"
 ---
 
 # FSDPTurbo 开发守则
 
-本守则是 FSDPTurbo 仓库的强制开发规范。当 Agent 在 `fsdp_turbo/` 目录下新增、修改、审查代码，或在 `docs/` 等资料文档中编写内容时，**必须**遵循以下 9 类共 26 条规则，并在产出后逐条自检。
+本守则是FSDPTurbo仓库的强制开发规范。当Agent在 `fsdp_turbo/` 目录下新增、修改、审查代码，或在 `docs/` 等资料文档中编写内容时，**必须**遵循以下9类共27条规则，并在产出后逐条自检。
 
 ## 规则分类索引
 
@@ -18,8 +18,8 @@ description: "FSDPTurbo 仓库开发守则：按设备与后端、模块设计�
 | 五、代码风格 | 15–18 | 命名、精简、复用、注释 |
 | 六、接口与文档 | 19–20 | 公共 API 契约、文档同步 |
 | 七、资料守则 | 21–24 | 文档排版、设备术语、标题规范、菜单维护 |
-| 八、协作与提交 | 25 | PR 前的 AI 检视 |
-| 九、安全 | 26 | 反序列化与命令执行 |
+| 八、协作与提交 | 25–26 | PR前的AI检视、新增文件的版权与许可证审视 |
+| 九、安全 | 27 | 反序列化与命令执行 |
 
 仓库顶层模块结构（用于理解规则的作用范围）：
 
@@ -859,18 +859,24 @@ docs/en/features/new_feature.md     # English counterpart
 - 可直接使用下面这段提示词：
 
 ```text
-阅读 .agent/skills/fsdp-turbo-dev-guide/SKILL.md，按其中 26 条规则逐条检查本次改动（git diff），
+阅读 .agent/skills/fsdp-turbo-dev-guide/SKILL.md，按其中 27 条规则逐条检查本次改动（git diff），
 只输出违规项与修改建议，不要修改代码。
 ```
 
 - 将检视结论（或「无违规」）附在 PR 描述中；涉及安全、依赖越界、patch 建模的高危项必须先修再提；
 - 检视发现存量问题但不在本次改动范围内的，按各规则的「存量待整改」处理，不在本 PR 扩大范围。
 
+### 规则 26：新增文件的版权与许可证审视
+
+每次提交前，逐一检查本次新增文件的开头。以 [fsdp_turbo/__init__.py](../../../fsdp_turbo/__init__.py) 为模板，使用相应格式的注释语法写明 `Copyright <YYYY> Huawei Technologies Co., Ltd.` 和完整的Apache 2.0许可声明。已有华为署名时，取原有华为版权声明中的最早年份（如 `2025-2026` 取 `2025`），按模板合并为一行。脚本的shebang等必须置顶的声明保留在文件头之前。
+
+原创文件只需以上两项。复制或改编上游内容时，保留已有的第三方声明，并按实际来源补充必要署名。凡含有其他开源仓库版权声明的文件，须在 [.gitcode/opensource-repo-layout.yaml](../../../.gitcode/opensource-repo-layout.yaml) 的 `files` 列表中按仓库相对路径（`./` 开头）登记为 `type: upstream`，每个路径只登记一次。严格JSON、二进制等无法添加注释的文件在自检中注明。
+
 ---
 
 ## 九、安全
 
-### 规则 26：禁止不安全反序列化与命令执行
+### 规则 27：禁止不安全反序列化与命令执行
 
 - 禁止用 `torch.load(..., weights_only=False)` 加载来源不可信的文件；确需加载自产 checkpoint 时，必须在文档或 docstring 中写明信任边界，并保证文件路径来源受控；
 - 禁止 `eval` / `exec`、`os.system`、`os.popen`、`subprocess(..., shell=True)`；
@@ -940,7 +946,8 @@ os.system(f"cp {src} {dst}")                                  # forbidden: comma
 ### 协作与提交
 
 - [ ] 规则 25：已在新会话中用 AI 按本守则检视本轮改动，结论已附在 PR 描述中；
+- [ ] 规则 26：已核对新增文件的华为版权行、完整Apache 2.0许可声明及适用的上游署名，并确认含其他开源仓库版权声明的文件已登记为 `type: upstream`。
 
 ### 安全
 
-- [ ] 规则 26：未引入不安全反序列化（`weights_only=False` 加载不可信文件、`pickle.load`、非 `SafeLoader` 的 `yaml.load`）与命令执行（`eval`/`exec`/`os.system`/`shell=True`）。
+- [ ] 规则 27：未引入不安全反序列化（`weights_only=False` 加载不可信文件、`pickle.load`、非 `SafeLoader` 的 `yaml.load`）与命令执行（`eval`/`exec`/`os.system`/`shell=True`）。

@@ -1,4 +1,6 @@
 # coding=utf-8
+# Copyright 2026 Huawei Technologies Co., Ltd.
+# FSDPTurbo modifications are licensed under Apache 2.0. Upstream notices follow.
 # Copyright 2025-2026 The Moonshot AI Team and HuggingFace Inc. team. All rights reserved.
 # Copyright c) 2026 Tenstorrent AI
 # 2025-2026 The Moonshot AI Team DeepSeek-AI and HuggingFace Inc. team. All rights reserved

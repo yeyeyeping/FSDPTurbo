@@ -31,13 +31,19 @@ files:
     type: upstream
   - path: "./fsdp_turbo/models/deepseek/deepseek_v4/adapter.py"
     type: upstream
+  - path: "./fsdp_turbo/models/deepseek/deepseek_v4/indexer_loss.py"
+    type: upstream
   - path: "./fsdp_turbo/models/deepseek/deepseek_v4/modeling.py"
+    type: upstream
+  - path: "./fsdp_turbo/models/deepseek/deepseek_v4/mtp.py"
     type: upstream
   - path: "./fsdp_turbo/models/deepseek/deepseek_v41/experts.py"
     type: upstream
   - path: "./fsdp_turbo/models/deepseek/deepseek_v41/model_args.py"
     type: upstream
   - path: "./fsdp_turbo/models/deepseek/deepseek_v41/state_dict_adapter.py"
+    type: upstream
+  - path: "./fsdp_turbo/models/flux/flux3_image_klein/modeling_flux3.py"
     type: upstream
   - path: "./fsdp_turbo/models/glm/glm53/modeling_glm53.py"
     type: upstream
@@ -62,6 +68,26 @@ files:
   - path: "./fsdp_turbo/models/minimax/minimax_h3/flow_match.py"
     type: upstream
   - path: "./fsdp_turbo/models/minimax/minimax_h3/modeling_minimax_h3.py"
+    type: upstream
+  - path: "./fsdp_turbo/models/minimax/minimax_m3_1_flash/attention.py"
+    type: upstream
+  - path: "./fsdp_turbo/models/minimax/minimax_m3_1_flash/base.py"
+    type: upstream
+  - path: "./fsdp_turbo/models/minimax/minimax_m3_1_flash/configuration_minimax_m3_1_flash.py"
+    type: upstream
+  - path: "./fsdp_turbo/models/minimax/minimax_m3_1_flash/decoder.py"
+    type: upstream
+  - path: "./fsdp_turbo/models/minimax/minimax_m3_1_flash/experts.py"
+    type: upstream
+  - path: "./fsdp_turbo/models/minimax/minimax_m3_1_flash/indexer.py"
+    type: upstream
+  - path: "./fsdp_turbo/models/minimax/minimax_m3_1_flash/layers.py"
+    type: upstream
+  - path: "./fsdp_turbo/models/minimax/minimax_m3_1_flash/model.py"
+    type: upstream
+  - path: "./fsdp_turbo/models/minimax/minimax_m3_1_flash/processing_minimax_m3_1_flash.py"
+    type: upstream
+  - path: "./fsdp_turbo/models/minimax/minimax_m3_1_flash/vision.py"
     type: upstream
   - path: "./fsdp_turbo/models/qwen/modeling_qwen4_exp.py"
     type: upstream
@@ -94,6 +120,8 @@ files:
   - path: "./fsdp_turbo/ops/cpu/situ_glu.py"
     type: upstream
   - path: "./fsdp_turbo/ops/cuda/permute.py"
+    type: upstream
+  - path: "./fsdp_turbo/ops/mhc/mhc_eager.py"
     type: upstream
   - path: "./fsdp_turbo/ops/npu/chunk_gdn_ascendc.py"
     type: upstream

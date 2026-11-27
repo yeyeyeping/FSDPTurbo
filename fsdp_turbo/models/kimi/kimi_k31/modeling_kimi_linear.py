@@ -1,4 +1,6 @@
 # coding=utf-8
+# Copyright 2026 Huawei Technologies Co., Ltd.
+# FSDPTurbo modifications are licensed under Apache 2.0. Upstream notices follow.
 # Copyright 2025-2026 The Moonshot AI Team, DeepSeek-AI, and HuggingFace Inc. team. All rights reserved.
 #
 # The multi-head latent attention, MoE gating and sparse MoE block in this file are

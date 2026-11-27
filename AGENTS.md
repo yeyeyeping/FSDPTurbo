@@ -18,7 +18,7 @@ your harness has already loaded it into context, treat the loaded content as
 authoritative; if you cannot confirm that, read the file from disk. Do not rely on
 this file as a substitute — it is only a pointer and a summary.
 
-The guide currently defines 26 rules grouped into 9 categories: device and backend
+The guide currently defines 27 rules grouped into 9 categories: device and backend
 (`torch.accelerator` abstraction, `torch_npu` import isolation, fused-operator
 registration with an `eager` fallback, and one directory per operator with
 `<op>.py` as the interface plus `<op>_<implementation>.py` per implementation

@@ -3,7 +3,7 @@
 # Copyright contributors to the vLLM project
 # Copyright 2026 the MiniMax AI Team and HuggingFace Team. All rights reserved.
 # Copyright 2023-2024 SGLang Team
-# Copyright (c) 2026, Huawei Technologies Co., Ltd. All rights reserved.
+# Copyright 2026 Huawei Technologies Co., Ltd.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
