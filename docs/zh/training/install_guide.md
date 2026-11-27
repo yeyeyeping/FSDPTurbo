@@ -215,12 +215,14 @@
    pip3 install -e .
    ```
 
-   基础依赖（torch、torchvision、transformers、datasets、triton等）将随上述命令自动安装。如需使用以下扩展能力，可安装对应的可选依赖：
+   基础依赖（torch、torchvision、transformers、datasets等）将随上述命令自动安装。如需使用以下扩展能力，可安装对应的可选依赖：
 
    ```shell
    # 安装Qwen3.8等线性注意力模型所需的固定版本依赖
-   pip3 install fla-core==0.5.2 flash-linear-attention==0.5.2
-   # 安装其他NPU可选依赖
+   pip3 install -e ".[fla]" fla-core==0.5.2 flash-linear-attention==0.5.2
+   # 安装量化训练依赖（torchao）
+   pip3 install -e ".[quant]"
+   # 安装NPU可选依赖（含torch_npu、torchao-ascend、triton_ascend）
    pip3 install -e ".[npu]"
    ```
 

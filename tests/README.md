@@ -24,6 +24,7 @@ CI 门禁用例看护仓库重点模型和基础特性，覆盖冒烟测试场�
 | UT | training | Muon与AdamW命名优化器及legacy optimizer_type从配置构建、训练若干步，DCP/torch checkpoint续训 | [test_muon_optimizer.py](unit_tests/training/test_muon_optimizer.py) | Y | | |
 | UT | ops | fused_matmul eager参考结果与ascendc不可用时的回退 | [test_fused_matmul.py](unit_tests/ops/test_fused_matmul.py) | Y | | |
 | UT | utils | module patch | [test_patch.py](unit_tests/utils/test_patch.py) | Y | | |
+| UT | integration | VeOmni可逆适配器、并发队列上限与MoE预取/A2A门控 | [test_veomni_adapter.py](unit_tests/integration/test_veomni_adapter.py) | Y | | |
 | UT | ops | Clipped SwiGLU 参考实现、梯度、边界与接口约束；可选真实 NPU 前反向 | [test_clipped_swiglu.py](unit_tests/ops/test_clipped_swiglu.py) | Y | | |
 | UT | ops | DeepGEMM wo_a 可选后端、参考梯度、非连续输入、重算及配置校验；可选真实 NPU 前反向 | [test_attention_projection.py](unit_tests/ops/test_attention_projection.py) | Y | | |
 

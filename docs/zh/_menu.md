@@ -22,6 +22,7 @@
   - [其他]()
     - [显存快照](./features/memory_snapshot.md)
     - [环境变量](./features/environment_variable.md)
+    - [VeOmni框架集成](./features/veomni_integration.md)
 - [性能调优](./training/tuning/performance_tuning.md)
 - [特性开发](./develop/feature_development.md)
 - [FAQ](FAQ.md)

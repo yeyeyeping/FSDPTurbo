@@ -59,9 +59,13 @@
       <td>MXFP8量化（E4M3/E5M2/HIF8格式与分块量化），FSDP2低精度AllGather通信</td>
     </tr>
     <tr>
-      <td rowspan="1">其他</td>
+      <td rowspan="2">其他</td>
       <td><a href="./environment_variable.md">环境变量</a></td>
       <td>集群配置与NPU性能调优环境变量</td>
+    </tr>
+    <tr>
+      <td><a href="./veomni_integration.md">VeOmni框架集成</a></td>
+      <td>通过可逆适配器将<code>fine_grained_fully_shard</code>、通信限流及MoE预取编排接入VeOmni</td>
     </tr>
   </tbody>
 </table>
