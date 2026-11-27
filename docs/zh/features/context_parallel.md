@@ -27,21 +27,29 @@ distributed:
 
 ## 参数说明
 
-| 参数 | 说明 |
-|---|---|
-| `ulysses_parallel_size` | Ulysses上下文并行度 |
-| `kcp_parallel_size` | KCP状态并行度；大于1时KDA层走KCP，MLA/DSA层在该CP组上走KV-AllGather + 矩阵吸收。与`ulysses_parallel_size`描述同一个CP域，但二者互斥，不能同时大于1 |
-| `kv_allgather_parallel_size` | KV AllGather上下文并行度 |
-| `kda_p2p_parallel_size` | Hybrid P2P的KDA P2P并行度（K），默认1 |
-| `kda_backend` | Kimi K3的KDA后端：`kcp`（默认）或`hybrid_p2p` |
-| `mla_backend` | Hybrid P2P的MLA后端：`ulysses`（默认）或`kv_allgather` |
-| `ulysses_function_patches` | 注意力函数替换列表：`target_functions`指定被替换函数（全限定名），`type`指定替换类型（`full_attention`、`gated_delta_net`等，也支持Callable自定义注意力）。显式设为`[]`表示模型自管理Ulysses forward（如GLM-5.3-Flash，无需替换）；模型已内置Ulysses forward时同样显式设为`[]`，其他模型在`ulysses_parallel_size > 1`时须配置对应替换，未设置该键时配置校验报错 |
-| `kcp_function_patches` | KCP场景的替换列表，`type`额外支持`kda`（状态并行KDA forward）。显式设为`[]`表示模型自管理KCP forward；未设置该键且`kcp_parallel_size > 1`时配置校验报错 |
-| `kv_allgather_function_patches` | KV AllGather场景的函数替换 |
-| `loss_function_patches` | 损失函数替换（如`causal_lm_loss`），保证CP切分后loss正确同步 |
-| `qsa_cp_query_chunk_size` | Qwen3.8 QSA在CP下的query分块大小；`null`使用模型默认值128 |
-| `qsa_sparse_gather` | Qwen3.8是否只收集QSA选中的KV；长序列建议设为`true` |
-| `cp_plan.tnd_exchange_style` | 仅packed-TND生效：`full_prefix`（默认）交换每个文档的完整KV前缀，`halo_prefix`只交换本地窗口仍能读到的尾部行，通信量更小 |
+### `distributed`一级参数
+
+| 参数 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `ulysses_parallel_size` | `int` | `1` | Ulysses上下文并行度 |
+| `kcp_parallel_size` | `int` | `1` | KCP状态并行度；大于1时KDA层走KCP，MLA/DSA层在支持矩阵吸收的模型上走KV-AllGather与矩阵吸收，否则回退Ulysses。与`ulysses_parallel_size`描述同一个CP域，但二者互斥，不能同时大于1 |
+| `kv_allgather_parallel_size` | `int` | `1` | KV AllGather上下文并行度 |
+| `kda_p2p_parallel_size` | `int` | `1` | Hybrid P2P的KDA P2P并行度（K） |
+
+### `distributed.cp_plan`参数
+
+| 参数 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `kda_backend` | `str` | `"kcp"` | Kimi K3的KDA后端，取值`kcp`或`hybrid_p2p` |
+| `mla_backend` | `str`或`None` | `None`（校验后归一化为`"ulysses"`） | Hybrid P2P的MLA后端，取值`ulysses`或`kv_allgather`；`kv_allgather`仅Hybrid P2P可用 |
+| `ulysses_function_patches` | `list[mapping]`或`None` | `None` | 注意力函数替换列表：`target_functions`指定被替换函数（全限定名），`type`指定替换类型（`full_attention`、`gated_delta_net`等，也支持Callable自定义注意力）。显式设为`[]`表示模型自管理Ulysses forward（如GLM-5.3-Flash，无需替换）；模型已内置Ulysses forward时同样显式设为`[]`，其他模型在`ulysses_parallel_size > 1`时须配置对应替换，未设置该键时配置校验报错 |
+| `kcp_function_patches` | `list[mapping]`或`None` | `None` | KCP场景的替换列表，`type`额外支持`kda`（状态并行KDA forward）。显式设为`[]`表示模型自管理KCP forward；未设置该键且`kcp_parallel_size > 1`时配置校验报错 |
+| `kv_allgather_function_patches` | `list[mapping]` | `[]` | KV AllGather场景的函数替换 |
+| `kv_allgather_native` | `bool` | `false` | 声明模型原生实现KV-AllGather（如GLM-5.2），无需配置`kv_allgather_function_patches` |
+| `loss_function_patches` | `list[mapping]` | `[]` | 损失函数替换（如`causal_lm_loss`），保证CP切分后loss正确同步 |
+| `qsa_cp_query_chunk_size` | `int`或`None` | `None` | Qwen3.8 QSA在CP下的query分块大小；`None`使用模型默认值128 |
+| `qsa_sparse_gather` | `bool`或`None` | `None` | Qwen3.8是否只收集QSA选中的KV；长序列建议设为`true` |
+| `tnd_exchange_style` | `str` | `"full_prefix"` | 仅packed-TND生效，取值`full_prefix`或`halo_prefix`：`full_prefix`交换每个文档的完整KV前缀，`halo_prefix`只交换本地窗口仍能读到的尾部行，通信量更小 |
 
 ## 配合module_patches
 
@@ -78,7 +86,7 @@ Ulysses、KCP和Hybrid P2P共用[K3配置](../../../examples/kimi_k3/config.yaml
 | Hybrid P2P | `hybrid_p2p` | ≥1 | 1 | ≥1 |
 
 Ulysses和KCP的函数替换配置分别见[Ulysses示例](../../../examples/kimi_k3/README.md#开启-ulysses-cp)和[KCP示例](../../../examples/kimi_k3/README.md#开启-kcp)。
-KCP的KDA层通过AllGather同步状态，MLA层使用Ulysses；序列按顺序切分，长度须不小于K且能被K整除。
+KCP下序列按顺序切分。Kimi K3的KDA层先在本地归并状态摘要，再经AllGather与前缀计算得到各分片初始状态，无需收集完整Q/K/V；MLA层复用Ulysses all-to-all，仅通信组换成KCP组。对支持矩阵吸收的MLA/DSA模型（如GLM-5.3-Flash），MLA/DSA改为KV-AllGather加矩阵吸收，见[KCP与Ulysses的关系](#kcp与ulysses的关系)一节。
 
 Hybrid P2P在U组切分head，在K组通过P2P归并状态，完整CP大小为`P=U*K`，K=`kda_p2p_parallel_size`。
 U=1退化为P2P，K=1退化为Ulysses，U=K=1无跨进程CP通信。
@@ -197,7 +205,7 @@ distributed:
 
 记`S`为全局序列长度，`K=kv_allgather_parallel_size`，`U=ulysses_parallel_size`：
 
-```
+```text
 s = S / (2K)      # macro chunk长度
 m = s / U         # micro chunk长度（每rank两段）
 约束：S % (2*K*U) == 0
@@ -205,14 +213,14 @@ m = s / U         # micro chunk长度（每rank两段）
 
 rank`(k,u)`本地持有macro`k`和`2K-1-k`的第`u`个micro chunk：
 
-```
+```text
 [ k*s + u*m : k*s + (u+1)*m ]
 [ (2K-1-k)*s + u*m : (2K-1-k)*s + (u+1)*m ]
 ```
 
 Ulysses阶段：Q在U组内做head/seq all-to-all；KV沿U组all-gather，得到两个连续macro块。KV-AllGather阶段：每个Ulysses组沿K轴all-gather，按`[0,2,...,2K-2,2K-1,...,1]`重排回全局顺序。随后每个macro块用自己的因果前缀做稀疏注意力和DSA top-k：
 
-```
+```text
 macro c的查询范围: [c*s, (c+1)*s)
 KV前缀:            [0, (c+1)*s)
 query_offset = c*s
@@ -234,11 +242,11 @@ query_offset = c*s
 ## 注意事项
 
 - **序列长度对齐**：`max_seq_length`应能被CP度整除（`ulysses_parallel_size`与`kcp_parallel_size`中大于1的那个），避免序列切分时出现不等长片段。
-- **DeepSeek-V4 compressor CP单轴限制**：使用`compressor_full_attention`或`compressor_full_attention_transposed`时，`kv_allgather_parallel_size`和`ulysses_parallel_size`仅允许一个大于1，另一个必须为1；双轴同时启用会在配置阶段报错。DeepSeek-V4 attention 的 mask/compressor/attention 语义位于 `fsdp_turbo/models/deepseek/deepseek_v4/context_parallel.py`；CP 通信侧通过 `fsdp_turbo/distributed/context_parallel/patch.py` 中的通用 capability installer 接入，通用 CP attention wrapper 不直接承载模型实现。若启用了该计划但模型中没有 Transformers `DeepseekV4Attention`，初始化会显式报错。KCP 暂不支持该 DeepSeek-V4 compressor attention 适配，配置阶段会拒绝该组合。
+- **DeepSeek-V4 compressor CP单轴限制**：使用`compressor_full_attention`或`compressor_full_attention_transposed`时，`kv_allgather_parallel_size`和`ulysses_parallel_size`仅允许一个大于1，另一个必须为1；双轴同时启用会在配置阶段报错。DeepSeek-V4 attention的mask/compressor/attention语义位于 `fsdp_turbo/models/deepseek/deepseek_v4/context_parallel.py`；CP通信侧通过 `fsdp_turbo/distributed/context_parallel/patch.py` 中的通用capability installer接入，通用CP attention wrapper不直接承载模型实现。若启用了该计划但模型中没有Transformers `DeepseekV4Attention`，初始化会显式报错。KCP暂不支持该DeepSeek-V4 compressor attention适配，配置阶段会拒绝该组合。
 - **数据加载**：CP不改变数据加载方式，仍由各DP rank加载完整样本，序列切分在模型forward内完成。
 - **Qwen3.8和Kimi K3的Chunk Loss均支持CP**：CP下可同时设置`memory.chunk_loss: true`，Kimi K3此时损失走`cp_chunk_lm_loss`分块路径，不物化`[local_seq, vocab]`全量logits（1M序列、CP=8、vocab≈160k时约200 GB/rank，分块后降至~2 GB）。模型forward自带CP chunk loss路径的模型（如GLM-5.3-Flash）无需额外开关，该能力由模型代码决定，详见[分块损失计算](./chunk_loss.md)。
 - **与微批次切分互斥**：开启CP后不能同时配置`memory.chunk_batch`，启动时会显式报错拒绝该组合，详见[微批次切分](./chunk_batch.md)。
-- **典型长序列配置**：对于32k+ 长序列训练，建议`ulysses_parallel_size=2~4`，配合重计算与FSDP2使用。
+- **典型长序列配置**：对于32k+长序列训练，建议`ulysses_parallel_size=2~4`，配合重计算与FSDP2使用。
 - **KCP**：`kcp_parallel_size>1`启用（与Ulysses互斥）；KDA跨rank传递递推状态，MLA/DSA在支持吸收的模型上走KV-AllGather（需`dsa_implementation: "sfa"`），dense等无法吸收时回退Ulysses，详见上文与Kimi K3示例README。
 
 ## DeepSeek-V4.1 packed-TND上下文并行
@@ -248,7 +256,7 @@ DeepSeek-V4.1支持两种上下文并行，二者互斥，由输入布局决定�
 | 布局 | 激活方式 | 切分方式 | 适用场景 |
 |---|---|---|---|
 | `BSND` | `kv_allgather_parallel_size > 1` 且模型支持`set_context_parallel_group` | 补齐到`cp_size × 压缩比LCM`后按序列等分 | 定长/右填充批次、图文批次 |
-| `TND` | `data.sfa_layout: "TND"`（`kv_allgather_parallel_size >= 1`，=1 即零切分参照臂） | 逐文档按压缩比LCM对齐后切分，不为等长shard额外补齐，允许一个文档跨rank | 变长打包文本、打包图文批次 |
+| `TND` | `data.sfa_layout: "TND"`（`kv_allgather_parallel_size >= 1`，=1即零切分参照臂） | 逐文档按压缩比LCM对齐后切分，不为等长shard额外补齐，允许一个文档跨rank | 变长打包文本、打包图文批次 |
 
 packed-TND的关键约束与行为：
 

@@ -37,10 +37,12 @@ memory:
 
 `swap_backend: "bigmemory"` 时，激活值不再落到pinned host，而是直接D2G到远端DRAM池的持久块，反向时G2D回传，路径上没有Host中转**：**
 
+下文统一用D2G/G2D表示设备与远端DRAM池之间的搬运；实现中的流沿用D2H/H2D命名（如`d2h_stream` / `h2d_stream`），端点按D2G/G2D方向描述。
+
 - 每个swap key在首次使用时从 `region.activation` 子窗口申请一个远端块，之后跨迭代复用；块容量固定，若后续batch使激活shape变大，会显式报错（窗口不会静默超卖）。
 - 非连续/带偏移的视图（如CP切分）在异步模式下先拷入连续staging，回传时把staging交给autograd，避免对原视图做G2D。
-- 搬运在专用 `d2h_stream` / `h2d_stream` 上异步执行（`dram_pool.async_copy=true`，默认），与前后向计算重叠；源张量会保留到stream排空，端点（HBM MR）在排空后再释放。
-- D2H端点在本轮激活排空后释放，H2D端点在反向结束（layer 0）统一释放；激活值与优化器使用各自独立的store和方向表，端点在两者之间不会互相误释放。
+- 搬运在专用D2G/G2D流（`d2h_stream` / `h2d_stream`）上异步执行（`dram_pool.async_copy=true`，默认），与前后向计算重叠；源张量会保留到stream排空，端点（HBM MR）在排空后再释放。
+- D2G端点在本轮激活排空后释放，G2D端点在反向结束（layer 0）统一释放；激活值与优化器使用各自独立的store和方向表，端点在两者之间不会互相误释放。
 - 每rank的激活子窗口容量为 `region.activation.size // LOCAL_WORLD_SIZE` 后再向下2MB对齐；窗口耗尽会报错并提示增大该值。
 
 ## Stash激活交换

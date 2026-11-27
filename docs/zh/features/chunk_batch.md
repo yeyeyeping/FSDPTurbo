@@ -83,7 +83,7 @@ memory:
 
 > [!NOTICE]
 >
-> 微批次切分与CP同时开启会在配置校验阶段（`FSDPTurboConfig` 的`validate_cp_config` ）直接报错拒绝，不会进入训练；不要组合使用。
+> 微批次切分与CP同时开启会在配置校验阶段（`FSDPTurboConfig`的`validate_cp_config`）直接报错拒绝，不会进入训练；不要组合使用。
 
 ## 适用场景
 

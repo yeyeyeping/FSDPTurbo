@@ -180,7 +180,7 @@
 ### 前置条件
 
 - 已安装`memfabric_hybrid`（未安装时启用bigmemory会抛出`ImportError`）。
-- Memfabric`server`与`contributor`已启动，`store_url` / `world_size` / `rpc_port_base`与训练配置一致。
+- Memfabric`server`与`contributor`（DRAM提供方daemon进程）已启动，`store_url` / `world_size` / `rpc_port_base`与训练配置一致。
 - `data_op_type`与硬件匹配；异步模式需`DEVICE_RDMA`，并通过`nic`指定设备网卡端口。
 
 ### 配置示例
@@ -193,9 +193,10 @@ dram_pool:
   backend: "bigmemory"  # supported backends: bigmemory(memfabric)
   store_url: "tcp://127.0.0.1:8587" # ip:port must be consistent with the server
   world_size: 6 # Total world members (training(4) + contributor(2)); must match contributor --world
-  data_op_type: "DEVICE_RDMA"  # DEVICE_RDMA(Atlas A2训练系列产品), DEVICE_URMA(Ascend 950PR&950DT系列产品)
+  data_op_type: "DEVICE_RDMA"  # DEVICE_RDMA(Atlas A2训练系列产品), HOST_URMA(Ascend 950PR&950DT系列产品)
   nic: "tcp://127.0.0.1:10005" # ip auto fetch, port must be consistent with the server
   max_dram_size: 214748364800  # DRAM pool size for one contributor (200GB, configurable) && single_rank_max_window
+  max_hbm_size: 0  # HBM metadata window (2MB aligned); 0 auto-selects 1GiB for async DEVICE_RDMA
   total_alloc_size: 429496729600 # DRAM pool size for sum of training ranks (400GB, configurable)
   # Per-business layout inside each rank's reserved window. Absolute semantics,
   # sub-windows laid out in this order (offset accumulates). sum(region.size)
@@ -227,10 +228,11 @@ optimizer:
 |---|---|
 | `dram_pool.enabled` | 远端内存池总开关 |
 | `dram_pool.backend` | `bigmemory`（远端ralloc）；`local`表示不使用远端池，需与`enabled=false`搭配 |
-| `dram_pool.store_url` | 控制面config store地址，与server/daemon一致 |
+| `dram_pool.store_url` | 控制面config store地址，与Memfabric`server`及`contributor`一致 |
 | `dram_pool.world_size` | 全world成员数（training + contributor），须与contributor `--world`一致；窗口容量上限，成员经dynamic world动态加入/退出 |
 | `dram_pool.device_id` | 池绑定的逻辑设备号，`0`（默认）表示自动取本进程`LOCAL_RANK` |
 | `dram_pool.max_dram_size` | 单个contributor提供的DRAM容量（也是单rank可预留的最大窗口），必须大于等于per-rank窗口 |
+| `dram_pool.max_hbm_size` | HBM元数据窗口大小，单位字节，需2MB对齐；默认`0`表示不使用；`async_copy=true`且`data_op_type=DEVICE_RDMA`时该值会自动取1GiB |
 | `dram_pool.total_alloc_size` | 所有训练rank的DRAM池总量，各rank均分为`total_alloc_size // LOCAL_WORLD_SIZE` |
 | `dram_pool.region.*` | 按业务切分子窗口，key仅为`activation` / `optimizer`，`size`为世界总量；per-rank子窗口按`size // LOCAL_WORLD_SIZE`向下2MB对齐 |
 | `dram_pool.data_op_type` | 数据操作类型：`HOST_RDMA` / `HOST_TCP` / `HOST_URMA` / `HOST_SHM` / `SDMA` / `DEVICE_RDMA` |
@@ -266,6 +268,6 @@ optimizer:
 - 远端块是<strong>持久块</strong>：激活值按swap key、优化器按`param × state key`复用，窗口在训练期间不会被归还。窗口耗尽会显式报错，需增大对应`region.*.size`或减少参与交换的模块/参数。
 - `region.*.size`是<strong>世界总量</strong>，不是单rank容量；单rank实际可用子窗口是它除以`LOCAL_WORLD_SIZE`后再向下2MB对齐。
 - 每rank窗口的容积受单个contributor`max_dram_size`约束，per-rank预留量不能超过它。
-- 需保证Memfabric`server`/`daemon`侧的`store_url`、`world_size`、`data_op_type`、`rpc_port_base`等与本配置一致，否则`ralloc.initialize`/申请可能失败。
+- 需保证Memfabric`server`/`contributor`侧的`store_url`、`world_size`、`data_op_type`、`rpc_port_base`等与本配置一致，否则`ralloc.initialize`/申请可能失败。
 - 未开启bigmemory的业务分支（`backend`保持`local`）自动回退到原有本地`pin_memory`卸载路径，行为保持不变。
 - 同一进程内所有业务共享一个池：不要单独关闭某个业务的store来释放池，池由`DramWindowPool`统一释放。

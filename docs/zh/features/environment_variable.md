@@ -52,7 +52,6 @@ Kimi 路由诊断已迁到 `ep_plan.router_debug`（`apply_custom_router`、`tar
 | `CPU_AFFINITY_CONF` | `1` | CPU亲和性配置，减少进程调度开销 |
 | `MULTI_STREAM_MEMORY_REUSE` | `2` | 多流内存复用，降低显存占用 |
 | `PYTORCH_NPU_ALLOC_CONF` | `expandable_segments:True` | NPU显存分配器配置，减少显存碎片 |
-| `CUBLAS_WORKSPACE_CONFIG` | `:4096:8` | 矩阵运算workspace配置 |
 
 示例`run.sh`中的环境变量配置：
 
