@@ -22,14 +22,6 @@ env:
   pr_id: ${{ atomgit.event.pull_request.number || atomgit.event.issue.number }}
   org_name: Ascend
 
-permissions:
-  project: read
-  repository: read
-  id-token: write
-  pr: write
-  note: write
-  action: read
-
 stages:
   stage1:
     name: only_doc
@@ -37,6 +29,9 @@ stages:
     jobs:
       Detect_file_changes:
         name: Detect_file_changes
+        permissions:
+          repository: read
+          pr: read
         runs-on: [self-hosted, default, x86, cpu=16]
         container:
           image: swr.cn-north-4.myhuaweicloud.com/atlas-ci/common:latest
@@ -74,14 +69,37 @@ stages:
                   - '!**/*.svg'
           - name: set build skip flag
             id: set-skip
+            env:
+              CHANGED_FILES_JSON: ${{ steps.filter.outputs.changed_files }}
+              NON_DOC: ${{ steps.filter.outputs.non-doc }}
             run: |
-              echo "changed: ${{ steps.filter.outputs.changed_files }}"
-              echo "non-doc: ${{ steps.filter.outputs.non-doc }}"
-              if [ "${{ steps.filter.outputs.non-doc }}" = "true" ]; then
-                echo "need_build_ut=yes" >> "$ATOMGIT_OUTPUT"
-              else
-                echo "need_build_ut=no" >> "$ATOMGIT_OUTPUT"
-              fi
+              set -eu
+              case "$NON_DOC" in
+                true) need_build_ut=yes ;;
+                false) need_build_ut=no ;;
+                *) printf '%s\n' 'Invalid non-doc output' >&2; exit 1 ;;
+              esac
+              python3 - <<'PY'
+              import json
+              import os
+              from pathlib import Path
+
+              files = json.loads(os.environ['CHANGED_FILES_JSON'])
+              if not isinstance(files, list) or not all(isinstance(path, str) for path in files):
+                  raise ValueError('changed_files must be a JSON array of paths')
+              if any('\n' in path or '\r' in path for path in files):
+                  raise ValueError('modify_files.txt cannot represent filenames containing newlines')
+              Path('modify_files.txt').write_text(
+                  ''.join(path + '\n' for path in files), encoding='utf-8'
+              )
+              PY
+              printf 'need_build_ut=%s\n' "$need_build_ut" >> "$ATOMGIT_OUTPUT"
+          - name: upload modify_files.txt
+            uses: upload-artifact
+            with:
+              name: modify_files.txt
+              path: modify_files.txt
+              overwrite: true
 
       associate_pr_comment:
         name: associate_pr_comment
@@ -139,6 +157,9 @@ stages:
 
       sca-pr:
         name: SCA
+        permissions:
+          repository: read
+          id-token: write
         if: ${{ jobs.Detect_file_changes.outputs.need_build_ut == 'yes' }}
         runs-on: [self-hosted, default, x86, cpu=16]
         steps:
@@ -155,6 +176,9 @@ stages:
 
       malicious-scan:
         name: AntiPoison
+        permissions:
+          repository: read
+          id-token: write
         if: ${{ jobs.Detect_file_changes.outputs.need_build_ut == 'yes' }}
         runs-on: [self-hosted, default, x86, cpu=16]
         steps:
