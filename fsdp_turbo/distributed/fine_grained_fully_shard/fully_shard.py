@@ -50,7 +50,7 @@ HOOK_MODULE_COMM_CTX_COUNT: weakref.WeakKeyDictionary[nn.Module, int] = weakref.
 
 @contract(state_cls=FSDPState)  # type: ignore[misc] # see [1]
 def fully_shard(
-    module,
+    module: Union[nn.Module, list[nn.Module], tuple[nn.Module, ...]],
     *,
     mesh: Optional[DeviceMesh] = None,
     reshard_after_forward: Union[bool, int] = True,
@@ -59,7 +59,9 @@ def fully_shard(
     offload_policy: OffloadPolicy = OffloadPolicy(),
     ignored_params: Optional[set[nn.Parameter]] = None,
     hook_module: Optional[nn.Module] = None,
-):
+    max_inflight_all_gathers: int = 2,
+    max_inflight_reductions: int = 2,
+) -> Union[nn.Module, list[nn.Module], tuple[nn.Module, ...]]:
     """
     Applies Fully Sharded Data Parallel (FSDP2) to a module with custom hook and stream management.
 
@@ -75,6 +77,8 @@ def fully_shard(
              The specific module to register forward/pre-forward hooks on.
              If None, hooks are registered on the 'module' itself.
              This allows grouping multiple FSDP units under a single logical layer hook.
+         max_inflight_all_gathers: Maximum concurrent All-Gather copy-outs in flight.
+         max_inflight_reductions: Maximum concurrent gradient reductions in flight.
     Returns:
      The sharded module.
     """
@@ -132,6 +136,8 @@ def fully_shard(
             shard_placement_fn,
             mp_policy,
             offload_policy,
+            max_inflight_all_gathers=max_inflight_all_gathers,
+            max_inflight_reductions=max_inflight_reductions,
         )
 
     # For Dynamo

@@ -32,16 +32,13 @@ dependencies = [
     "datasets>=2.14.0",
     "pillow>=9.0.0",
     "tiktoken",
-    "triton>=3.5.0",
-    "triton_ascend>=3.2.2",
-    "fla-core",
-    "flash-linear-attention",
-    "torchao>=0.18.0",
 ]
 
 [project.optional-dependencies]
-npu = ["torch_npu", "torchao_npu"]
-gpu = ["transformer-engine"]
+npu = ["torch_npu", "torchao_npu", "triton_ascend>=3.2.2"]
+gpu = ["transformer-engine", "triton>=3.5.0"]
+fla = ["fla-core", "flash-linear-attention"]
+quant = ["torchao>=0.18.0"]
 
 [project.urls]
 Homepage = "https://gitcode.com/Ascend/FSDPTurbo"

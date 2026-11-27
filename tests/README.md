@@ -22,6 +22,7 @@ CI 门禁用例看护仓库重点模型和基础特性，覆盖冒烟测试场�
 | UT | quantization | MXFP8动态量化 / 量化重计算 / torchao量化接线 | [test_mx_quant.py](unit_tests/quantization/test_mx_quant.py) [test_mxfp8_recompute.py](unit_tests/quantization/test_mxfp8_recompute.py) [test_torchao_wiring.py](unit_tests/quantization/test_torchao_wiring.py) | Y | | |
 | UT | training | dataloader / trainer | [test_dataloader.py](unit_tests/training/test_dataloader.py) [test_trainer.py](unit_tests/training/test_trainer.py) | Y | | |
 | UT | utils | module patch | [test_patch.py](unit_tests/utils/test_patch.py) | Y | | |
+| UT | integration | VeOmni可逆适配器、并发队列上限与MoE预取/A2A门控 | [test_veomni_adapter.py](unit_tests/integration/test_veomni_adapter.py) | Y | | |
 | UT | ops | Clipped SwiGLU 参考实现、梯度、边界与接口约束；可选真实 NPU 前反向 | [test_clipped_swiglu.py](unit_tests/ops/test_clipped_swiglu.py) | Y | | |
 | UT | ops | DeepGEMM wo_a 可选后端、参考梯度、非连续输入、重算及配置校验；可选真实 NPU 前反向 | [test_attention_projection.py](unit_tests/ops/test_attention_projection.py) | Y | | |
 

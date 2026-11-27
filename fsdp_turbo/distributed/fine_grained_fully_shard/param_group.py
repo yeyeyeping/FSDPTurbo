@@ -105,8 +105,16 @@ class FSDPParamGroup(PyTorchFSDPParamGroup):
     - Overrides wait_for_unshard and post_backward methods
     """
 
-    def __init__(self, *args, **kwargs):
+    def __init__(
+        self,
+        *args: object,
+        max_inflight_all_gathers: int = 2,
+        max_inflight_reductions: int = 2,
+        **kwargs: object,
+    ) -> None:
         super().__init__(*args, **kwargs)
+        self.max_inflight_all_gathers = max_inflight_all_gathers
+        self.max_inflight_reductions = max_inflight_reductions
         # ``reduce_scatter_reduce_op`` was renamed to ``gradient_divide_factor``
         # in PyTorch 2.8.0.  Newer torch initialises both in the parent
         # ``__init__``; older versions do not, so initialise whichever
@@ -125,7 +133,7 @@ class FSDPParamGroup(PyTorchFSDPParamGroup):
         """
         if self._all_gather_result is None and not self.is_unsharded and self.mesh_info.shard_mesh_size > 1:
             all_gather_queue = get_inflight_queue(self.global_comm_ctx, "inflight_all_gathers")
-            all_gather_queue.wait_for_capacity(max_pending=2)
+            all_gather_queue.wait_for_capacity(max_pending=self.max_inflight_all_gathers)
         super().unshard(async_op)
 
     def wait_for_unshard(self) -> None:
@@ -271,7 +279,7 @@ class FSDPParamGroup(PyTorchFSDPParamGroup):
 
             self._wait_for_post_backward()
             reduce_queue = get_inflight_queue(self.global_comm_ctx, "inflight_reductions")
-            reduce_queue.wait_for_capacity(max_pending=2)
+            reduce_queue.wait_for_capacity(max_pending=self.max_inflight_reductions)
 
             # Pass a superset of all version-specific arguments; ``_call_foreach_reduce``
             # keeps only those the installed ``foreach_reduce`` actually accepts.
