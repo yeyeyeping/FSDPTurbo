@@ -23,13 +23,17 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import torch
+import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
+from fsdp_turbo.ops.einsum import einsum
 from fsdp_turbo.ops.lightning_indexer import fused_lightning_indexer
 from fsdp_turbo.ops.sparse_flash_mla import indexed_sparse_attention
 
 from .attention import Attention
 from .indexer import (
     _compute_index_score,
+    _topk_by_position,
     canonical_index_order,
     select_candidate_blocks,
 )
@@ -45,7 +49,7 @@ class _DocumentProjection:
     segment: object  # distributed DocumentSegment (duck-typed)
     xs: torch.Tensor  # local token slice feeding the projections
     qr: torch.Tensor  # q LoRA output, reused by the indexer
-    query: torch.Tensor  # [1, length, heads, head_dim], already rotated
+    query: torch.Tensor | None  # Tiled attention projects Q inside the checkpoint.
     freqs_q: torch.Tensor  # this document's RoPE coefficients
     kv_pre: torch.Tensor  # pre-RoPE KV rows produced locally
 
@@ -57,6 +61,7 @@ class CPAttention(Attention):
 
     def __init__(self, layer_id: int, args: ModelArgs) -> None:
         super().__init__(layer_id, args)
+        self.enable_long_sequence_chunking = args.enable_long_sequence_chunking
         self.reuse_tnd_indexer_on_recompute = args.reuse_tnd_indexer_on_recompute
 
     def forward(
@@ -93,6 +98,10 @@ class CPAttention(Attention):
         raw_by_doc, raw_stream, row_ranges = self._exchange_raw(projections, plan)
         latent_by_doc, latent_stream = self._exchange_latent(projections, plan)
         state = self.cp_runtime.shared if state is None else state
+        if self.query_tile_size:
+            return self._tiled_documents(
+                projections, plan, raw_by_doc, raw_stream, latent_by_doc, latent_stream, row_ranges, state
+            )
         operands = self._assemble_documents(
             projections, plan, raw_by_doc, raw_stream, latent_by_doc, latent_stream, row_ranges, state
         )
@@ -106,9 +115,10 @@ class CPAttention(Attention):
             length = segment.q_hi - segment.q_lo
             xs = x[:, local_lo : local_lo + length]
             qr = self.q_norm(self.wq_a(xs))
-            query = self.wq_b(qr).unflatten(-1, (self.n_local_heads, self.head_dim))
+            query = None if self.query_tile_size else self.wq_b(qr).unflatten(-1, (self.n_local_heads, self.head_dim))
             freqs_q = self.freqs_cis[segment.q_lo : segment.q_hi]
-            query = apply_rotary_emb(query, freqs_q)
+            if query is not None:
+                query = apply_rotary_emb(query, freqs_q)
             projections.append(
                 _DocumentProjection(
                     segment=segment,
@@ -242,9 +252,8 @@ class CPAttention(Attention):
             )
         elif indexer.uses_candidates:
             score = score.masked_fill(~candidate_state[segment.doc_id], -torch.inf)
-        selected = score.topk(min(indexer.index_topk, rows), dim=-1, sorted=False).indices
-        selected = selected.sort(dim=-1).values
-        indices = torch.where(selected < visible, selected, -1).int()
+        values, selected = _topk_by_position(score, min(indexer.index_topk, rows))
+        indices = canonical_index_order(torch.where(values > -torch.inf, selected, -1)).int()
         # Short documents yield narrower rows; pad to one width before concatenation.
         width = indices.shape[-1]
         if width < indexer.index_topk:
@@ -264,49 +273,149 @@ class CPAttention(Attention):
                 raise RuntimeError("TND indexer replay does not match the forward layer/document order.")
             state["position"] += 1
             return cache[position][1]
-        result = self._compute_fused_index(projection, keys, candidates)
+        result = self._compute_fused_index_tiles(projection, keys, candidates)
         if cache is not None:
             cache.append((key, result))
         return result
 
-    def _compute_fused_index(self, projection, keys, candidates):
-        segment = projection.segment
+    def _compute_fused_index_tiles(self, projection, keys, candidates):
         indexer = self.indexer
-        query_index = indexer.wq_b(projection.qr).unflatten(-1, (indexer.n_local_heads, indexer.index_head_dim))
-        query_index = apply_rotary_emb(query_index, projection.freqs_q)
-        weights = indexer.weights_proj(projection.xs) * (indexer.softmax_scale * indexer.n_heads**-0.5)
-        # The kernel derives the causal mask from the row index; keep document rows.
-        query_padded = query_index.new_zeros(1, segment.q_hi, *query_index.shape[2:])
-        query_padded[:, segment.q_lo : segment.q_hi] = query_index
-        weights_padded = weights.new_zeros(1, segment.q_hi, weights.shape[-1])
-        weights_padded[:, segment.q_lo : segment.q_hi] = weights
-        candidate_kwargs = {}
-        if indexer.uses_candidates:
-            # The source published padded rows in this document layout.
-            candidate_blocks, candidate_lengths = candidates
-            candidate_kwargs = {
-                "candidate_block_size": indexer.candidate_block_size,
-                "candidate_block_indices": candidate_blocks,
-                "candidate_block_length": candidate_lengths,
-            }
-        elif indexer.is_candidate_source:
-            candidate_kwargs = {
-                "candidate_topk_blocks": indexer.candidate_topk_blocks,
-                "candidate_block_size": indexer.candidate_block_size,
-            }
-        indices, candidates, candidate_lengths = fused_lightning_indexer(
-            query_padded,
-            keys[:, : segment.q_hi // self.compress_ratio],
-            weights_padded,
-            topk=indexer.index_topk,
-            compress_ratio=self.compress_ratio,
-            index_offset=0,
-            attention_mask=None,
-            page_size=indexer.lightning_indexer_page_size,
-            **candidate_kwargs,
+        segment = projection.segment
+        length = segment.q_hi - segment.q_lo
+        ratio = self.compress_ratio
+        streaming = self.enable_long_sequence_chunking and indexer.chunking_plan.index_query_tile > 0
+        if streaming:
+            tile = indexer.chunking_plan.index_query_tile
+            tile_size = max(ratio, tile // ratio * ratio)
+        else:
+            tile_size = length
+        indices_parts, candidate_parts, length_parts = [], [], []
+        for lo in range(0, length, tile_size):
+            hi = min(lo + tile_size, length)
+            query = indexer.wq_b(projection.qr[:, lo:hi]).unflatten(-1, (indexer.n_local_heads, indexer.index_head_dim))
+            query = apply_rotary_emb(query, projection.freqs_q[lo:hi])
+            weights = indexer.weights_proj(projection.xs[:, lo:hi]) * (indexer.softmax_scale * indexer.n_heads**-0.5)
+            options = {}
+            if indexer.uses_candidates:
+                options = dict(
+                    candidate_block_size=indexer.candidate_block_size,
+                    candidate_block_indices=candidates[0][lo:hi] if streaming else candidates[0],
+                    candidate_block_length=candidates[1][lo:hi] if streaming else candidates[1],
+                )
+            elif indexer.is_candidate_source:
+                options = dict(
+                    candidate_topk_blocks=indexer.candidate_topk_blocks,
+                    candidate_block_size=indexer.candidate_block_size,
+                )
+            if not streaming:
+                # Preserve the BSND candidate-kernel path on devices without QLI/QSLI.
+                query = F.pad(query, (0, 0, 0, 0, segment.q_lo, 0))
+                weights = F.pad(weights, (0, 0, segment.q_lo, 0))
+            indices, blocks, lengths = fused_lightning_indexer(
+                query,
+                keys[:, : (segment.q_lo + hi) // ratio],
+                weights,
+                topk=indexer.index_topk,
+                compress_ratio=ratio,
+                index_offset=0,
+                attention_mask=None,
+                page_size=indexer.lightning_indexer_page_size,
+                **({"query_start": segment.q_lo + lo} if streaming else {}),
+                **options,
+            )
+            if not streaming:
+                return canonical_index_order(indices[:, segment.q_lo : segment.q_hi]), (blocks, lengths)
+            indices_parts.append(canonical_index_order(indices))
+            if blocks is not None:
+                candidate_parts.append(blocks)
+                length_parts.append(lengths)
+        if candidate_parts:
+            width = max(part.shape[-1] for part in candidate_parts)
+            candidates = (
+                torch.cat([F.pad(part, (0, width - part.shape[-1]), value=-1) for part in candidate_parts]),
+                torch.cat(length_parts),
+            )
+        return torch.cat(indices_parts, dim=1), candidates
+
+    def _tiled_documents(
+        self, projections, plan, raw_by_doc, raw_stream, latent_by_doc, latent_stream, row_ranges, state
+    ):
+        outputs = []
+        for projection in projections:
+            segment = projection.segment
+            buffer_start = 0 if raw_by_doc is None else row_ranges[segment.doc_id][0]
+            if raw_by_doc is None:
+                base = plan.cu_ends[segment.doc_id]
+                raw = raw_stream[:, base + buffer_start : base + segment.q_hi]
+            else:
+                base = row_ranges[segment.doc_id][0]
+                raw = raw_by_doc[segment.doc_id][:, buffer_start - base : segment.q_hi - base]
+            raw = raw.clone()
+            raw = apply_rotary_emb(raw, self.freqs_cis[buffer_start : segment.q_hi])
+            compressed, indices = (
+                self._compressed_rows(projection, plan, latent_by_doc, latent_stream, state)
+                if self.compress_ratio
+                else (None, None)
+            )
+            length = segment.q_hi - segment.q_lo
+            alignment = self.compress_ratio or 1
+            tile_size = max(alignment, self.query_tile_size // alignment * alignment)
+            for lo in range(0, length, tile_size):
+                hi = min(lo + tile_size, length)
+                outputs.append(
+                    checkpoint(
+                        self._attention_tile,
+                        projection.qr[:, lo:hi],
+                        projection.freqs_q[lo:hi],
+                        raw,
+                        compressed,
+                        None if indices is None else indices[:, lo:hi],
+                        segment.q_lo + lo,
+                        segment.q_lo + hi,
+                        buffer_start,
+                        use_reentrant=False,
+                    )
+                )
+        return torch.cat(outputs, dim=1)
+
+    def _attention_tile(self, latent, freqs, raw, compressed, indices, start, end, buffer_start):
+        query = self.wq_b(latent).unflatten(-1, (self.n_local_heads, self.head_dim))
+        query = apply_rotary_emb(query, freqs)
+        # Right-align each query tile against its own causal KV prefix.
+        raw_start = max(buffer_start, start - self.window_size + 1)
+        raw = raw[:, raw_start - buffer_start : end - buffer_start].contiguous().view(-1, self.head_dim)
+        cmp_length = end // self.compress_ratio if self.compress_ratio else 0
+        cmp = compressed[:, :cmp_length].contiguous().view(-1, self.head_dim) if cmp_length else None
+        positions = torch.arange(start, end, device=query.device)[:, None] - self.window_size + 1
+        positions = positions + torch.arange(self.window_size, device=query.device)
+        positions = torch.where(positions >= raw_start, positions - raw_start, -1).int()
+
+        def bounds(count: int) -> torch.Tensor:
+            return torch.tensor([0, count], dtype=torch.int32, device=query.device)
+
+        output = (
+            indexed_sparse_attention(
+                query.reshape(-1, self.n_local_heads, self.head_dim),
+                raw,
+                self.attn_sink,
+                positions,
+                self.softmax_scale,
+                compressed_key_value=cmp,
+                compressed_topk_indices=indices.reshape(-1, indices.shape[-1]) if cmp_length else None,
+                compress_ratio=self.compress_ratio if cmp_length else 1,
+                window_size=self.window_size,
+                layout="TND",
+                cu_seqlens=bounds(end - start),
+                cu_seqlens_ori_kv=bounds(raw.shape[0]),
+                cu_seqlens_cmp_kv=bounds(cmp_length) if cmp_length else None,
+            )
+            .clone()
+            .unsqueeze(0)
         )
-        indices = canonical_index_order(indices[:, segment.q_lo : segment.q_hi])
-        return indices, (candidates, candidate_lengths)
+        output = apply_rotary_emb(output, freqs, True)
+        output = output.view(1, end - start, self.n_local_groups, -1)
+        grouped = einsum("bsgd,grd->bsgr", output, self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1))
+        return self.wo_b(grouped.flatten(2)).to(latent.dtype)
 
     def _apply_attention(self, projections, query, raw, compressed, indices, positions, cu_seqlens) -> torch.Tensor:
         ratio = self.compress_ratio
@@ -338,7 +447,7 @@ class CPAttention(Attention):
             attention_output = attention_output.clone().unsqueeze(0)
             attention_output = apply_rotary_emb(attention_output, projection.freqs_q, True)
             attention_output = attention_output.view(1, length, self.n_local_groups, -1)
-            grouped = torch.einsum(
+            grouped = einsum(
                 "bsgd,grd->bsgr",
                 attention_output,
                 self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1),

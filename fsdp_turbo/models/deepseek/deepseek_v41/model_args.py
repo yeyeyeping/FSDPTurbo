@@ -27,23 +27,14 @@ from fsdp_turbo.ops.registry import Backend
 class LongSequenceChunkingPlan:
     """Per-model chunk sizes for DeepSeek training. Zero disables optional tiles."""
 
-    enable_stream_indexer: bool = True
-    max_dense_index_elements: int = 1 << 27
     index_query_tile: int = 256
-    index_key_tile: int = 8192
-    candidate_query_tile: int = 16
     attention_query_tile: int = 256
     shared_expert_chunk_size: int = 2048
     mhc_pre_sequence_tile_size: int = 2048
 
     def __post_init__(self) -> None:
-        if not isinstance(self.enable_stream_indexer, bool):
-            raise ValueError("enable_stream_indexer must be a boolean")
         for name in (
-            "max_dense_index_elements",
             "index_query_tile",
-            "index_key_tile",
-            "candidate_query_tile",
             "attention_query_tile",
             "shared_expert_chunk_size",
             "mhc_pre_sequence_tile_size",
@@ -51,11 +42,6 @@ class LongSequenceChunkingPlan:
             value = getattr(self, name)
             if not isinstance(value, int) or isinstance(value, bool) or value < 0:
                 raise ValueError(f"{name} must be a non-negative integer")
-        if (
-            self.enable_stream_indexer
-            and min(self.index_query_tile, self.index_key_tile, self.candidate_query_tile) == 0
-        ):
-            raise ValueError("stream indexer tile sizes must be positive")
 
 
 @dataclass

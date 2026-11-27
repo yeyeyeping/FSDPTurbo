@@ -87,7 +87,7 @@ model:
 
 TND 示例配置使用 `data.dataset_path` 指向 packed JSONL 数据集；每条记录的
 `documents` 包含一个或多个已预处理文档。准备好 `messages + images` 格式的
-JSONL 后，用本目录的 `pack_deepseek_v41_tnd.py` 打包。图像路径应为绝对路径，或相对于
+JSONL后，用本目录的`data_process/pack_deepseek_v41_tnd.py`打包。图像路径应为绝对路径，或相对于
 运行时工作目录可解析。
 
 ```json
@@ -160,30 +160,31 @@ bash convert_llava_for_fsdp_turbo.sh
 
 ## TND与BSND训练
 
-`config.yaml`用于原有非打包数据；`config_tnd.yaml`用于TND，
-通过顶层`ops.sparse_flash_mla: ascendc`选择SparseFlashMla，并开启`fixed_router`。`data.sfa_layout: TND`将同一记录里的文档拼接到token维，向
-SparseFlashMla传递逐文档的`actual_seq_len`，并隔离注意力、位置编码及loss。
-对packed数据显式设置`BSND`时，同一数据集按batch维填充，便于比较。比较CANN路径时，两份配置均设置
-顶层`ops.sparse_flash_mla: ascendc`；多文档TND当前不能与fused lightning indexer同时使用
-（CP路径按文档切分，不受此限），fused compressor已支持多文档TND。
+以`config.yaml`为模板创建本地TND配置副本，例如`config_tnd.local.yaml`，设置
+`data.sfa_layout: TND`、`data.batch_size: 1`，并按设备选择顶层`ops.sparse_flash_mla`后端。
+`data.sfa_layout: TND`将同一记录里的文档拼接到token维，向SparseFlashMla传递逐文档的
+`actual_seq_len`，并隔离注意力、位置编码及loss。现有`config.yaml`保留用于非打包数据。
+对packed数据显式设置`BSND`时，同一数据集按batch维填充，便于比较。
+TND CP支持融合lightning indexer及其query分块，关闭融合indexer时使用整段FP32索引计算；未安装TND runtime的普通多文档路径仍需关闭融合indexer。
+fused compressor支持多文档TND，压缩分组和池化按文档独立进行。
 
-TND需要可用的CANN实现；未配置后端或设为`null`时仍按通用优先级选择，若回退到eager会明确报错。CANN滑窗路径只接受未传入或全有效的`attention_mask`，含屏蔽token时抛出`NotImplementedError`。含padding的BSND应使用`ops.sparse_flash_mla: eager`，mask须覆盖完整KV（含压缩KV）。
+TND attention仅支持`ops.sparse_flash_mla: ascendc`融合路径，不提供eager回退。CANN滑窗路径只接受未传入或全有效的`attention_mask`，含屏蔽token时抛出`NotImplementedError`。含padding的BSND应使用`eager`，mask须覆盖完整KV（含压缩KV）。
 
 ```bash
-python examples/deepseek_v41/pack_deepseek_v41_tnd.py \
+python examples/deepseek_v41/data_process/pack_deepseek_v41_tnd.py \
   --input /path/to/normalized.jsonl \
   --output /path/to/packed.jsonl \
   --tokenizer examples/deepseekv4/tokenizer \
   --model-name-or-path /path/to/DeepSeek-V4.1-Flash \
   --max-seq-length 1024
 
-# TND 配置默认使用 ./data/packed.jsonl；可在启动时传入实际数据路径。
-CONFIG_FILE=config_tnd.yaml bash examples/deepseek_v41/run.sh \
+# After preparing config_tnd.local.yaml, override the packed dataset path at launch.
+CONFIG_FILE=config_tnd.local.yaml bash examples/deepseek_v41/run.sh \
   --dataset-path /path/to/packed.jsonl
 ```
 
 使用同一packed数据集比较TND/BSND时，请另建本地BSND配置副本，显式设
-`data.sfa_layout: BSND`和顶层`ops.sparse_flash_mla: ascendc`；不要改动原有
+`data.sfa_layout: BSND`并选择相同的`ops.sparse_flash_mla`后端；不要改动原有
 `config.yaml`。若比较loss或梯度，两份临时配置还应都关闭`fixed_router`，
 并保持种子和其余训练参数一致：当前固定路由按展平后的token序号分配专家，
 BSND的padding会改变序号。在<term>Atlas A2训练系列产品</term>/<term>Atlas A3训练系列产品</term>上使用没有压缩KV的
@@ -204,7 +205,7 @@ SparseFlashMla路径时，设置`FSDP_TURBO_CMP_MASK_MODE_WITHOUT_KV=3`；<term>
 | V4.1 attention tensor parallel | 暂不支持 |
 | V4.1 BSND KV-AllGather CP | 支持非打包文本、图文及右侧padding，可配合Block重计算和[Chunk Loss](#chunk-loss) |
 | CSA2 跨层压缩状态与稀疏索引结构 | 支持构造与结构验证 |
-| CANN Compressor/CompressorGrad 融合压缩算子 | 可选；设置 `model.use_fused_compressor: true` |
+| CANN Compressor/CompressorGrad 融合压缩算子 | 可选；设置 `ops.compressor: ascendc` |
 | Lightning Indexer 融合算子 | 可选；支持<term>Atlas A3训练系列产品</term>（Ascend 910_93）、Ascend 910B/910C和Ascend950DT |
 | SparseLightningIndexerKLLossGrad 融合算子 | `model.indexer_loss_coeff` 默认为 `0.0`，设为正值时启用辅助梯度。`model.use_fused_lightning_indexer_loss` 默认为 `false`，使用 PyTorch；设为 `true` 时优先使用融合 SLIG，缺少算子或输入形状不受支持时回退到 PyTorch。 |
 | LightningIndexerKLLoss 融合算子 | 设置 `model.track_indexer_kl_loss: true` 且 `model.indexer_loss_coeff > 0`，在日志步记录 `Indexer KL`。`model.use_fused_indexer_kl_loss` 控制 KL 标量计算：默认 `true`，优先使用融合算子，不支持时回退；设为 `false` 时使用输入设备上的 PyTorch 实现。指标按有效 query 取平均、跨层求和并乘以 `indexer_loss_coeff`，不参与梯度计算。 |
@@ -212,10 +213,10 @@ SparseFlashMla路径时，设置`FSDP_TURBO_CMP_MASK_MODE_WITHOUT_KV=3`；<term>
 | TileKernels MhcPost | Ascend 950PR&950DT系列产品可选；设置顶层`ops.mhc_post: tilekernels`，仅替换post |
 | Engram Gate后端 | `model.engram_gate_impl`取`eager`（默认）、`pypto`或`tilekernels`；TileKernels在Ascend 950PR&950DT系列产品上保留查表与WKV、仅替换gate |
 | Clipped SwiGLU 前反向融合 | 可选；设置 `model.use_fused_clipped_swiglu: true`，模型的 `swiglu_limit` 必须大于 0 |
-| Inplace-RoPE Triton算子 | 可选；设置 `model.use_triton_inplace_rope: true` |
+| Inplace-RoPE Triton算子 | 可选；设置 `ops.inplace_rope: triton` |
 | DeepGEMM attention输出投影 | 可选；设置顶层`ops.einsum: deepgemm`，仅优化BF16 NPU的`wo_a` |
-| 视觉 FlashAttentionScore/Grad 融合算子 | 可选；设置 `model.use_fused_vision_flash_attn: true`；仅支持 BF16 |
-| CSA2 activation recompute | eager CP 路径支持；普通共享缓存路径暂不支持 |
+| 视觉 FlashAttentionScore/Grad 融合算子 | 可选；设置 `ops.vision_flash_attention: ascendc`；仅支持 BF16 |
+| CSA2 activation recompute | BSND CP和TND支持Block重计算，跨层状态显式传递 |
 | Engram BF16 训练、哈希表常驻行切分 | 支持（CPU 两进程已验证） |
 | Engram Host BF16 + ActiveRowAdam FP32 moments | 已接入可选后端；ElasticBuffer 需要配套 CANN 算子包 |
 | DSpark 训练 | 暂不支持 |
@@ -253,7 +254,7 @@ distributed:
 
 TP、Ulysses和KCP均设为1，关闭`memory.chunk_batch`。示例Trainer按CP大小和各层压缩比向右补齐序列，补齐后长度须在`data.max_seq_length`以内。各rank传入完整、未移位的`labels`。
 
-SparseFlashMla通过顶层`ops.sparse_flash_mla: ascendc`选择CANN实现；设为`eager`使用BSND的PyTorch参考实现。允许开启`model.use_fused_lightning_indexer`、`use_fused_clipped_swiglu`和`use_fused_vision_flash_attn`；Compressor通过顶层`ops.compressor: ascendc`选择CANN实现。mHC通过顶层`ops.mhc_pre_sinkhorn_premix: ascendc`和`ops.mhc_post: ascendc`选择AscendC实现。
+SparseFlashMla通过顶层`ops.sparse_flash_mla: ascendc`选择CANN实现；设为`eager`仅支持BSND的PyTorch参考实现。允许开启`model.use_fused_lightning_indexer`、`model.use_fused_clipped_swiglu`和`ops.vision_flash_attention: ascendc`；Compressor通过顶层`ops.compressor: ascendc`选择CANN实现。mHC通过顶层`ops.mhc_pre_sinkhorn_premix: ascendc`和`ops.mhc_post: ascendc`选择AscendC实现。
 
 按Block开启重计算时，显式传入跨层KV和索引状态，并完整重放CP/EP通信。
 
@@ -484,17 +485,22 @@ token 压缩、特殊 token 处理和 hash multiplier 已与发布参考实现�
 
 ### CP长序列分块
 
-`enable_long_sequence_chunking`默认为`false`。设为`true`后，FP32索引器、CP注意力、共享专家和融合MHC按`long_sequence_chunking_plan`的设置分块。融合索引器独立启用，其top-k不受下表中索引器分块参数的影响。
+`enable_long_sequence_chunking`默认为`false`。设为`true`后，CP注意力、共享专家和融合MHC按`long_sequence_chunking_plan`的设置分块。BSND融合索引器独立启用；TND融合索引器的query分块见下文。
 `long_sequence_chunking_plan`接受以下覆盖值：
 
 | 参数 | 默认值 | 含义 |
 | --- | ---: | --- |
-| enable_stream_indexer | true | 允许超过阈值后流式选择top-k |
-| max_dense_index_elements | 134217728 | batch × 本卡长度 × 索引头数 × 全局长度超过此值时流式处理 |
-| index_query_tile / index_key_tile | 256 / 8192 | 每块的本卡query数和全局压缩key数 |
-| candidate_query_tile | 16 | 消费候选块时每块的query数 |
+| index_query_tile | 256 | 总开关开启且大于0时启用TND融合indexer分块，按压缩比对齐；0或总开关关闭表示整段计算 |
 | attention_query_tile | 256 | CP注意力每块的本卡query数，0表示整段计算 |
 | shared_expert_chunk_size | 2048 | CP共享专家每块的本卡token数，0关闭 |
 | mhc_pre_sequence_tile_size | 2048 | 融合MHC premix每块的序列长度，0关闭 |
 
-使用候选源层时，index_key_tile应为candidate_block_size的倍数。ChunkMoE、Block重计算和分块loss使用各自的配置。
+TND融合indexer需开启`model.use_fused_lightning_indexer: true`，并同时设置`enable_long_sequence_chunking: true`和`long_sequence_chunking_plan.index_query_tile > 0`才启用分块，无需`enable_stream_indexer`；旧配置须删除`enable_stream_indexer`。非融合indexer不使用query分块配置。ChunkMoE、Block重计算和分块loss使用各自的配置。
+
+## TND长序列CP配置
+
+1M模型结构可参考`model_config/config_16P_A5_1mseq.json`。在选用的模型JSON中设置`enable_long_sequence_chunking: true`和`long_sequence_chunking_plan`，在本地训练YAML中设置`data.sfa_layout: TND`、`data.batch_size: 1`，并按实际卡数配置KV-AllGather CP、EP及专家FSDP。数据可使用含`documents`数组的packed JSONL，或通过`data.pack_online: true`从未打包记录生成，详见[在线打包](../../docs/zh/features/online_packing.md)。输出头chunk loss、融合indexer query分块、attention分块及整层recompute可以同时开启；recompute需要`flatten_inputs: true`、`early_stop: false`。fused compressor已支持多文档TND，可按设备和算子环境启用。
+
+融合indexer不可用时，可设置`use_fused_lightning_indexer: false`使用整段FP32索引计算；TND与BSND均不再支持非融合流式top-k。`max_dense_index_elements`、`index_key_tile`和`candidate_query_tile`已移除，旧配置须删除这些字段。attention分块、chunk loss和整层recompute仍可独立使用；indexer结果重放复用仅适用于TND融合路径。支持范围与缓存说明见[packed-TND上下文并行](../../docs/zh/features/context_parallel.md#deepseek-v41-packed-tnd上下文并行)。
+
+在模型JSON中设置`reuse_tnd_indexer_on_recompute: true`可复用TND融合indexer结果，默认关闭。缓存按batch、层和文档隔离；KV、attention及通信仍整层重算，BSND不受影响。

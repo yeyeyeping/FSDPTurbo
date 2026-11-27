@@ -31,7 +31,6 @@ import torch.nn.functional as F
 from torch.distributed._functional_collectives import all_gather_tensor_autograd
 
 from fsdp_turbo.distributed.context_parallel.loss import (
-    cp_all_reduce_forward_backward,
     cp_fixed_cross_entropy,
     shift_labels_globally,
 )
@@ -187,9 +186,19 @@ class TNDPlan:
     rank: int
     world_size: int
 
-    def row_ranges(self, ratio: int) -> dict[int, tuple[int, int]]:
-        """Rows every receiver of each document needs (receive-side buffers)."""
-        return exchange_row_ranges(list(self.cu_ends), list(self.cuts), self.window, self.exchange_style, ratio)
+    def row_ranges(self, ratio: int, *, prefix: bool = False) -> dict[int, tuple[int, int]]:
+        """Receive only this rank's prefix or raw halo for each local document.
+
+        Compressed channels start at zero; raw halos include the local segment
+        and the preceding window.
+        """
+        return {
+            segment.doc_id: (
+                0 if prefix or ratio > 1 else self.buffer_start(segment),
+                segment.q_hi // ratio,
+            )
+            for segment in self.docs
+        }
 
     def prefix_start(self, doc_id: int, ratio: int) -> int:
         """Global compressed-row offset of ``doc_id``."""
@@ -311,7 +320,7 @@ class TNDRuntime:
         return self.shared.setdefault(key, {})
 
     def split_batch(self, batch: dict) -> dict:
-        """Keep labels complete; slice the model inputs to this rank's cut."""
+        """Keep caller-masked labels complete; slice inputs to this rank's cut."""
         input_ids = batch["input_ids"]
         total_len = input_ids.shape[-1]
         cu_ends = [0, *batch["actual_seq_len"].reshape(-1).tolist()]
@@ -361,19 +370,15 @@ class TNDRuntime:
         """Assemble each local document's buffer from one narrow all-gather.
 
         Each rank sends only the rows a later segment can reach and the receiver
-        adds its own segment locally. Every output keeps a zero-weight link to
+        adds its own segment locally. Buffers never extend beyond this rank's
+        document segment.
+        Every output keeps a zero-weight link to
         the gathered tensor so ranks consuming none still join the backward.
         """
         plan = self.plan
         prefix = kind == "cmp"
         doc_segments = document_segments(list(plan.cu_ends), list(plan.cuts))
-        if prefix:
-            receive_ranges = {
-                doc_id: (0, max(q_hi for _, _, q_hi in segments) // ratio)
-                for doc_id, segments in enumerate(doc_segments)
-            }
-        else:
-            receive_ranges = plan.row_ranges(ratio)
+        receive_ranges = plan.row_ranges(ratio, prefix=prefix)
         send_ranges = [
             send_row_ranges(list(plan.cu_ends), list(plan.cuts), plan.window, ratio, rank, prefix=prefix)
             for rank in range(plan.world_size)
@@ -417,9 +422,10 @@ class TNDRuntime:
                 within = 0
                 for other_doc, width, send_lo, _ in rank_layouts[rank]:
                     if other_doc == doc_id:
-                        buffer[:, send_lo - row_lo : send_lo - row_lo + width] = gathered[
-                            :, block_len * rank + within : block_len * rank + within + width
-                        ]
+                        lo, hi = max(send_lo, row_lo), min(send_lo + width, row_hi)
+                        if lo < hi:
+                            offset = block_len * rank + within + lo - send_lo
+                            buffer[:, lo - row_lo : hi - row_lo] = gathered[:, offset : offset + hi - lo]
                         break
                     within += width
             outputs[doc_id] = buffer
@@ -512,15 +518,6 @@ class TNDRuntime:
             targets.reshape(-1).to(logits.device),
             group=self.group,
         )
-
-    def reduce_loss(self, local_loss: torch.Tensor) -> torch.Tensor:
-        """Sum a per-rank loss share over the CP domain and compensate the gradient.
-
-        The backward is scaled by the group size because FSDP averages gradients
-        across the CP ranks that share a shard group; without it the CP arms would
-        train with a 1/cp-scaled gradient while the LM loss is unscaled.
-        """
-        return cp_all_reduce_forward_backward(local_loss, self.group)
 
 
 def _batch_layout(batch) -> str | None:

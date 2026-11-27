@@ -23,14 +23,18 @@ from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
-import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
 from fsdp_turbo.distributed.context_parallel.kv_allgather.utils import kv_allgather
 from fsdp_turbo.ops.lightning_indexer import fused_lightning_indexer
 from fsdp_turbo.ops.sparse_flash_mla import indexed_sparse_attention
 from fsdp_turbo.ops.sparse_indexer_loss import record_indexer_gradient
-from .indexer import _compute_index_score, canonical_index_order
+from .indexer import (
+    _compute_index_score,
+    _topk_by_position,
+    canonical_index_order,
+    select_candidate_blocks as _select_candidate_blocks,
+)
 from .layers import apply_rotary_emb
 from .runtime import ContextParallelAttentionState
 
@@ -190,124 +194,6 @@ def exchange_cp_hash_inputs_halo(
     return torch.cat((halo, input_ids), dim=1), slice(halo_size, halo_size + length)
 
 
-def _topk_by_position(scores: torch.Tensor, count: int) -> tuple[torch.Tensor, torch.Tensor]:
-    """Select CP keys by score, breaking exact ties by ascending global position."""
-    indices = scores.argsort(dim=-1, descending=True, stable=True)[..., :count]
-    return scores.gather(-1, indices), indices
-
-
-def _select_candidate_blocks(
-    logits: torch.Tensor, visible: torch.Tensor, topk_blocks: int, block_size: int
-) -> torch.Tensor:
-    """Select CP candidate blocks with deterministic ties and discard masked blocks."""
-    width = logits.size(-1)
-    scores = F.pad(logits, (0, -width % block_size), value=-torch.inf)
-    scores = scores.unflatten(-1, (-1, block_size)).amax(dim=-1)
-    newest = (visible - 1) // block_size
-    scores = scores.masked_fill(torch.arange(scores.size(-1), device=logits.device) == newest, torch.inf)
-    values, indices = _topk_by_position(scores, min(topk_blocks, scores.size(-1)))
-    keep = torch.zeros_like(scores, dtype=torch.bool).scatter_(-1, indices, values > -torch.inf)
-    return keep.repeat_interleave(block_size, dim=-1)[..., :width]
-
-
-def _merge_index_topk(
-    scores: torch.Tensor | None,
-    positions: torch.Tensor | None,
-    new_scores: torch.Tensor,
-    new_positions: torch.Tensor,
-    count: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Keep exact score order with ascending global position breaking ties."""
-    if scores is not None:
-        new_scores = torch.cat((scores, new_scores), dim=-1)
-        new_positions = torch.cat((positions, new_positions), dim=-1)
-    order = new_scores.argsort(dim=-1, descending=True, stable=True)[..., :count]
-    return new_scores.gather(-1, order), new_positions.gather(-1, order)
-
-
-@torch.no_grad()
-def _stream_indexer_forward(indexer, q, index_k, weights, start, total, candidates):
-    """Select local CP rows without materializing local-query x global-key scores.
-
-    Candidate source layers return compact block IDs rather than a dense mask.
-    The consumer expands only its current query tile's candidate blocks.
-    """
-    batch, length = q.shape[:2]
-    ratio = indexer.compress_ratio
-    key_count = total // ratio
-    top_count = min(indexer.index_topk, key_count)
-    block_size = indexer.candidate_block_size
-    candidate_count = (
-        min(indexer.candidate_topk_blocks, (key_count + block_size - 1) // block_size)
-        if indexer.is_candidate_source
-        else 0
-    )
-    plan = indexer.chunking_plan
-    query_tile = plan.candidate_query_tile if indexer.uses_candidates else plan.index_query_tile
-    selected_parts = []
-    candidate_parts = []
-
-    for query_start in range(0, length, query_tile):
-        query_end = min(query_start + query_tile, length)
-        local_q = q[:, query_start:query_end]
-        local_weights = weights[:, query_start:query_end]
-        visible = (torch.arange(start + query_start + 1, start + query_end + 1, device=q.device) // ratio).view(
-            1, -1, 1
-        )
-
-        if indexer.uses_candidates:
-            block_ids = candidates[:, query_start:query_end]
-            positions = (block_ids.unsqueeze(-1) * block_size + torch.arange(block_size, device=q.device)).flatten(-2)
-            valid = (block_ids.unsqueeze(-1) >= 0).expand(-1, -1, -1, block_size).flatten(-2)
-            valid = valid & (positions < key_count) & (positions < visible)
-            safe_positions = positions.clamp(0, key_count - 1).long()
-            batch_ids = torch.arange(batch, device=q.device).view(batch, 1, 1)
-            selected_k = index_k[batch_ids, safe_positions]
-            per_head = torch.einsum("bshd,bstd->bsht", local_q.float(), selected_k.float())
-            local_scores = (per_head.relu_() * local_weights.float().unsqueeze(-1)).sum(dim=2)
-            local_scores.masked_fill_(~valid, -torch.inf)
-            selected_scores, order = _topk_by_position(local_scores, min(top_count, local_scores.shape[-1]))
-            selected_positions = positions.gather(-1, order)
-            selected_positions = torch.where(selected_scores > -torch.inf, selected_positions + total, -1)
-            if selected_positions.shape[-1] < top_count:
-                selected_positions = F.pad(selected_positions, (0, top_count - selected_positions.shape[-1]), value=-1)
-        else:
-            best_scores = best_positions = None
-            block_scores = block_positions = None
-            for key_start in range(0, key_count, plan.index_key_tile):
-                key_end = min(key_start + plan.index_key_tile, key_count)
-                tile_scores = _compute_index_score(local_q, index_k[:, key_start:key_end], local_weights)
-                key_positions = torch.arange(key_start, key_end, device=q.device).view(1, 1, -1)
-                tile_scores.masked_fill_(key_positions >= visible, -torch.inf)
-                key_positions = key_positions.expand(batch, query_end - query_start, -1)
-                best_scores, best_positions = _merge_index_topk(
-                    best_scores, best_positions, tile_scores, key_positions, top_count
-                )
-                if indexer.is_candidate_source:
-                    padded = F.pad(tile_scores, (0, -(key_end - key_start) % block_size), value=-torch.inf)
-                    tile_blocks = padded.unflatten(-1, (-1, block_size)).amax(dim=-1)
-                    block_ids = torch.arange(
-                        key_start // block_size, key_start // block_size + tile_blocks.shape[-1], device=q.device
-                    ).view(1, 1, -1)
-                    newest = (visible - 1) // block_size
-                    tile_blocks.masked_fill_(block_ids == newest, torch.inf)
-                    block_ids = block_ids.expand(batch, query_end - query_start, -1)
-                    block_scores, block_positions = _merge_index_topk(
-                        block_scores, block_positions, tile_blocks, block_ids, candidate_count
-                    )
-            selected_positions = torch.where(best_scores > -torch.inf, best_positions + total, -1)
-            if indexer.is_candidate_source:
-                candidate_parts.append(
-                    torch.where(block_scores > -torch.inf, block_positions, -1).sort(dim=-1).values.int()
-                )
-
-        selected_parts.append(canonical_index_order(selected_positions).int())
-
-    if indexer.is_candidate_source:
-        candidates = torch.cat(candidate_parts, dim=1)
-    return torch.cat(selected_parts, dim=1), candidates
-
-
 def _indexer_forward(
     indexer,
     hidden_states,
@@ -322,14 +208,14 @@ def _indexer_forward(
     *,
     attention_mask=None,
 ):
-    ratio, rope_head_dim = indexer.compress_ratio, indexer.rope_head_dim
+    ratio = indexer.compress_ratio
     length = hidden_states.shape[1]
     if indexer.owns_k:
         k = indexer.k_norm(indexer.wk(latent))
-        apply_rotary_emb(k[..., -rope_head_dim:], rotary_freqs[start : start + length : ratio])
+        k = apply_rotary_emb(k, rotary_freqs[start : start + length : ratio])
         index_k = kv_allgather(k, group, gather_dim=1)
     q = indexer.wq_b(query_latent).unflatten(-1, (indexer.n_local_heads, indexer.index_head_dim))
-    apply_rotary_emb(q[..., -rope_head_dim:], rotary_freqs[start : start + length])
+    q = apply_rotary_emb(q, rotary_freqs[start : start + length])
     weights = indexer.weights_proj(hidden_states) * (indexer.softmax_scale * indexer.n_heads**-0.5)
     if indexer.use_fused_lightning_indexer:
         candidate_ids, candidate_lengths = candidates if indexer.uses_candidates else (None, None)
@@ -359,12 +245,6 @@ def _indexer_forward(
         if indexer.is_candidate_source:
             candidates = (block_ids, block_lengths)
         # SparseFlashMla already canonicalizes each query tile at its call boundary.
-        return indices, index_k, candidates, (q, index_k, weights)
-    if (
-        indexer.stream_indexer_enabled
-        and q.shape[0] * length * indexer.n_local_heads * total > indexer.chunking_plan.max_dense_index_elements
-    ):
-        indices, candidates = _stream_indexer_forward(indexer, q, index_k, weights, start, total, candidates)
         return indices, index_k, candidates, (q, index_k, weights)
     scores = _compute_index_score(q, index_k, weights)
     visible = (torch.arange(start + 1, start + length + 1, device=hidden_states.device) // ratio).unsqueeze(-1)
@@ -427,7 +307,7 @@ def _tiled_indexed_attention(
 
     def forward_tile(local_latent, local_indices, local_freqs, raw_kv, compressed_kv, compressed_indices, prefix_end):
         local_q = attention.wq_b(local_latent).unflatten(-1, (attention.n_local_heads, attention.head_dim))
-        apply_rotary_emb(local_q[..., -attention.rope_head_dim :], local_freqs)
+        local_q = apply_rotary_emb(local_q, local_freqs)
         tile = _bsnd_cp_flash_attention(
             attention,
             local_q,
@@ -439,7 +319,7 @@ def _tiled_indexed_attention(
             kv_start=kv_start,
         )
         tile = tile.clone()
-        apply_rotary_emb(tile[..., -attention.rope_head_dim :], local_freqs, True)
+        tile = apply_rotary_emb(tile, local_freqs, True)
         tile = tile.reshape(batch, local_q.shape[1], attention.n_local_groups, -1)
         weight = attention.wo_a.weight.view(attention.n_local_groups, attention.o_lora_rank, -1)
         return attention.wo_b(torch.einsum("bsgd,grd->bsgr", tile, weight).flatten(2))
@@ -485,11 +365,10 @@ def compute_context_parallel_attention(
     compress_kv, index_k, topk_idxs, candidates, indexer_inputs, _ = (
         state if state is not None else ContextParallelAttentionState()
     )
-    rope_head_dim = attention.rope_head_dim
     rotary_freqs = attention.freqs_cis[start : start + length]
     query_latent = attention.q_norm(attention.wq_a(hidden_states))
     kv = attention.kv_norm(attention.wkv(hidden_states))
-    apply_rotary_emb(kv[..., -rope_head_dim:], rotary_freqs)
+    kv = apply_rotary_emb(kv, rotary_freqs)
     kv = kv_allgather(kv, group, gather_dim=1)
     # Build only local rows, in the same order as the non-CP prefill implementation.
     end = torch.arange(start, start + length, device=hidden_states.device).unsqueeze(1)
@@ -517,15 +396,13 @@ def compute_context_parallel_attention(
             # Index K was computed from the unrotated latent above. Clone before
             # RoPE so autograd's saved indexer input is never modified in place.
             latent = latent.clone()
-            apply_rotary_emb(
-                latent[..., -rope_head_dim:], attention.freqs_cis[start : start + length : attention.compress_ratio]
-            )
+            latent = apply_rotary_emb(latent, attention.freqs_cis[start : start + length : attention.compress_ratio])
             compress_kv = kv_allgather(latent, group, gather_dim=1)
         if attention.indexer_loss_coeff and torch.is_grad_enabled():
             # The auxiliary indexer teacher needs Q; regular CP attention projects Q per tile.
             with torch.no_grad():
                 q = attention.wq_b(query_latent).unflatten(-1, (attention.n_local_heads, attention.head_dim))
-                apply_rotary_emb(q[..., -rope_head_dim:], rotary_freqs)
+                q = apply_rotary_emb(q, rotary_freqs)
             # CANN's BSND mask counts from query position zero; local CP rows have a global offset.
             relative = torch.where(topk_idxs >= 0, topk_idxs - total, -1)
             record_indexer_gradient(

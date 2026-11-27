@@ -161,12 +161,13 @@ DeepSeek-V4.1的KV AllGather CP将序列切成连续等长分片，Q保持本地
 
 | 配置 | 作用 |
 |---|---|
-| `enable_long_sequence_chunking`、`long_sequence_chunking_plan` | 总开关默认为`false`，设为`true`后分块配置生效。`attention_query_tile`控制本卡Q投影、注意力和输出投影的分块重算，`shared_expert_chunk_size`控制共享专家，`mhc_pre_sequence_tile_size`控制融合mHC premix。三项均可设为`0`单独关闭。使用FP32索引器时，`enable_stream_indexer`控制超过`max_dense_index_elements`后是否分块选top-k。 |
+| `enable_long_sequence_chunking`、`long_sequence_chunking_plan` | `enable_long_sequence_chunking`默认为`false`，控制attention、共享专家和mHC分块。`attention_query_tile`控制本卡Q投影、注意力和输出投影的分块重算，`shared_expert_chunk_size`控制共享专家，`mhc_pre_sequence_tile_size`控制融合mHC premix。三项均可设为`0`单独关闭。索引器分块仅支持TND融合路径，需同时设置`enable_long_sequence_chunking: true`和`long_sequence_chunking_plan.index_query_tile > 0`才启用；BSND融合路径由算子内部处理，非融合索引器保留整段计算。 |
+| `reuse_tnd_indexer_on_recompute` | DSV41模型开关，默认`false`。仅TND重计算可复用原forward的indexer选择结果；关闭时重新计算indexer，BSND不受影响。可在模型JSON顶层设置，Training也支持在YAML的`model`段覆盖。 |
 | `memory.chunk_loss`、`memory.chunk_loss_size` | 按本卡token分块计算词表投影和交叉熵。先在完整序列上移位标签，再切给各rank，保留跨卡的下一个token目标，按全局有效目标数归一化。 |
 
 Turbo示例从`model.config_path`指向的模型JSON读取长序列分块参数，FSDPTraining则可在YAML的`model`段配置。做整层重计算时，在`recompute_plan`中指定`model.layers.{*}`或具体层，设置`flatten_inputs: true`、`early_stop: false`，以便重放跨层KV和CP/EP通信。[分块参数定义](../../../fsdp_turbo/models/deepseek/deepseek_v41/model_args.py)
 
-Ascend 950PR&950DT系列产品的BSND CP还可开启`use_fused_compressor`、`use_fused_clipped_swiglu`和`use_fused_vision_flash_attn`。mHC通过顶层`ops.mhc_pre_sinkhorn_premix: Ascend C`和`ops.mhc_post: ascendc`选择Ascend C实现。
+<term>Ascend 950PR&950DT系列产品</term>的BSND CP还可开启`ops.compressor: ascendc`、`model.use_fused_clipped_swiglu: true`和`ops.vision_flash_attention: ascendc`。mHC通过顶层`ops.mhc_pre_sinkhorn_premix: ascendc`和`ops.mhc_post: ascendc`选择Ascend C实现。
 
 ## Ulysses × KV-AllGather组合（GLM-5.2）
 
@@ -247,17 +248,20 @@ DeepSeek-V4.1支持两种上下文并行，二者互斥，由输入布局决定�
 | 布局 | 激活方式 | 切分方式 | 适用场景 |
 |---|---|---|---|
 | `BSND` | `kv_allgather_parallel_size > 1` 且模型支持`set_context_parallel_group` | 补齐到`cp_size × 压缩比LCM`后按序列等分 | 定长/右填充批次、图文批次 |
-| `TND` | `data.sfa_layout: "TND"`（`kv_allgather_parallel_size >= 1`，=1 即零切分参照臂） | 不补齐，按压缩比LCM对齐切分打包流，允许一个文档跨rank | 变长打包文本、打包图文批次 |
+| `TND` | `data.sfa_layout: "TND"`（`kv_allgather_parallel_size >= 1`，=1 即零切分参照臂） | 逐文档按压缩比LCM对齐后切分，不为等长shard额外补齐，允许一个文档跨rank | 变长打包文本、打包图文批次 |
 
 packed-TND的关键约束与行为：
 
 1. 每个rank只持有打包流的一段，但会按文档组装它读到的KV前缀（`full_prefix`整段，或`halo_prefix`只取窗口仍可达的尾部行）。
-2. `actual_seq_len`必须严格递增且收于打包长度；每个文档长度必须能被所有生效压缩比整除；打包总长度必须能被压缩比LCM整除。
+2. `actual_seq_len`为逐文档累计结束位置，须严格递增且末值等于打包长度；每篇文档长度和CP切点均须按生效压缩比LCM对齐。
 3. `data.batch_size`必须为1，`ulysses_parallel_size`与`kcp_parallel_size`必须为1。
-4. loss在完整流上真正移位并按文档边界屏蔽，再按全局有效token数归一化，与BSND路径的归一化口径一致。
+4. 输入为`[1, total_tokens]`，每篇文档仅支持右侧padding。上游须将padding等无效标签设为`-100`；各rank保留完整、未移位的labels，loss移位后屏蔽文档边界，再按全局有效目标数归一化。
 5. 图文（image批次）在packed-TND下由`TNDVisionTransformer`按本rank的切点取图像的本地交集写入，图像跨度可以跨rank；`images`与`token_types`必须成对出现。
 6. 支持按Block开启`memory.recompute`：设置`flatten_inputs: true`、`early_stop: false`，并匹配`model.layers.{*}`或具体层。跨层KV与索引状态作为显式输入输出传递，每层复制文档状态容器并保留张量的梯度连接，避免重放读到后续源层覆盖的状态；反向默认重新计算indexer，可通过下文的模型开关复用索引结果。
 7. 支持`memory.chunk_loss`：先对完整labels移位并屏蔽文档边界，按runtime切点取本地目标，通过`local_shift_labels`传给`cp_chunk_lm_loss`，并通过`num_items_in_batch`传入全局有效目标数；与BSND共用输出头分块计算、CP归约和梯度补偿。支持不等长shard及全忽略标签。上游数据处理须将padding标签设为`-100`，runtime保留完整labels。
+8. TND融合indexer分块要求`use_fused_lightning_indexer: true`、`enable_long_sequence_chunking: true`且`index_query_tile > 0`，使用QLI/QSLI后端，query块按压缩比对齐。`index_query_tile`默认256，设为0或关闭总开关时整段调用；BSND融合indexer和非融合indexer不使用此参数。
+9. `attention_query_tile`按文档段分块重算Q投影、稀疏注意力和输出投影，query块按压缩比对齐。`halo_prefix`仅保留本地raw KV及滑窗所需halo，压缩KV保留所需文档前缀；`full_prefix`保留完整流交换。
+10. 融合压缩算子（`ops.compressor: ascendc`）可在多文档packed-TND下开启：`Compressor`逐文档调用算子，压缩分组与池化不跨文档边界。
 
 ```yaml
 data:

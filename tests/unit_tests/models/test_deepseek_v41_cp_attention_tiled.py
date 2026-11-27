@@ -63,11 +63,11 @@ def test_tiled_attention_matches_eager_forward_and_backward(monkeypatch, tile_si
     reference_attention = Attention()
     reference_attention.load_state_dict(attention.state_dict())
     full_query = reference_attention.wq_b(reference_query).unflatten(-1, (4, 4))
-    apply_rotary_emb(full_query[..., -reference_attention.rope_head_dim :], freqs)
+    full_query = apply_rotary_emb(full_query, freqs)
     eager = indexed_sparse_attention(
         full_query, reference_kv, reference_attention.attn_sink, indices, reference_attention.softmax_scale
     ).clone()
-    apply_rotary_emb(eager[..., -reference_attention.rope_head_dim :], freqs, True)
+    eager = apply_rotary_emb(eager, freqs, True)
     eager = eager.reshape(2, 9, reference_attention.n_local_groups, -1)
     weight = reference_attention.wo_a.weight.view(
         reference_attention.n_local_groups, reference_attention.o_lora_rank, -1

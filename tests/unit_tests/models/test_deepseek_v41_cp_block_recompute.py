@@ -18,14 +18,13 @@ from fsdp_turbo.models.deepseek.deepseek_v41.runtime import ContextParallelAtten
 
 
 class _Blocks(nn.Module):
-    def __init__(self, tile_size, *, enabled=True, stream=True, dense_limit=1 << 27):
+    def __init__(self, tile_size, *, enabled=True, stream=True):
         super().__init__()
         args = ModelArgs(
             enable_long_sequence_chunking=enabled,
             long_sequence_chunking_plan=LongSequenceChunkingPlan(
                 attention_query_tile=tile_size,
-                enable_stream_indexer=stream,
-                max_dense_index_elements=dense_limit,
+                index_query_tile=4 if stream else 0,
             ),
             max_seq_len=32,
             dim=8,
@@ -66,22 +65,22 @@ class _Blocks(nn.Module):
 def test_chunking_switches_select_independent_paths(monkeypatch, enabled, stream, tile):
     monkeypatch.setattr(context_parallel.dist, "get_world_size", lambda group=None: 1)
     monkeypatch.setattr(context_parallel.dist, "get_rank", lambda group=None: 0)
-    stream_calls = []
-    original = context_parallel._stream_indexer_forward
+    score_shapes = []
+    original = context_parallel._compute_index_score
 
-    def trace(*args):
-        stream_calls.append(True)
-        return original(*args)
+    def trace(query, keys, weights):
+        score_shapes.append((query.shape[1], keys.shape[1]))
+        return original(query, keys, weights)
 
-    monkeypatch.setattr(context_parallel, "_stream_indexer_forward", trace)
-    model = _Blocks(tile, enabled=enabled, stream=stream, dense_limit=0)
+    monkeypatch.setattr(context_parallel, "_compute_index_score", trace)
+    model = _Blocks(tile, enabled=enabled, stream=stream)
     first = model.layers[0]
     assert first.shared_expert_chunk_size == (2048 if enabled else 0)
     assert first.mhc_pre.sequence_tile_size == (2048 if enabled else 0)
     lengths = []
     first.attn.wq_b.register_forward_pre_hook(lambda _, inputs: lengths.append(inputs[0].shape[1]))
     model(torch.randn(1, 12, 4, 8), object())
-    assert bool(stream_calls) == (enabled and stream)
+    assert score_shapes and all(shape == (12, 6) for shape in score_shapes)
     assert lengths == ([3] * 4 if enabled and tile else [12])
 
 

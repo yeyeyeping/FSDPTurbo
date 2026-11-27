@@ -34,7 +34,7 @@ def indexed_sparse_attention(
     A window_size declares a causal raw-KV window for CANN; None preserves
     arbitrary raw indices using PyTorch, including noncausal draft attention.
     TND uses Q [T,H,D], KV [Tkv,D] and cumulative document lengths; independent
-    KV lengths support CP prefixes. The eager backend supports BSND only.
+    KV lengths support CP prefixes. TND requires the CANN backend; eager supports BSND only.
     PyTorch applies attention_mask when its width covers the complete KV
     (including compressed KV). CANN sliding-window attention supports only
     absent or all-valid masks; masked tokens raise NotImplementedError.

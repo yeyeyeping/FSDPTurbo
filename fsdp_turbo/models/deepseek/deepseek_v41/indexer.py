@@ -44,22 +44,12 @@ class Indexer(torch.nn.Module):
         # the index keys are derived from the compressor's latent, so only a layer that compresses
         # its own KV can produce them; every other indexer reads them from that layer's cache
         self.chunking_plan = args.long_sequence_chunking_plan
-        self.stream_indexer_enabled = args.enable_long_sequence_chunking and self.chunking_plan.enable_stream_indexer
         self.owns_k = layer_id in args.kv_source_layers
         self.compress_ratio = args.compress_ratios[layer_id]
         self.is_candidate_source = layer_id == args.candidate_source_layer
         self.uses_candidates = 0 <= args.candidate_source_layer < layer_id
         self.candidate_topk_blocks = args.candidate_topk_blocks
         self.candidate_block_size = args.candidate_block_size
-        if (
-            self.stream_indexer_enabled
-            and self.is_candidate_source
-            and self.candidate_block_size > 0
-            and self.chunking_plan.index_key_tile % self.candidate_block_size
-        ):
-            raise ValueError(
-                "index_key_tile must be divisible by candidate_block_size for streamed candidate selection"
-            )
         self.use_fused_lightning_indexer = args.use_fused_lightning_indexer
         self.indexer_loss_coeff = args.indexer_loss_coeff
         self.lightning_indexer_page_size = args.lightning_indexer_page_size
@@ -251,8 +241,9 @@ class Indexer(torch.nn.Module):
 
         # top-k by score, re-sorted into position order; unreachable -> -1, rest shifted by offset
         topk = min(self.index_topk, end_pos // ratio)
-        idxs = index_score.topk(topk, dim=-1, sorted=False).indices.sort(dim=-1).values
-        return torch.where(idxs < compress_lens, idxs + offset, -1).int()
+        values, idxs = _topk_by_position(index_score, topk)
+        idxs = torch.where(values > -torch.inf, idxs + offset, -1)
+        return canonical_index_order(idxs).int()
 
 
 def canonical_index_order(indices: torch.Tensor) -> torch.Tensor:
@@ -268,6 +259,12 @@ def canonical_index_order(indices: torch.Tensor) -> torch.Tensor:
     padding_sort_key = torch.iinfo(indices.dtype).max
     ordered = indices.masked_fill(indices < 0, padding_sort_key).sort(dim=-1).values
     return torch.where(ordered == padding_sort_key, torch.full_like(ordered, -1), ordered)
+
+
+def _topk_by_position(scores: torch.Tensor, count: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Break exact score ties by position, independently of padded key width."""
+    indices = scores.argsort(dim=-1, descending=True, stable=True)[..., :count]
+    return scores.gather(-1, indices), indices
 
 
 def select_candidate_blocks(
@@ -291,7 +288,7 @@ def select_candidate_blocks(
     last = (compress_lens - 1) // block_size
     scores = scores.masked_fill(torch.arange(num_blocks, device=logits.device) == last, torch.inf)
 
-    top = scores.topk(min(topk_blocks, num_blocks), dim=-1)
+    values, indices = _topk_by_position(scores, min(topk_blocks, num_blocks))
     # fewer reachable blocks than topk_blocks means leftover picks came back -inf: drop them
-    keep = torch.zeros_like(scores, dtype=torch.bool).scatter_(-1, top.indices, top.values > -torch.inf)
+    keep = torch.zeros_like(scores, dtype=torch.bool).scatter_(-1, indices, values > -torch.inf)
     return keep.repeat_interleave(block_size, dim=-1)[..., :width]

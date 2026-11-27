@@ -484,7 +484,9 @@ class Block(nn.Module):
         x = self.ffn(
             x,
             image_mask,
-            shared_expert_chunk_size=self.shared_expert_chunk_size if cp_group is not None else 0,
+            shared_expert_chunk_size=self.shared_expert_chunk_size
+            if cp_group is not None or cp_state is not None
+            else 0,
         )
         x = self.hc_post(x, residual, ffn_post, ffn_comb)
         return (x, ffn_pre, cp_state) if cp_state is not None else (x, ffn_pre)
