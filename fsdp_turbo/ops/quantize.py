@@ -13,7 +13,9 @@
 # limitations under the License.
 
 import torch
+
 from fsdp_turbo.ops import dispatch_op
+from fsdp_turbo.ops.mx_to_block_mx_quant import mx_to_block_mx_quant  # noqa: F401 (compatibility export)
 
 
 def dynamic_quant(tensor: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -143,21 +145,6 @@ def mx_grouped_matmul(
         group_list_type,
         weight_owner,
         weight_attr,
-    )
-
-
-def mx_to_block_mx_quant(
-    weight_mxfp4,
-    weight_mxscale_mxfp4,
-    dst_type,
-    x_type,
-):
-    return dispatch_op(
-        'mx_to_block_mx_quant',
-        weight_mxfp4,
-        weight_mxscale_mxfp4,
-        dst_type,
-        x_type,
     )
 
 

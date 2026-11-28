@@ -73,6 +73,11 @@ Linear权重采用`[N,K]`布局，前向使用-1轴scale；GMM权重采用`[E,K,
 前向沿K维（-2轴）归约，因此使用第三个返回值。GMM的输入梯度计算使用转置权重，
 对应第二个返回值（-1轴scale），并对scale执行`transpose(1, 2)`。
 底层封装中的`fwd`、`bwd`变量名沿用Linear语境，不表示GMM中的前向、反向次序。
+`mx_to_block_mx_quant()`通过`fsdp_turbo.ops.mx_to_block_mx_quant`注册后端，
+原有的`fsdp_turbo.ops.quantize`导入路径仍可使用。
+NPU权重默认使用`ascendc`后端，其他设备使用纯PyTorch的`eager`实现。
+缺少CANN算子时也回退到`eager`，可通过`ops.mx_to_block_mx_quant`显式选择后端。
+`eager`实现先将E8M0共享指数转换为FP32再相减，避免小指数在`uint8`减法中回绕。
 
 ## 外部训练框架接入权重缓存
 

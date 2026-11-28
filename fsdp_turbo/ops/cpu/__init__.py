@@ -42,7 +42,6 @@ from fsdp_turbo.ops.cpu.mx_quant import (
     dynamic_mx_quant_with_dual_axis_cpu,
     grouped_dynamic_mx_quant_cpu,
     swiglu_cpu,
-    mx_to_block_mx_quant_cpu,
 )
 from fsdp_turbo.ops.cpu.permute import permute_cpu, unpermute_cpu
 from fsdp_turbo.ops.cpu.qsa import qsa_compress_block_keys_cpu, qsa_reference_mask, qsa_selected_token_mask_cpu
@@ -96,7 +95,6 @@ __all__ = [
     'qsa_selected_token_mask_cpu',
     'qsa_compress_block_keys_cpu',
     'hc_split_sinkhorn_cpu',
-    'mx_to_block_mx_quant_cpu',
     'situ_glu_cpu',
     'flash_attention_cpu',
     'tilekernels_engram_gate_cpu',

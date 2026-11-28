@@ -1,7 +1,6 @@
 import pytest
 import torch
 
-import fsdp_turbo.ops.cpu.mx_quant
 import fsdp_turbo.ops.cpu.mx_quant_matmul  # noqa: F401
 
 # Dispatch through the public API: on accelerator machines these tests guard
@@ -12,6 +11,7 @@ from fsdp_turbo.ops.quantize import (
     dynamic_mx_quant_with_dual_axis,
     grouped_dynamic_mx_quant,
     mx_quant_matmul,
+    mx_to_block_mx_quant,
 )
 
 
@@ -173,3 +173,32 @@ def test_mx_quant_matmul_matches_bf16(gen, rtol, atol):
     out = mx_quant_matmul(x_q, w_q, w_scale, pertoken_scale=x_scale, output_dtype=torch.bfloat16)
 
     torch.testing.assert_close(out, x @ w, rtol=rtol, atol=atol)
+
+
+@pytest.mark.parametrize("batch_shape", [(), (2,)])
+@pytest.mark.parametrize(
+    "low_scale,high_scale,block_scale,low_value,high_value",
+    [
+        (110, 120, 114, 0.0625, 64.0),
+        (104, 120, 114, 0.0, 64.0),
+        (1, 4, 0, 2.0, 16.0),
+        (118, 120, 114, 16.0, 64.0),
+    ],
+)
+def test_cpu_mx_to_block_mx_quant_scale_arithmetic(
+    batch_shape, low_scale, high_scale, block_scale, low_value, high_value
+):
+    packed = torch.full((*batch_shape, 64, 32), 0xA2, dtype=torch.uint8, device="cpu")  # FP4 +1, -1
+    scales = torch.full((*batch_shape, 64, 1, 2), high_scale, dtype=torch.uint8, device="cpu")
+    scales[..., 0, :, :] = low_scale
+
+    weight, row_scales, col_scales = mx_to_block_mx_quant(packed, scales, dst_type=torch.float8_e4m3fn, x_type=296)
+
+    expected = torch.full((*batch_shape, 64, 64), high_value, dtype=torch.float32, device="cpu")
+    expected[..., 0, :] = low_value
+    expected[..., 1::2].neg_()
+    assert weight.dtype == torch.float8_e4m3fn
+    torch.testing.assert_close(weight.float(), expected, rtol=0, atol=0)
+    torch.testing.assert_close(row_scales, torch.full_like(scales, block_scale))
+    expected_col_scales = torch.full((*batch_shape, 1, 64, 2), block_scale, dtype=torch.uint8, device="cpu")
+    torch.testing.assert_close(col_scales, expected_col_scales)
