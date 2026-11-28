@@ -59,9 +59,9 @@ files:
     type: upstream
   - path: "./fsdp_turbo/models/kimi/kimi_k3/modeling_kimi_linear.py"
     type: upstream
-  - path: "./fsdp_turbo/models/kimi/kimi_k31/modeling_kimi_k31.py"
+  - path: "./fsdp_turbo/models/kimi/kimi_k31_pro/modeling_kimi_k31_pro.py"
     type: upstream
-  - path: "./fsdp_turbo/models/kimi/kimi_k31/modeling_kimi_linear.py"
+  - path: "./fsdp_turbo/models/kimi/kimi_k31_pro/modeling_kimi_linear.py"
     type: upstream
   - path: "./fsdp_turbo/models/minimax/minimax_h3/constants.py"
     type: upstream

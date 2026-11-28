@@ -27,7 +27,7 @@ def relative_error(actual, expected):
 
 @pytest.mark.parametrize("grids", [((1, 1, 2), (1, 1, 3)), ((2, 1, 2), (1, 2, 3))])
 def test_packed_vision_output_and_gradient_isolation(accelerator, grids):
-    from fsdp_turbo.models.kimi.kimi_k31.modeling_kimi_k31 import MoonViT3dEncoder, Rope2DPosEmbRepeated
+    from fsdp_turbo.models.kimi.kimi_k31_pro.modeling_kimi_k31_pro import MoonViT3dEncoder, Rope2DPosEmbRepeated
 
     torch.manual_seed(61)
     encoder = MoonViT3dEncoder(128, 1, dict(hidden_dim=128, num_heads=1, mlp_dim=256))
@@ -162,8 +162,8 @@ def test_indexer_kl_against_reference(accelerator):
 
 def test_fused_dsa_model_forward_backward_and_optimizer_step(accelerator):
     """Verify native KL training at 32 heads; 96-head fused KL remains deferred."""
-    from fsdp_turbo.models.kimi.kimi_k31.configuration_kimi_k31 import KimiLinearConfig
-    from fsdp_turbo.models.kimi.kimi_k31.dsa import KimiDSAAttention
+    from fsdp_turbo.models.kimi.kimi_k31_pro.configuration_kimi_k31_pro import KimiLinearConfig
+    from fsdp_turbo.models.kimi.kimi_k31_pro.dsa import KimiDSAAttention
 
     torch.manual_seed(63)
     config = KimiLinearConfig(

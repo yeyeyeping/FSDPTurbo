@@ -9,9 +9,9 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from fsdp_turbo.models.kimi.kimi_k31.configuration_kimi_k31 import KimiLinearConfig
-from fsdp_turbo.models.kimi.kimi_k31.dsa import KimiDSAAttention
-from fsdp_turbo.models.kimi.kimi_k31.modeling_kimi_linear import KimiDeltaAttention
+from fsdp_turbo.models.kimi.kimi_k31_pro.configuration_kimi_k31_pro import KimiLinearConfig
+from fsdp_turbo.models.kimi.kimi_k31_pro.dsa import KimiDSAAttention
+from fsdp_turbo.models.kimi.kimi_k31_pro.modeling_kimi_linear import KimiDeltaAttention
 from fsdp_turbo.utils.device import set_accelerator_compatible
 
 

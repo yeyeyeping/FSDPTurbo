@@ -42,7 +42,7 @@ from fsdp_turbo.ops.moe import unpermute as dispatch_unpermute
 from fsdp_turbo.ops.quantize import swiglu
 from fsdp_turbo.utils.device import get_accelerator_name
 
-from .configuration_kimi_k31 import KimiLinearConfig
+from .configuration_kimi_k31_pro import KimiLinearConfig
 from .modeling_kimi_linear import (
     ACT2FN,
     KimiMLP,
@@ -801,7 +801,7 @@ class KimiMoeExperts(nn.Module):
         self._hf_loaded_external_keys.add((expert_id, projection))
 
 
-def rewrite_kimi_k3_state_dict_for_external_export(model: nn.Module, destination, prefix: str = ""):
+def rewrite_kimi_k31_pro_state_dict_for_external_export(model: nn.Module, destination, prefix: str = ""):
     """Convert active packed Kimi experts in a root-model state dict in place."""
     for module_name, module in model.named_modules():
         if not isinstance(module, KimiMoeExperts) or not module._export_external_state_dict:

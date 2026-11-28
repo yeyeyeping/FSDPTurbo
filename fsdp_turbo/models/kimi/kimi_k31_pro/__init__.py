@@ -13,8 +13,8 @@
 # limitations under the License.
 
 
-def register_kimi_k31() -> None:
-    """Register Kimi-K31 DSA without changing Kimi-K3 registry mappings.
+def register_kimi_k31_pro() -> None:
+    """Register Kimi K3.1 Pro DSA without changing Kimi-K3 registry mappings.
 
     Imports stay lazy so accelerator setup can precede modeling. The composite
     config constructs its local text config directly; registering the shared
@@ -22,11 +22,11 @@ def register_kimi_k31() -> None:
     """
     from transformers import AutoConfig, AutoModel
 
-    from .configuration_kimi_k31 import KimiK31Config
-    from .dsa import KimiK31ForConditionalGeneration
+    from .configuration_kimi_k31_pro import KimiK31ProConfig
+    from .dsa import KimiK31ProForConditionalGeneration
 
-    AutoConfig.register(KimiK31Config.model_type, KimiK31Config, exist_ok=True)
-    AutoModel.register(KimiK31Config, KimiK31ForConditionalGeneration, exist_ok=True)
+    AutoConfig.register(KimiK31ProConfig.model_type, KimiK31ProConfig, exist_ok=True)
+    AutoModel.register(KimiK31ProConfig, KimiK31ProForConditionalGeneration, exist_ok=True)
 
 
-__all__ = ['register_kimi_k31']
+__all__ = ['register_kimi_k31_pro']

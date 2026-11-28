@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Kimi-K31 variant: Lightning Indexer, causal top-k attention and sparse KL.
+"""Kimi K3.1 Pro variant: Lightning Indexer, causal top-k attention and sparse KL.
 
 Scoring follows DeepSeek-V3.2-Exp (MIT license); Kimi uses a no-RoPE indexer.
 Reference: https://github.com/deepseek-ai/DeepSeek-V3.2-Exp
@@ -26,8 +26,8 @@ from torch.nn import functional as F
 from fsdp_turbo.ops.flash_attn import flash_attention_forward
 from fsdp_turbo.ops.lightning_indexer import lightning_indexer_topk, lightning_indexer_kl_loss
 from fsdp_turbo.ops.sparse_flash_attention import sparse_flash_attention
-from .configuration_kimi_k31 import KimiLinearConfig
-from .modeling_kimi_k31 import KimiK31ForConditionalGeneration as KimiK31BaseForConditionalGeneration
+from .configuration_kimi_k31_pro import KimiLinearConfig
+from .modeling_kimi_k31_pro import KimiK31ProForConditionalGeneration as KimiK31ProBaseForConditionalGeneration
 from .modeling_kimi_linear import (
     KimiMLAAttention,
     KimiDecoderLayer,
@@ -316,8 +316,8 @@ class KimiTurboForCausalLM(KimiLinearForCausalLM):
     model_class = KimiTurboModel
 
 
-class KimiK31TurboForConditionalGeneration(KimiK31BaseForConditionalGeneration):
-    """Default FSDPTurbo Kimi-K3 adapter, retaining MLA full attention."""
+class KimiK31ProTurboForConditionalGeneration(KimiK31ProBaseForConditionalGeneration):
+    """Default FSDPTurbo Kimi K3.1 Pro adapter, retaining MLA full attention."""
 
     language_model_class = KimiTurboForCausalLM
 
@@ -340,7 +340,7 @@ class KimiDSAForCausalLM(KimiTurboForCausalLM):
     model_class = KimiDSAModel
 
 
-class KimiK31ForConditionalGeneration(KimiK31TurboForConditionalGeneration):
-    """Multimodal Kimi-K3 with DSA in every former MLA full-attention layer."""
+class KimiK31ProForConditionalGeneration(KimiK31ProTurboForConditionalGeneration):
+    """Multimodal Kimi K3.1 Pro with DSA in every former MLA full-attention layer."""
 
     language_model_class = KimiDSAForCausalLM

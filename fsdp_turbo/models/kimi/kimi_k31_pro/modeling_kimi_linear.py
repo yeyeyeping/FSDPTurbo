@@ -96,7 +96,7 @@ from fsdp_turbo.utils.device import get_accelerator_name
 from fsdp_turbo.utils.log import print_rank
 
 
-from .configuration_kimi_k31 import KimiLinearConfig
+from .configuration_kimi_k31_pro import KimiLinearConfig
 
 assert version.parse(transformers.__version__) >= version.parse("4.56.0"), "Please upgrade transformers to >= 4.56.0"
 
@@ -1464,7 +1464,7 @@ class KimiLinearForCausalLM(KimiPreTrainedModel, GenerationMixin):
 
         # Modification start: return hidden_states to the top-level model for
         # unified logits/loss computation, enabling MindSpeed-MM chunk loss.
-        # The VLM wrapper (KimiK31ForConditionalGeneration) will apply lm_head.
+        # The VLM wrapper (KimiK31ProForConditionalGeneration) will apply lm_head.
         return CausalLMOutputWithPast(
             past_key_values=outputs.past_key_values,
             hidden_states=outputs[0],

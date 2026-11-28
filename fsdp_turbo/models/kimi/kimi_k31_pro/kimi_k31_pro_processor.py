@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Kimi-K3 processor: wraps vision processor + tokenizer into a single interface.
+"""Kimi K3.1 Pro processor: wraps vision processor + tokenizer into a single interface.
 
 Chat rendering (including XTML tool-result ordering) is handled by the
 tokenizer's Python encoder; this processor adds multimodal media preprocessing.
@@ -27,15 +27,15 @@ from .media_utils import ensure_media_type
 
 logger = logging.get_logger(__name__)
 
-# ── KimiK31Processor ───────────────────────────────────────────────────
+# ── KimiK31ProProcessor ───────────────────────────────────────────────────
 
 
-class KimiK31Processor(ProcessorMixin):
+class KimiK31ProProcessor(ProcessorMixin):
     r"""
-    Constructs a KimiK31 processor which wraps a KimiK31 image processor
+    Constructs a Kimi K3.1 Pro processor which wraps a Kimi K3.1 Pro image processor
     and a tokenizer into a single processor.
 
-    [`KimiK31Processor`] offers all the functionalities of
+    [`KimiK31ProProcessor`] offers all the functionalities of
     [`KimiK31VisionProcessor`] and [`TikTokenTokenizer`].
 
     Args:
@@ -115,7 +115,7 @@ class KimiK31Processor(ProcessorMixin):
         **kwargs,
     ) -> BatchFeature:
         """
-        Process multimodal inputs for Kimi-K3 model.
+        Process multimodal inputs for Kimi K3.1 Pro model.
 
         Args:
             messages: List of message dicts with 'role' and 'content' fields.

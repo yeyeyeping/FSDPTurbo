@@ -19,7 +19,7 @@ from transformers.configuration_utils import PretrainedConfig
 
 
 class KimiLinearConfig(PretrainedConfig):
-    """MM K31 text schema: outer ``dsa_config`` and unchanged attention lists.
+    """Kimi K3.1 Pro text schema: outer ``dsa_config`` and unchanged attention lists.
 
     Older Training checkpoints with a nested DSA block are accepted on input;
     serialization uses the MM layout. Quantization metadata is read as supplied.
@@ -185,7 +185,7 @@ class KimiLinearConfig(PretrainedConfig):
         return self.linear_attn_config is not None and (layer_idx + 1) in self.linear_attn_config["kda_layers"]
 
 
-class KimiK31VisionConfig(PretrainedConfig):
+class KimiK31ProVisionConfig(PretrainedConfig):
     def __init__(
         self,
         patch_size: int = 14,
@@ -254,8 +254,8 @@ class KimiK31VisionConfig(PretrainedConfig):
         super().__init__(**kwargs)
 
 
-class KimiK31Config(PretrainedConfig):
-    """Kimi-K3 model configuration.
+class KimiK31ProConfig(PretrainedConfig):
+    """Kimi K3.1 Pro model configuration.
 
     Args:
         text_config (dict | KimiLinearConfig): Configuration for the text model.
@@ -291,7 +291,7 @@ class KimiK31Config(PretrainedConfig):
     def __init__(
         self,
         text_config: dict | KimiLinearConfig = None,
-        vision_config: dict | KimiK31VisionConfig = None,
+        vision_config: dict | KimiK31ProVisionConfig = None,
         # Other parameters
         ignore_index: int = -100,
         media_placeholder_token_id: int = 163605,
@@ -301,7 +301,7 @@ class KimiK31Config(PretrainedConfig):
         if isinstance(text_config, dict):
             text_config = KimiLinearConfig(**text_config)
         if isinstance(vision_config, dict):
-            vision_config = KimiK31VisionConfig(**vision_config)
+            vision_config = KimiK31ProVisionConfig(**vision_config)
         self.text_config = text_config
         self.vision_config = vision_config
         # Other config

@@ -1,5 +1,5 @@
 # Copyright (c) 2026, Huawei Technologies Co., Ltd. All rights reserved.
-"""Kimi-K31 model semantics, CPU shard initialization and NPU integration."""
+"""Kimi K3.1 Pro model semantics, CPU shard initialization and NPU integration."""
 
 import copy
 import importlib.util
@@ -17,10 +17,10 @@ from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import fully_shard
 from torch.distributed.tensor import DTensor
 
-from fsdp_turbo.models.kimi.kimi_k31.adapter import _initialize_embedding
-from fsdp_turbo.models.kimi.kimi_k31.configuration_kimi_k31 import KimiLinearConfig
-from fsdp_turbo.models.kimi.kimi_k31.dsa import KimiDSAAttention, KimiDSAModel, LightningIndexer
-from fsdp_turbo.models.kimi.kimi_k31.modeling_kimi_linear import KimiMLAAttention, _apply_attention_residual
+from fsdp_turbo.models.kimi.kimi_k31_pro.adapter import _initialize_embedding
+from fsdp_turbo.models.kimi.kimi_k31_pro.configuration_kimi_k31_pro import KimiLinearConfig
+from fsdp_turbo.models.kimi.kimi_k31_pro.dsa import KimiDSAAttention, KimiDSAModel, LightningIndexer
+from fsdp_turbo.models.kimi.kimi_k31_pro.modeling_kimi_linear import KimiMLAAttention, _apply_attention_residual
 from fsdp_turbo.ops.cpu.attn_res import attn_res_cpu
 from fsdp_turbo.ops.cpu.situ_glu import situ_glu_eager
 from fsdp_turbo.ops.kda import chunk_kda
@@ -171,7 +171,7 @@ def test_optional_gdn_does_not_disable_other_npu_operators():
 
 def test_packed_latent_moe_against_per_token_formula():
     """Independent routed/shared SiTU expressions check the packed expert adapter."""
-    from fsdp_turbo.models.kimi.kimi_k31.moe import FSDPTurboKimiSparseMoeBlock
+    from fsdp_turbo.models.kimi.kimi_k31_pro.moe import FSDPTurboKimiSparseMoeBlock
 
     torch.manual_seed(87)
     config = KimiLinearConfig(
@@ -230,10 +230,10 @@ def test_packed_latent_moe_against_per_token_formula():
             torch.testing.assert_close(parameter.grad, gradient, rtol=3e-5, atol=3e-6)
 
 
-class KimiK31RegistrationTests(unittest.TestCase):
+class KimiK31ProRegistrationTests(unittest.TestCase):
     def test_registration_is_lazy_and_preserves_legacy_mappings(self):
-        package_name = '_test_kimi_k31'
-        source = Path(__file__).resolve().parents[4] / 'fsdp_turbo/models/kimi/kimi_k31/__init__.py'
+        package_name = '_test_kimi_k31_pro'
+        source = Path(__file__).resolve().parents[4] / 'fsdp_turbo/models/kimi/kimi_k31_pro/__init__.py'
         specification = importlib.util.spec_from_file_location(package_name, source)
         package = importlib.util.module_from_spec(specification)
         with patch.dict(sys.modules, {'transformers': None, 'torch': None}):
@@ -244,12 +244,12 @@ class KimiK31RegistrationTests(unittest.TestCase):
         legacy_model = type('LegacyKimiModel', (), {})
         config_registry = {'kimi_k3': legacy_config, 'kimi_linear': legacy_linear_config}
         model_registry = {legacy_config: legacy_model}
-        variant_config = type('KimiK31Config', (), {'model_type': 'kimi_k31'})
-        variant_model = type('KimiK31ForConditionalGeneration', (), {})
-        config_module = ModuleType(f'{package_name}.configuration_kimi_k31')
-        config_module.KimiK31Config = variant_config
+        variant_config = type('KimiK31ProConfig', (), {'model_type': 'kimi_k31'})
+        variant_model = type('KimiK31ProForConditionalGeneration', (), {})
+        config_module = ModuleType(f'{package_name}.configuration_kimi_k31_pro')
+        config_module.KimiK31ProConfig = variant_config
         model_module = ModuleType(f'{package_name}.dsa')
-        model_module.KimiK31ForConditionalGeneration = variant_model
+        model_module.KimiK31ProForConditionalGeneration = variant_model
 
         class AutoConfig:
             @staticmethod
@@ -274,13 +274,13 @@ class KimiK31RegistrationTests(unittest.TestCase):
             sys.modules,
             {
                 package_name: package,
-                f'{package_name}.configuration_kimi_k31': config_module,
+                f'{package_name}.configuration_kimi_k31_pro': config_module,
                 f'{package_name}.dsa': model_module,
                 'transformers': transformers,
             },
         ):
-            package.register_kimi_k31()
-            package.register_kimi_k31()
+            package.register_kimi_k31_pro()
+            package.register_kimi_k31_pro()
 
         self.assertEqual(set(config_registry), {'kimi_k3', 'kimi_linear', 'kimi_k31'})
         self.assertIs(config_registry['kimi_k3'], legacy_config)
@@ -330,7 +330,7 @@ def initialize_framework_device():
 
 
 @pytest.mark.usefixtures("initialize_framework_device")
-class TestKimiK31NPU:
+class TestKimiK31ProNPU:
     """Single-process NPU checks; device initialization applies only here."""
 
     def test_dsa_npu_output_gradients_and_repeatability(self):

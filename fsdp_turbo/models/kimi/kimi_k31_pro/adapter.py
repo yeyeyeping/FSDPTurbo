@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Kimi-K3.1 model adapter for shard initialization and the DSA objective."""
+"""Kimi K3.1 Pro model adapter for shard initialization and the DSA objective."""
 
 from contextlib import AbstractContextManager, nullcontext
 from types import TracebackType
@@ -23,8 +23,8 @@ from transformers.models.llava.modeling_llava import LlavaCausalLMOutputWithPast
 
 from fsdp_turbo.utils.model import init_submodule_weights
 
-from .dsa import KimiDSAAttention, KimiDSAForCausalLM, KimiK31ForConditionalGeneration
-from .modeling_kimi_k31 import Learnable2DInterpPosEmbDivided_fixed, get_1d_sincos_pos_embed
+from .dsa import KimiDSAAttention, KimiDSAForCausalLM, KimiK31ProForConditionalGeneration
+from .modeling_kimi_k31_pro import Learnable2DInterpPosEmbDivided_fixed, get_1d_sincos_pos_embed
 from .modeling_kimi_linear import KimiDeltaAttention, KimiK_3_MoeRMSNormGated, KimiMoEGate, KimiRMSNorm
 
 
@@ -49,8 +49,8 @@ class _KimiDSALossReplayContext:
         return False
 
 
-def kimi_dsa_loss_replay_context(module: torch.nn.Module | None) -> AbstractContextManager:
-    """Isolate Kimi-K3.1 KL state from non-reentrant module replay."""
+def kimi_k31_pro_dsa_loss_replay_context(module: torch.nn.Module | None) -> AbstractContextManager:
+    """Isolate Kimi K3.1 Pro KL state from non-reentrant module replay."""
     attentions = (
         tuple(child for child in module.modules() if isinstance(child, KimiDSAAttention)) if module is not None else ()
     )
@@ -74,15 +74,15 @@ def _initialize_embedding(module: torch.nn.Embedding, std: float) -> None:
         weight[local_padding].zero_()
 
 
-class KimiK31TrainingModel(KimiK31ForConditionalGeneration):
-    """Kimi-K3.1 model with a supervised DSA objective and shard initialization."""
+class KimiK31ProTrainingModel(KimiK31ProForConditionalGeneration):
+    """Kimi K3.1 Pro model with a supervised DSA objective and shard initialization."""
 
-    class _KimiK31ForCausalLM(KimiDSAForCausalLM):
+    class _KimiK31ProForCausalLM(KimiDSAForCausalLM):
         """Use Transformers 5's tied-parameter mapping without patching the Turbo base."""
 
         _tied_weights_keys = {"lm_head.weight": "model.embed_tokens.weight"}
 
-    language_model_class = _KimiK31ForCausalLM
+    language_model_class = _KimiK31ProForCausalLM
 
     # Preserve the Training adapter's positional argument order.
     def forward(  # pylint: disable=arguments-differ
@@ -106,7 +106,7 @@ class KimiK31TrainingModel(KimiK31ForConditionalGeneration):
         live KL attributes through the registered replay context.
         """
         if use_cache or return_dict is False:
-            raise ValueError("Kimi-K31 training requires use_cache=False and return_dict=True.")
+            raise ValueError("Kimi K3.1 Pro training requires use_cache=False and return_dict=True.")
         layers = [
             layer.self_attn
             for layer in self.language_model.model.layers
@@ -151,7 +151,7 @@ class KimiK31TrainingModel(KimiK31ForConditionalGeneration):
     def init_sharded_weights(self) -> None:
         """Initialize materialized FSDP/EP parameters in place after the caller seeds DTensor RNG.
 
-        Matches the K31 random-init reference, including non-Linear parameters
+        Matches the Kimi K3.1 Pro random-init reference, including non-Linear parameters
         and deterministic vision time buffers. No full embedding is allocated
         and no Parameter object is replaced, preserving optimizer/FSDP aliases.
         """

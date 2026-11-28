@@ -65,7 +65,7 @@ from transformers.modeling_utils import PreTrainedModel
 from transformers.models.llava.modeling_llava import LlavaCausalLMOutputWithPast
 from transformers.utils import is_flash_attn_2_available
 
-from .configuration_kimi_k31 import KimiK31Config
+from .configuration_kimi_k31_pro import KimiK31ProConfig
 from .modeling_kimi_linear import KimiLinearForCausalLM
 
 # Flash attention imports
@@ -821,8 +821,8 @@ class PatchMergerMLPV2(nn.Module):
         return x
 
 
-class KimiK31PreTrainedModel(PreTrainedModel):
-    config_class = KimiK31Config
+class KimiK31ProPreTrainedModel(PreTrainedModel):
+    config_class = KimiK31ProConfig
     base_model_prefix = "model"
     _no_split_modules = [
         "MoonViT3dPretrainedModel",
@@ -862,7 +862,7 @@ class KimiK31PreTrainedModel(PreTrainedModel):
 class VisionTowerConfig(PretrainedConfig):
     model_type = 'moonvit3d'
 
-    def __init__(self, config: KimiK31Config, **kwargs):
+    def __init__(self, config: KimiK31ProConfig, **kwargs):
         super().__init__(**kwargs)
         self.patch_size = config.patch_size
         self.init_pos_emb_height = config.init_pos_emb_height
@@ -886,7 +886,7 @@ class VisionTowerConfig(PretrainedConfig):
 
 
 class ProjectorConfig:
-    def __init__(self, config: KimiK31Config):
+    def __init__(self, config: KimiK31ProConfig):
         self.mm_projector_type = config.mm_projector_type
         self.mm_hidden_size = config.mm_hidden_size
         self.hidden_size = config.text_hidden_size
@@ -896,14 +896,14 @@ class ProjectorConfig:
 
 
 # ref https://github.com/huggingface/transformers/blob/78b2929c0554b79e0489b451ce4ece14d265ead2/src/transformers/models/llava/modeling_llava.py#L240
-class KimiK31ForConditionalGeneration(KimiK31PreTrainedModel):
+class KimiK31ProForConditionalGeneration(KimiK31ProPreTrainedModel):
     language_model_class = KimiLinearForCausalLM
 
     @classmethod
     def _supports_default_dynamic_cache(cls) -> bool:
         return False
 
-    def __init__(self, config: KimiK31Config):
+    def __init__(self, config: KimiK31ProConfig):
         super().__init__(config)
 
         vt_config = VisionTowerConfig(config.vision_config)
@@ -958,9 +958,9 @@ class KimiK31ForConditionalGeneration(KimiK31PreTrainedModel):
         keys collected by FSDP2 to the standard per-expert Kimi names.
         """
         state_dict = super().state_dict(destination=destination, prefix=prefix, keep_vars=keep_vars)
-        from .moe import rewrite_kimi_k3_state_dict_for_external_export
+        from .moe import rewrite_kimi_k31_pro_state_dict_for_external_export
 
-        return rewrite_kimi_k3_state_dict_for_external_export(self, state_dict, prefix)
+        return rewrite_kimi_k31_pro_state_dict_for_external_export(self, state_dict, prefix)
 
     def tie_weights(self, *args, **kwargs):
         """Delegate weight tying while preserving the Transformers API."""
@@ -1022,7 +1022,7 @@ class KimiK31ForConditionalGeneration(KimiK31PreTrainedModel):
         image_token_count = image_token_mask.sum().item()
         if image_token_count != len(feature_lengths):
             raise ValueError(
-                "Kimi-K3 expects one media placeholder token per image before "
+                "Kimi K3.1 Pro expects one media placeholder token per image before "
                 f"model-side expansion, but got {image_token_count} placeholders "
                 f"for {len(feature_lengths)} images."
             )
@@ -1179,7 +1179,7 @@ class KimiK31ForConditionalGeneration(KimiK31PreTrainedModel):
             sequence_shape = input_ids.shape if input_ids is not None else inputs_embeds.shape[:2]
             cache_enabled = self.config.text_config.use_cache if use_cache is None else use_cache
             if sequence_shape[0] != 1 or cache_enabled or past_key_values is not None:
-                raise ValueError("Kimi-K31 packing requires micro_batch_size=1 and use_cache=False.")
+                raise ValueError("Kimi K3.1 Pro packing requires micro_batch_size=1 and use_cache=False.")
             if cu_seqlens.ndim == 2 and cu_seqlens.shape[0] == 1:
                 cu_seqlens = cu_seqlens.squeeze(0)
             if cu_seqlens.ndim != 1 or cu_seqlens.dtype not in (torch.int32, torch.int64):
