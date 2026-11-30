@@ -17,7 +17,14 @@ from typing import Protocol
 
 import torch
 
-from fsdp_turbo.ops.registry import get_op
+from fsdp_turbo.ops.registry import dispatch_op
+
+from . import chunk_kda_p2p_eager  # noqa: F401
+
+try:
+    from . import chunk_kda_p2p_ascendc  # noqa: F401
+except ImportError:
+    pass
 
 
 class KdaStateContext(Protocol):
@@ -78,11 +85,8 @@ def chunk_kda_p2p(
     NPU uses saved staged kernels (BF16 QKV, head dimensions 128, chunk 64),
     requiring the model's existing safe gate with -5 <= lower_bound < 0.
     """
-    from fsdp_turbo.ops.cpu.kda_p2p import chunk_kda_p2p_cpu  # noqa: F401
-
-    if q.device.type == "npu":
-        from fsdp_turbo.ops.npu.kda_p2p import chunk_kda_p2p_npu  # noqa: F401
-    return get_op("chunk_kda_p2p", q.device.type)(
+    return dispatch_op(
+        "chunk_kda_p2p",
         q,
         k,
         v,

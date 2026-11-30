@@ -1,5 +1,5 @@
 # Copyright (c) 2026, Huawei Technologies Co., Ltd. All rights reserved.
-"""Hardware regressions for K31 packed vision, CANN SFA/SFAG and TorchNPU indexer training."""
+"""Hardware regressions for K31-Pro packed vision, CANN SFA/SFAG and TorchNPU indexer training."""
 
 from copy import deepcopy
 
@@ -128,6 +128,8 @@ def test_sparse_mla_96_head_nondeterministic_pipeline(accelerator):
 
 def test_indexer_kl_against_reference(accelerator):
     """Check the original TorchNPU KL path on its supported 32-head contract."""
+    if "Ascend950" not in torch.accelerator.get_device_name(accelerator):
+        pytest.skip("Native Indexer KL requires Ascend950")
     from fsdp_turbo.ops.lightning_indexer import lightning_indexer_kl_loss
     from fsdp_turbo.ops.lightning_indexer.lightning_indexer_eager import lightning_indexer_kl_loss_eager
     from fsdp_turbo.ops.sparse_flash_attention import sparse_flash_attention
@@ -161,7 +163,7 @@ def test_indexer_kl_against_reference(accelerator):
 
 
 def test_fused_dsa_model_forward_backward_and_optimizer_step(accelerator):
-    """Verify native KL training at 32 heads; 96-head fused KL remains deferred."""
+    """Verify DSA training with KL on Ascend950 and task loss only on other NPUs."""
     from fsdp_turbo.models.kimi.kimi_k31_pro.configuration_kimi_k31_pro import KimiLinearConfig
     from fsdp_turbo.models.kimi.kimi_k31_pro.dsa import KimiDSAAttention
 
@@ -200,8 +202,15 @@ def test_fused_dsa_model_forward_backward_and_optimizer_step(accelerator):
     output = model(hidden)
     expected = reference(expected_hidden)
     assert relative_error(output, expected) < 0.04
-    loss = output.float().square().mean() + model.indexer_loss
-    expected_loss = expected.float().square().mean() + reference.indexer_loss
+    enable_kl = "Ascend950" in torch.accelerator.get_device_name(accelerator)
+    loss = output.float().square().mean()
+    expected_loss = expected.float().square().mean()
+    if enable_kl:
+        assert model.indexer_loss is not None and reference.indexer_loss is not None
+        loss = loss + model.indexer_loss
+        expected_loss = expected_loss + reference.indexer_loss
+    else:
+        assert model.indexer_loss is reference.indexer_loss is None
     torch.testing.assert_close(loss, expected_loss, rtol=0.05, atol=1e-4)
     loss.backward()
     expected_loss.backward()
@@ -209,12 +218,17 @@ def test_fused_dsa_model_forward_backward_and_optimizer_step(accelerator):
     norms = {}
     for name, parameter in model.named_parameters():
         expected_gradient = dict(reference.named_parameters())[name].grad
+        if not enable_kl and name.startswith("indexer."):
+            assert parameter.grad is expected_gradient is None, name
+            continue
         assert parameter.grad is not None and expected_gradient is not None, name
         assert relative_error(parameter.grad, expected_gradient) < 0.12, name
         norms[name] = parameter.grad.float().norm().item()
     assert all(value > 0 for value in norms.values())
-    before = {name: parameter.detach().clone() for name, parameter in model.named_parameters()}
+    before = {name: parameter.detach().clone() for name, parameter in model.named_parameters() if name in norms}
     # BF16 scale parameters near 1 need an update larger than their ULP.
     torch.optim.AdamW(model.parameters(), lr=1e-2).step()
-    unchanged = [name for name, parameter in model.named_parameters() if torch.equal(parameter, before[name])]
+    unchanged = [
+        name for name, parameter in model.named_parameters() if name in before and torch.equal(parameter, before[name])
+    ]
     assert not unchanged, unchanged

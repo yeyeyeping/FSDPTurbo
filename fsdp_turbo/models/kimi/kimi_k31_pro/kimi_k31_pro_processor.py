@@ -27,8 +27,6 @@ from .media_utils import ensure_media_type
 
 logger = logging.get_logger(__name__)
 
-# ── KimiK31ProProcessor ───────────────────────────────────────────────────
-
 
 class KimiK31ProProcessor(ProcessorMixin):
     r"""
@@ -36,10 +34,10 @@ class KimiK31ProProcessor(ProcessorMixin):
     and a tokenizer into a single processor.
 
     [`KimiK31ProProcessor`] offers all the functionalities of
-    [`KimiK31VisionProcessor`] and [`TikTokenTokenizer`].
+    [`KimiK31ProVisionProcessor`] and [`TikTokenTokenizer`].
 
     Args:
-        image_processor ([`KimiK31VisionProcessor`], *optional*):
+        image_processor ([`KimiK31ProVisionProcessor`], *optional*):
             The image processor is a required input.
         tokenizer ([`TikTokenTokenizer`], *optional*):
             The tokenizer is a required input.

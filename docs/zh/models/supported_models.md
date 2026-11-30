@@ -43,6 +43,7 @@ MoE模型（Mixture of Experts Model）通过门控网络将输入路由到部�
 | Qwen3 MoE | [Qwen/Qwen3-30B-A3B](https://huggingface.co/Qwen/Qwen3-30B-A3B) | `examples/qwen3_moe` | 4096 | 1x8 | EP + 自定义modeling |
 | DeepSeek V4 | [deepseek-ai/DeepSeek-V4-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash) | `examples/deepseekv4` | 1024 | 1x8 | EP + 自定义modeling |
 | Kimi K3 | [moonshotai/Kimi-K3](https://huggingface.co/moonshotai/Kimi-K3) | `examples/kimi_k3` | 2048 | 1x16 | EP + 自定义modeling |
+| Kimi K3.1 Pro | [模型文件准备](../../../examples/kimi_k31_pro/README.md) | `examples/kimi_k31_pro` | 8192 | 1x16 | FSDP2 + EP8 + DSA + 重计算 + 激活交换 |
 | MiniMax-M3.1-Flash | 内部权重 | `examples/minimax_m3_1_flash` | 2048 | 1x8 | EP + MSA + 16K indexer分块 + 自定义modeling |
 | GLM-5.2 | [模型文件准备](../../../examples/glm5_2/README.md) | `examples/glm5_2` | 512K | 16x8 | FSDP2 + EP + EFSDP + 原生KV-AllGather CP + 重计算 + 激活交换 |
 

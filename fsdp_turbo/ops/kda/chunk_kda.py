@@ -16,6 +16,17 @@ import torch
 
 from fsdp_turbo.ops.registry import dispatch_op
 
+from . import chunk_kda_eager  # noqa: F401
+
+try:
+    from . import chunk_kda_ascendc  # noqa: F401
+except ImportError:
+    pass
+try:
+    from . import chunk_kda_triton  # noqa: F401
+except ImportError:
+    pass
+
 
 def chunk_kda(
     q: torch.Tensor,
@@ -27,14 +38,14 @@ def chunk_kda(
     disable_recompute: bool | None = None,
     **kwargs: object,
 ) -> tuple[torch.Tensor, torch.Tensor | None] | tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
-    """Apply chunked Kimi Delta Attention using the active device backend.
+    """Apply chunked Kimi Delta Attention using the configured implementation backend.
 
     When disable_recompute is None, use the backend default. A boolean
     controls reconstruction of KDA intermediates during the kernel backward.
     """
     if disable_recompute is not None:
         kwargs["disable_recompute"] = disable_recompute
-    return dispatch_op('chunk_kda', q, k, v, g, beta, *args, device_type=q.device.type, **kwargs)
+    return dispatch_op("chunk_kda", q, k, v, g, beta, *args, **kwargs)
 
 
-__all__ = ['chunk_kda']
+__all__ = ["chunk_kda"]

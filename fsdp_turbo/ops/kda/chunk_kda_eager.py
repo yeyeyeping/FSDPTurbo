@@ -12,68 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# -*- coding: utf-8 -*-
-"""
-A small-operator (pure PyTorch) implementation of chunk_kda, functionally
-equivalent to ``fla.ops.kda.chunk_kda`` (flash-linear-attention v0.5.2,
-``triton/flash-linear-attention``), which is the reference implementation for
-the call in modeling_kimi.py.
-
-Usage (same call signature as in modeling_kimi.py):
-
-    from fsdp_turbo.ops.kda import chunk_kda
-
-    o, recurrent_state = chunk_kda(
-        q=q, k=k, v=v, g=g, beta=beta,
-        A_log=self.A_log, dt_bias=self.dt_bias,
-        initial_state=recurrent_state,
-        output_final_state=True,
-        use_qk_l2norm_in_kernel=True,
-        use_gate_in_kernel=True,
-        use_beta_sigmoid_in_kernel=True,
-        safe_gate=self.gate_lower_bound is not None,
-        lower_bound=self.gate_lower_bound,
-        state_v_first=True,
-        cu_seqlens=cu_seqlens,
-    )
-
-Semantics aligned with fla's chunk_kda (verified item by item):
-1. l2norm: normalized in fp32 (eps=1e-6) and cast back to the input dtype,
-   same as triton l2norm_fwd.
-2. gate (use_gate_in_kernel=True), computed in fp32:
-   - lower_bound is None: g = -exp(A_log) * softplus(g + dt_bias)
-   - lower_bound given:   g = lower_bound * sigmoid(exp(A_log) * (g + dt_bias))
-   Same as triton kda_gate_chunk_cumsum.
-3. cumsum: chunk-local (chunk_size=64) cumsum in fp32.
-   The triton kernel works in log2 space (scale=RCP_LN2 + exp2), which is
-   mathematically equivalent to exp; plain exp is used here.
-4. beta: used as-is by default. With use_beta_sigmoid_in_kernel=True,
-   beta = scale * sigmoid(beta_raw) in fp32 (scale = 2.0 if allow_neg_eigval
-   else 1.0), same as fla's fused_beta_sigmoid.
-   Note: the Ascend port ``triton_ascend_kernels.attention.fla.kda.chunk_kda``
-   currently lacks this parameter (it is swallowed by **kwargs and ignored),
-   so with use_beta_sigmoid_in_kernel=True this implementation follows the
-   fla reference and intentionally differs from the current Ascend kernel
-   until the port adds support.
-5. scale: defaults to K ** -0.5, applied to q (inter-chunk part) and Aqk
-   (intra-chunk part), same as triton chunk_gla_fwd_kernel_o /
-   chunk_kda_fwd_kernel_intra_sub_chunk.
-6. With state_v_first=True, initial_state / final_state use the
-   [N, H, V, K] layout (computation internally uses [N, H, K, V], with
-   transposes at the boundaries).
-7. cu_seqlens (varlen): the input is a flattened [1, total_T, ...] batch;
-   each sequence is processed independently and initial_state / final_state
-   are indexed by sequence along dim N.
-8. safe_gate / disable_recompute are kernel performance hints with no
-   semantic effect; they are accepted and ignored here.
-
-Differences from the fused kernel:
-- Backward propagation relies on torch autograd (the fused kernel uses
-  custom backward kernels).
-- All state computation runs in fp32. Bit-exact equality with the fused
-  kernel is not expected; deviations are at the usual fused-kernel numerical
-  error level.
-"""
+"""Device-independent KDA reference with autograd and packed-sequence support."""
 
 import warnings
 
@@ -132,7 +71,7 @@ def _chunk_kda_core(
     output_final_state: bool,
     chunk_size: int,
     return_h: bool = False,
-):
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """
     Chunk KDA forward for equal-length sequences (small-op version,
     WY representation + inter-chunk recurrence).
@@ -178,12 +117,11 @@ def _chunk_kda_core(
     # chunk-local cumsum, same as triton chunk_local_cumsum
     g = g.cumsum(dim=-2)
 
-    # ---------- intra chunk: WY representation ----------
-    # decay_mask[i, j] = exp(g_i - g_j)
-    # Clamp the masked upper-triangular region to avoid exp overflow to inf
-    # (masked to zero in the forward, but inf would produce NaN gradients in
-    # the backward); 80 is below the fp32 exp overflow threshold (~88.7).
-    mask_lower = torch.triu(torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=q.device), diagonal=0)
+    # Bound masked exponentials below FP32 overflow to keep backward gradients finite.
+    mask_lower = torch.triu(
+        torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=q.device),
+        diagonal=0,
+    )
     g_diff = (g.unsqueeze(-2) - g.unsqueeze(-3)).clamp(max=80)
     decay_mask = g_diff.exp()
 
@@ -209,9 +147,18 @@ def _chunk_kda_core(
     o = torch.zeros_like(v)
     h = torch.zeros(B, NT, H, K, V, dtype=torch.float32, device=q.device) if return_h else None
 
-    mask_intra = torch.triu(torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=q.device), diagonal=1)
+    mask_intra = torch.triu(
+        torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=q.device),
+        diagonal=1,
+    )
     for i in range(NT):
-        q_i, k_i, u_i, g_i, w_i = q[:, :, i], k[:, :, i], u[:, :, i], g[:, :, i], w[:, :, i]
+        q_i, k_i, u_i, g_i, w_i = (
+            q[:, :, i],
+            k[:, :, i],
+            u[:, :, i],
+            g[:, :, i],
+            w[:, :, i],
+        )
         if return_h:
             h[:, i] = S
         # inter: (q * exp(g)) @ S (q already carries the scale)
@@ -232,8 +179,8 @@ def _chunk_kda_core(
     return o, final_state, h
 
 
-@register_op('chunk_kda', 'cpu')
-def chunk_kda_cpu(
+@register_op("chunk_kda", "eager")
+def chunk_kda_eager(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -347,7 +294,7 @@ def chunk_kda_cpu(
             ),
         )
 
-    if 'transpose_state_layout' in kwargs:
+    if "transpose_state_layout" in kwargs:
         if state_v_first:
             raise ValueError("Cannot pass both `state_v_first` and the deprecated `transpose_state_layout`.")
         warnings.warn(
@@ -355,7 +302,7 @@ def chunk_kda_cpu(
             DeprecationWarning,
             stacklevel=2,
         )
-        state_v_first = kwargs.pop('transpose_state_layout')
+        state_v_first = kwargs.pop("transpose_state_layout")
 
     A_log = kwargs.get("A_log")
     dt_bias = kwargs.get("dt_bias")
@@ -469,7 +416,11 @@ def _chunk_kda_cp(q, k, v, g, beta, context, options):
         for part, original in zip(complete.split(widths, dim=-1), inputs)
     ]
     metadata = [None] * dist.get_world_size(context.group)
-    dist.all_gather_object(metadata, (context.cu_seqlens_cpu.tolist(), context.is_last_rank), group=context.group)
+    dist.all_gather_object(
+        metadata,
+        (context.cu_seqlens_cpu.tolist(), context.is_last_rank),
+        group=context.group,
+    )
     local_length = q.shape[1]
     boundaries = [0]
     for rank, (local_boundaries, is_last_rank) in enumerate(metadata):
@@ -478,9 +429,9 @@ def _chunk_kda_cp(q, k, v, g, beta, context, options):
             boundaries.append((rank + 1) * local_length)
     options["cu_seqlens"] = torch.tensor(boundaries, dtype=torch.long, device=q.device)
     options["cu_seqlens_cpu"] = options["cu_seqlens"].cpu()
-    output, _ = chunk_kda_cpu(*restored, **options)
+    output, _ = chunk_kda_eager(*restored, **options)
     start = dist.get_rank(context.group) * local_length
     return output[:, start : start + local_length], None
 
 
-__all__ = ['chunk_kda_cpu']
+__all__ = ["chunk_kda_eager"]

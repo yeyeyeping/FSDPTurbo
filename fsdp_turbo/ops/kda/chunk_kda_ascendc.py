@@ -18,25 +18,28 @@
 # Copyright (c) 2023-2026, Songlin Yang, Yu Zhang, Zhiyuan Li
 
 
-import warnings
 import inspect
-from functools import lru_cache
+import itertools
+import warnings
+from functools import cache
 
 import torch
-
-from fla_npu.ops.ascendc import chunk_kda_fwd as ascendc_chunk_kda_fwd
 from fla_npu.ops.ascendc import chunk_kda_bwd as ascendc_chunk_kda_bwd
-
+from fla_npu.ops.ascendc import chunk_kda_fwd as ascendc_chunk_kda_fwd
 from triton_ascend_kernels.attention.fla.kda.chunk import (
-    l2norm_fwd,
-    l2norm_bwd,
-    chunk_kda_bwd as triton_chunk_kda_bwd,
-    chunk_kda_fwd,
-    prepare_chunk_indices,
     autocast_custom_bwd,
     autocast_custom_fwd,
+    chunk_kda_fwd,
     input_guard,
+    l2norm_bwd,
+    l2norm_fwd,
+    prepare_chunk_indices,
 )
+from triton_ascend_kernels.attention.fla.kda.chunk import (
+    chunk_kda_bwd as triton_chunk_kda_bwd,
+)
+
+from fsdp_turbo.ops.registry import register_op
 
 
 def _platform_from_name(name):
@@ -47,27 +50,57 @@ def _platform_from_name(name):
     raise RuntimeError(f"Unsupported KDA NPU platform: {name}")
 
 
-@lru_cache(maxsize=None)
+@cache
 def _ascend_platform(device):
     # Key by the input device, not the process's current device.
-    return _platform_from_name(torch.npu.get_device_name(device))
+    return _platform_from_name(torch.accelerator.get_device_name(device))
 
 
-@lru_cache(maxsize=None)
-def _legacy_bwd_kwargs():
+@cache
+def _legacy_bwd_kwargs(is_varlen=False):
     # Older A2/A3 wheels expose only the original fused backward and have no
     # implementation argument. New wheels require explicit routing to legacy.
     parameters = inspect.signature(ascendc_chunk_kda_bwd).parameters
-    return {"implementation": "legacy"} if "implementation" in parameters else {}
+    kwargs = {"implementation": "legacy"} if "implementation" in parameters else {}
+    if "layout" in parameters:
+        kwargs["layout"] = "TND" if is_varlen else "BSND"
+    return kwargs
 
 
-def _a2a3_recompute(q, k, v, g, beta, akk, *, A_log, dt_bias, cu_seqlens, use_gate_in_kernel, lower_bound):
+@cache
+def _supports_fused_preprocess():
+    forward = inspect.signature(ascendc_chunk_kda_fwd).parameters
+    backward = inspect.signature(ascendc_chunk_kda_bwd).parameters
+    return {"q_hat_out", "q_rstd_out", "beta_eff_out", "use_beta_sigmoid_in_kernel"}.issubset(forward) and {
+        "layout",
+        "q_rstd",
+        "k_rstd",
+        "beta_eff",
+        "use_beta_sigmoid_in_kernel",
+        "allow_neg_eigval",
+    }.issubset(backward)
+
+
+def _a2a3_recompute(
+    q,
+    k,
+    v,
+    g,
+    beta,
+    akk,
+    *,
+    A_log,
+    dt_bias,
+    cu_seqlens,
+    use_gate_in_kernel,
+    lower_bound,
+):
     # A2/A3 wheels do not ship an executable AscendC KDA recompute. Use
     # the model's Triton small operators, then the AscendC state recurrence.
     # Imports are lazy so the A5 dependency surface remains unchanged.
     from fla_npu.ops.ascendc import chunk_fwd_h
-    from triton_ascend_kernels.attention.fla.kda.gate import kda_gate_chunk_cumsum
     from triton_ascend_kernels.attention.fla.kda.cumsum_kda import chunk_local_cumsum
+    from triton_ascend_kernels.attention.fla.kda.gate import kda_gate_chunk_cumsum
     from triton_ascend_kernels.attention.fla.kda.wy_fast import recompute_w_u_fwd
 
     cu = None if cu_seqlens is None else torch.tensor(cu_seqlens, dtype=torch.int64, device=q.device)
@@ -77,7 +110,7 @@ def _a2a3_recompute(q, k, v, g, beta, akk, *, A_log, dt_bias, cu_seqlens, use_ga
         else torch.tensor(
             [
                 (sequence, chunk)
-                for sequence, (start, end) in enumerate(zip(cu_seqlens, cu_seqlens[1:]))
+                for sequence, (start, end) in enumerate(itertools.pairwise(cu_seqlens))
                 for chunk in range((end - start + 63) // 64)
             ],
             dtype=torch.int64,
@@ -86,7 +119,12 @@ def _a2a3_recompute(q, k, v, g, beta, akk, *, A_log, dt_bias, cu_seqlens, use_ga
     )
     # Triton uses BSND, whereas AscendC FwdH uses BNSD even for packed input.
     g_raw = _bnsd_to_bsnd(g)
-    gate_kwargs = dict(chunk_size=64, scale=1.4426950408889634, cu_seqlens=cu, chunk_indices=indices)
+    gate_kwargs = {
+        "chunk_size": 64,
+        "scale": 1.4426950408889634,
+        "cu_seqlens": cu,
+        "chunk_indices": indices,
+    }
     if use_gate_in_kernel:
         gk = kda_gate_chunk_cumsum(
             g=g_raw,
@@ -121,23 +159,14 @@ def _a2a3_recompute(q, k, v, g, beta, akk, *, A_log, dt_bias, cu_seqlens, use_ga
     return gk, w, qg, kg, v_new, h
 
 
-def fused_beta_sigmoid_fwd(x: torch.Tensor, scale: float = 1.0) -> torch.Tensor:
+def _fused_beta_sigmoid_fwd(x: torch.Tensor, scale: float = 1.0) -> torch.Tensor:
     return (torch.sigmoid(x.float()) * scale).to(x.dtype)
 
 
-def fused_beta_sigmoid_bwd(x: torch.Tensor, dy: torch.Tensor, scale: float = 1.0) -> torch.Tensor:
+def _fused_beta_sigmoid_bwd(x: torch.Tensor, dy: torch.Tensor, scale: float = 1.0) -> torch.Tensor:
     x = x.float()
     s = torch.sigmoid(x)
     return (dy.float() * scale * s * (1.0 - s)).to(x.dtype)
-
-
-def fused_beta_sigmoid(x: torch.Tensor, scale: float = 1.0) -> torch.Tensor:
-    """Compute ``scale * sigmoid(x)``.
-
-    Used to map raw beta logits into ``[0, scale]`` before launching the chunk
-    kernel when ``use_beta_sigmoid_in_kernel=True``.
-    """
-    return fused_beta_sigmoid_fwd(x, scale)
 
 
 def _host_int_tuple(value):
@@ -200,30 +229,12 @@ def _bsnd_to_ntd(tensor):
     return tensor.squeeze(0).permute(1, 0, 2).contiguous()
 
 
-def _bsh_to_nt(tensor):
-    if tensor is None:
-        return None
-    if tensor.dim() != 3 or tensor.shape[0] != 1:
-        raise RuntimeError(
-            f"Varlen KDA tensors must use packed BSH with B=1, but received shape {tuple(tensor.shape)}."
-        )
-    return tensor.squeeze(0).transpose(0, 1).contiguous()
-
-
 def _ntd_to_bsnd(tensor):
     if tensor is None:
         return None
     if tensor.dim() != 3:
         raise RuntimeError(f"Expected one rank-3 NTD tensor, got shape {tuple(tensor.shape)}.")
     return tensor.permute(1, 0, 2).unsqueeze(0).contiguous()
-
-
-def _nt_to_bsh(tensor):
-    if tensor is None:
-        return None
-    if tensor.dim() != 2:
-        raise RuntimeError(f"Expected one rank-2 NT tensor, got shape {tuple(tensor.shape)}.")
-    return tensor.transpose(0, 1).unsqueeze(0).contiguous()
 
 
 def _varlen_saved_tensor(tensor):
@@ -237,7 +248,7 @@ def _varlen_saved_tensor(tensor):
     return tensor.squeeze(0)
 
 
-class ChunkKDAFunction(torch.autograd.Function):
+class _ChunkKDAFunction(torch.autograd.Function):
     @staticmethod
     @input_guard
     @autocast_custom_fwd
@@ -268,7 +279,9 @@ class ChunkKDAFunction(torch.autograd.Function):
         transpose_state_layout: bool = False,
     ):
         platform = _ascend_platform(q.device) if chunk_size == 64 else "triton"
-        external_norm = platform != "a5"
+        fused_preprocess = chunk_size == 64 and _supports_fused_preprocess()
+        external_norm = platform != "a5" and not fused_preprocess
+        fuse_beta = fused_preprocess and platform == "a2a3" and use_beta_sigmoid_in_kernel
         if platform == "a2a3":
             invalid_inputs = (
                 q.dtype not in (torch.bfloat16, torch.float16),
@@ -286,17 +299,16 @@ class ChunkKDAFunction(torch.autograd.Function):
                 )
             if not disable_recompute and q.dtype != torch.bfloat16:
                 raise ValueError("A2/A3 KDA recompute + fwd_h requires BF16 q/k/v.")
-        # A2/A3 legacy backward does not fuse L2Norm backward.
+        # Older A2/A3 interfaces require external L2Norm and its backward.
         q_rstd, k_rstd = None, None
         if use_qk_l2norm_in_kernel and external_norm:
             q, q_rstd = l2norm_fwd(q)
             k, k_rstd = l2norm_fwd(k)
 
         beta_raw = beta
-        # The public A5 V2 backward reserves fused beta sigmoid, so beta stays
-        # external on both platforms even when A5 handles Q/K normalization.
-        if use_beta_sigmoid_in_kernel:
-            beta = fused_beta_sigmoid(beta_raw, scale=2.0 if allow_neg_eigval else 1.0)
+        # Ascend950 V2 and older interfaces require external beta sigmoid.
+        if use_beta_sigmoid_in_kernel and not fuse_beta:
+            beta = _fused_beta_sigmoid_fwd(beta_raw, scale=2.0 if allow_neg_eigval else 1.0)
 
         chunk_indices = None
         g_input = g
@@ -313,7 +325,20 @@ class ChunkKDAFunction(torch.autograd.Function):
                     chunk_size,
                     cu_seqlens_cpu=cu_seqlens_cpu,
                 )
-            (o, final_state, g_cumsum, Aqk, Akk, w, u, qg, kg, v_new, h, initial_state) = chunk_kda_fwd(
+            (
+                o,
+                final_state,
+                g_cumsum,
+                Aqk,
+                Akk,
+                w,
+                u,
+                qg,
+                kg,
+                v_new,
+                h,
+                initial_state,
+            ) = chunk_kda_fwd(
                 q=q,
                 k=k,
                 v=v,
@@ -333,7 +358,6 @@ class ChunkKDAFunction(torch.autograd.Function):
                 chunk_size=chunk_size,
                 disable_recompute=disable_recompute,
                 return_intermediate_states=return_intermediate_states,
-                # state_v_first=state_v_first,
             )
         else:
             # The AscendC Python entry consumes Host metadata. Prefer the CPU
@@ -344,7 +368,7 @@ class ChunkKDAFunction(torch.autograd.Function):
                 # states disabled, compacting them preserves the packed layout
                 # and lets forward use V2's fused normalization exports.
                 cu_seqlens_host = (cu_seqlens_host[0],) + tuple(
-                    end for start, end in zip(cu_seqlens_host, cu_seqlens_host[1:]) if end != start
+                    end for start, end in itertools.pairwise(cu_seqlens_host) if end != start
                 )
             if platform == "a5" and not disable_recompute and not return_intermediate_states:
                 # The A5 V2 backward supports both dense and packed recompute.
@@ -370,44 +394,44 @@ class ChunkKDAFunction(torch.autograd.Function):
                     )
             use_fused_kda_bwd = True
 
-            # Export head-major normalized inputs for the existing backward.
+            # Forward exports head-major normalized inputs and optional effective beta.
             batch, tokens, heads, dim = q.shape
             head_shape = (batch, heads, tokens, dim)
             scalar_shape = (batch, heads, tokens)
             qh = (
                 torch.empty(head_shape, dtype=q.dtype, device=q.device)
-                if use_qk_l2norm_in_kernel and platform == "a5"
+                if use_qk_l2norm_in_kernel and (platform == "a5" or fused_preprocess)
                 else None
             )
             kh = (
                 torch.empty(head_shape, dtype=k.dtype, device=k.device)
-                if use_qk_l2norm_in_kernel and platform == "a5"
+                if use_qk_l2norm_in_kernel and (platform == "a5" or fused_preprocess)
                 else None
             )
             qr = (
                 torch.empty(scalar_shape, dtype=torch.float32, device=q.device)
-                if use_qk_l2norm_in_kernel and platform == "a5"
+                if use_qk_l2norm_in_kernel and (platform == "a5" or fused_preprocess)
                 else None
             )
             kr = (
                 torch.empty(scalar_shape, dtype=torch.float32, device=k.device)
-                if use_qk_l2norm_in_kernel and platform == "a5"
+                if use_qk_l2norm_in_kernel and (platform == "a5" or fused_preprocess)
                 else None
             )
-            be = None
+            be = torch.empty(scalar_shape, dtype=torch.float32, device=q.device) if fuse_beta else None
             v2_aux = (qh, kh, qr, kr, be)
             fwd_norm_kwargs = (
-                dict(
-                    use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
-                    use_beta_sigmoid_in_kernel=False,
-                    allow_neg_eigval=False,
-                    q_hat_out=qh,
-                    k_hat_out=kh,
-                    q_rstd_out=qr,
-                    k_rstd_out=kr,
-                    beta_eff_out=be,
-                )
-                if platform == "a5"
+                {
+                    "use_qk_l2norm_in_kernel": use_qk_l2norm_in_kernel,
+                    "use_beta_sigmoid_in_kernel": fuse_beta,
+                    "allow_neg_eigval": allow_neg_eigval if fuse_beta else False,
+                    "q_hat_out": qh,
+                    "k_hat_out": kh,
+                    "q_rstd_out": qr,
+                    "k_rstd_out": kr,
+                    "beta_eff_out": be,
+                }
+                if platform == "a5" or fused_preprocess
                 else {}
             )
 
@@ -435,13 +459,26 @@ class ChunkKDAFunction(torch.autograd.Function):
                 **fwd_norm_kwargs,
             )
 
-            (o, final_state, g_cumsum, Aqk, Akk, w, u, qg, kg, v_new, h, initial_state) = forward_outputs[:12]
+            (
+                o,
+                final_state,
+                g_cumsum,
+                Aqk,
+                Akk,
+                w,
+                u,
+                qg,
+                kg,
+                v_new,
+                h,
+                initial_state,
+            ) = forward_outputs[:12]
 
             # Both fused backward paths consume head-major intermediates.
             u = None
             if not disable_recompute and not return_intermediate_states:
-                # A5 reconstructs these inside V2; A2/A3 reconstructs them
-                # with standalone recompute + FwdH before the fused backward.
+                # New interfaces reconstruct internally; older A2/A3 interfaces
+                # retain their standalone recompute + FwdH path.
                 # Do not retain these large caches across forward/backward.
                 g_cumsum = w = qg = kg = v_new = h = None
 
@@ -492,6 +529,8 @@ class ChunkKDAFunction(torch.autograd.Function):
         ctx.chunk_size = chunk_size
         ctx.platform = platform
         ctx.external_norm = external_norm
+        ctx.fused_preprocess = fused_preprocess
+        ctx.fuse_beta = fuse_beta
         ctx.safe_gate = safe_gate
         ctx.scale = scale
         ctx.lower_bound = lower_bound
@@ -540,7 +579,7 @@ class ChunkKDAFunction(torch.autograd.Function):
             v2_kh,
             v2_qr,
             v2_kr,
-            _v2_be,
+            v2_be,
         ) = ctx.saved_tensors
 
         if ctx.use_fused_kda_bwd:
@@ -548,52 +587,57 @@ class ChunkKDAFunction(torch.autograd.Function):
                 raise RuntimeError("Fused AscendC KDA backward does not support final-state gradients.")
 
             is_varlen = ctx.cu_seqlens_host is not None
-            if is_varlen:
-                q_head = None if ctx.use_qk_l2norm_in_kernel else _bsnd_to_ntd(q)
-                k_head = None if ctx.use_qk_l2norm_in_kernel else _bsnd_to_ntd(k)
-                v_head = _bsnd_to_ntd(v)
-                beta_head = beta.squeeze(0).contiguous()
-                do_head = do.squeeze(0).contiguous()
-                raw_g_head = g_input.squeeze(0).contiguous() if ctx.use_gate_in_kernel else None
-                gk_head = _varlen_saved_tensor(g_cumsum)
-                Aqk_head = _varlen_saved_tensor(Aqk)
-                Akk_head = _varlen_saved_tensor(Akk)
-                w_head = _varlen_saved_tensor(w)
-                qg_head = _varlen_saved_tensor(qg)
-                kg_head = _varlen_saved_tensor(kg)
-                v_new_head = _varlen_saved_tensor(v_new)
-                h_head = _varlen_saved_tensor(h)
+            token_major = ctx.platform == "a2a3" and "layout" in _legacy_bwd_kwargs(is_varlen)
+            if token_major:
+                q_head, k_head, v_head = (
+                    tensor.squeeze(0).contiguous() if is_varlen else tensor.contiguous() for tensor in (q, k, v)
+                )
             else:
-                q_head = None if ctx.use_qk_l2norm_in_kernel else _bsnd_to_bnsd(q)
-                k_head = None if ctx.use_qk_l2norm_in_kernel else _bsnd_to_bnsd(k)
-                v_head = _bsnd_to_bnsd(v)
-                beta_head = beta.contiguous()
-                do_head = do.contiguous()
-                raw_g_head = g_input.contiguous() if ctx.use_gate_in_kernel else None
-                gk_head, Aqk_head, Akk_head = g_cumsum, Aqk, Akk
-                w_head, qg_head, kg_head = w, qg, kg
-                v_new_head, h_head = v_new, h
+                convert = _bsnd_to_ntd if is_varlen else _bsnd_to_bnsd
+                q_head = None if ctx.use_qk_l2norm_in_kernel and not ctx.external_norm else convert(q)
+                k_head = None if ctx.use_qk_l2norm_in_kernel and not ctx.external_norm else convert(k)
+                v_head = convert(v)
+            beta_head = beta.squeeze(0).contiguous() if is_varlen else beta.contiguous()
+            do_head = do.squeeze(0).contiguous() if is_varlen else do.contiguous()
+            raw_g_head = None
+            if ctx.use_gate_in_kernel:
+                raw_g_head = g_input.squeeze(0).contiguous() if is_varlen else g_input.contiguous()
+            caches = (g_cumsum, Aqk, Akk, w, qg, kg, v_new, h)
+            if is_varlen:
+                caches = tuple(_varlen_saved_tensor(tensor) for tensor in caches)
+            (
+                gk_head,
+                Aqk_head,
+                Akk_head,
+                w_head,
+                qg_head,
+                kg_head,
+                v_new_head,
+                h_head,
+            ) = caches
 
             norm_kwargs = {}
 
             def saved_head(x):
                 return x.squeeze(0) if is_varlen else x
 
-            if ctx.use_qk_l2norm_in_kernel and ctx.platform == "a5":
+            if ctx.use_qk_l2norm_in_kernel and (ctx.platform == "a5" or ctx.fused_preprocess):
                 q_head, k_head = saved_head(v2_qh), saved_head(v2_kh)
-                norm_kwargs = dict(q_rstd=saved_head(v2_qr), k_rstd=saved_head(v2_kr))
+                norm_kwargs = {"q_rstd": saved_head(v2_qr), "k_rstd": saved_head(v2_kr)}
+            if ctx.fused_preprocess:
+                norm_kwargs.update(
+                    use_beta_sigmoid_in_kernel=ctx.fuse_beta,
+                    allow_neg_eigval=ctx.allow_neg_eigval if ctx.fuse_beta else False,
+                    beta_eff=saved_head(v2_be) if v2_be is not None else None,
+                )
             gate_A_log = A_log if ctx.use_gate_in_kernel else None
             gate_dt_bias = None
             if ctx.use_gate_in_kernel and dt_bias is not None:
                 gate_dt_bias = dt_bias.reshape(q.shape[2], q.shape[3]).contiguous()
 
             if ctx.platform == "a2a3":
-                # q/k/beta already contain the external preprocessing results.
-                q_head = _bsnd_to_ntd(q) if is_varlen else _bsnd_to_bnsd(q)
-                k_head = _bsnd_to_ntd(k) if is_varlen else _bsnd_to_bnsd(k)
-                if not ctx.disable_recompute:
-                    # Small operators take rank-4 BNSD even for packed inputs;
-                    # the fused backward takes rank-3 HTD for packed inputs.
+                if not ctx.disable_recompute and not ctx.fused_preprocess:
+                    # Recompute consumes head-major tensors; legacy backward consumes token-major tensors.
                     caches = _a2a3_recompute(
                         _bsnd_to_bnsd(q),
                         _bsnd_to_bnsd(k),
@@ -610,9 +654,17 @@ class ChunkKDAFunction(torch.autograd.Function):
                     if is_varlen:
                         caches = tuple(_varlen_saved_tensor(x) for x in caches)
                     gk_head, w_head, qg_head, kg_head, v_new_head, h_head = caches
-                bwd_kwargs = _legacy_bwd_kwargs()
+                bwd_kwargs = _legacy_bwd_kwargs(is_varlen)
+                if ctx.fused_preprocess:
+                    bwd_kwargs = {**bwd_kwargs, "implementation": "auto"}
+                elif not token_major:
+                    # The pre-layout interface expects every token tensor head-major.
+                    beta_head = beta_head.transpose(-1, -2).contiguous()
+                    do_head = _bsnd_to_ntd(do) if is_varlen else _bsnd_to_bnsd(do)
+                    if ctx.use_gate_in_kernel:
+                        raw_g_head = _bsnd_to_ntd(g_input) if is_varlen else _bsnd_to_bnsd(g_input)
             else:
-                bwd_kwargs = {"implementation": "optimized"}
+                bwd_kwargs = {"implementation": "optimized", "layout": "NTD" if is_varlen else "BNSD"}
 
             dq_head, dk_head, dv_head, db_head, dg_head, dh0, dA, dbias = ascendc_chunk_kda_bwd(
                 q_head,
@@ -640,20 +692,27 @@ class ChunkKDAFunction(torch.autograd.Function):
                 safe_gate=ctx.safe_gate,
                 lower_bound=ctx.lower_bound,
                 use_gate_in_kernel=ctx.use_gate_in_kernel,
-                disable_recompute=True if ctx.platform == "a2a3" else ctx.disable_recompute,
+                disable_recompute=ctx.disable_recompute if ctx.fused_preprocess or ctx.platform == "a5" else True,
                 use_exp2=True,
                 state_v_first=False,
-                layout="NTD" if is_varlen else "BNSD",
                 **bwd_kwargs,
                 **norm_kwargs,
             )
 
-            if is_varlen:
+            if token_major:
+                dq, dk, dv = dq_head, dk_head, dv_head
+                if is_varlen:
+                    dq, dk, dv = (tensor.unsqueeze(0) for tensor in (dq, dk, dv))
+                db, dg = (db_head.unsqueeze(0), dg_head.unsqueeze(0)) if is_varlen else (db_head, dg_head)
+            elif is_varlen:
                 dq, dk, dv = map(_ntd_to_bsnd, (dq_head, dk_head, dv_head))
                 db, dg = db_head.unsqueeze(0), dg_head.unsqueeze(0)
             else:
                 dq, dk, dv = map(_bnsd_to_bsnd, (dq_head, dk_head, dv_head))
                 db, dg = db_head, dg_head
+            if ctx.platform == "a2a3" and not token_major:
+                db = _bhs_to_bsh(db_head) if not is_varlen else db_head.transpose(0, 1).unsqueeze(0).contiguous()
+                dg = _bnsd_to_bsnd(dg_head) if not is_varlen else _ntd_to_bsnd(dg_head)
             if dbias is not None:
                 dbias = dbias.reshape(dt_bias.shape)
         else:
@@ -691,8 +750,8 @@ class ChunkKDAFunction(torch.autograd.Function):
         if ctx.use_qk_l2norm_in_kernel and ctx.external_norm:
             dq = l2norm_bwd(q, q_rstd, dq)
             dk = l2norm_bwd(k, k_rstd, dk)
-        if ctx.use_beta_sigmoid_in_kernel:
-            db = fused_beta_sigmoid_bwd(beta_raw, db, scale=2.0 if ctx.allow_neg_eigval else 1.0)
+        if ctx.use_beta_sigmoid_in_kernel and not ctx.fuse_beta:
+            db = _fused_beta_sigmoid_bwd(beta_raw, db, scale=2.0 if ctx.allow_neg_eigval else 1.0)
 
         return (
             dq.to(q),
@@ -720,6 +779,7 @@ class ChunkKDAFunction(torch.autograd.Function):
         )
 
 
+@register_op("chunk_kda", "ascendc", devices=("npu",))
 @torch.compiler.disable
 def chunk_kda_ascendc(
     q: torch.Tensor,
@@ -741,30 +801,55 @@ def chunk_kda_ascendc(
     state_v_first: bool = False,
     cu_seqlens: torch.LongTensor | None = None,
     cu_seqlens_cpu: torch.LongTensor | None = None,
-    **kwargs,
-):
+    **kwargs: object,
+) -> tuple[torch.Tensor, torch.Tensor | None] | tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
     """Run KDA training with platform-specific AscendC backward paths.
 
     With ``chunk_size=64`` and ``disable_recompute=False``, retain Aqk/Akk
     and necessary inputs/normalization auxiliaries, but reconstruct
     gk/w/u/qg/kg/h/v_new during backward. A5 uses the existing optimized V2
-    implementation. A2/A3 uses Triton gate/WY recompute + AscendC FwdH followed by the
-    original fused backward with disable_recompute=True (caches now supplied).
-    A2/A3 applies L2Norm and beta sigmoid outside the fused KDA operators.
+    implementation. New A2/A3 interfaces export normalization/beta auxiliaries
+    and reconstruct caches inside fused backward. Older A2/A3 interfaces keep
+    Triton gate/WY recompute + AscendC FwdH and external L2Norm/beta sigmoid.
     Dense and packed inputs are supported; no full-forward replay is used.
     A2/A3 recompute requires BF16 K=V=128 and matching q/value head counts.
     It requires the model Triton KDA small operators and an AscendC FwdH wheel; older
     wheel wrapper bugs may require upgrading the wheel.
     ``chunk_size=32`` continues to use the Triton recompute implementation.
     """
-    if kwargs.pop('use_cache', False):
+    if kwargs.get("cp_context") is not None:
+        from .chunk_kda_triton import chunk_kda_triton
+
+        return chunk_kda_triton(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            scale=scale,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            use_gate_in_kernel=use_gate_in_kernel,
+            use_beta_sigmoid_in_kernel=use_beta_sigmoid_in_kernel,
+            allow_neg_eigval=allow_neg_eigval,
+            safe_gate=safe_gate,
+            lower_bound=lower_bound,
+            disable_recompute=disable_recompute,
+            return_intermediate_states=return_intermediate_states,
+            state_v_first=state_v_first,
+            cu_seqlens=cu_seqlens,
+            cu_seqlens_cpu=cu_seqlens_cpu,
+            **kwargs,
+        )
+    if kwargs.pop("use_cache", False):
         raise ValueError("The AscendC KDA implementation currently supports training without KV cache only.")
     if initial_state is not None:
         raise ValueError("The AscendC KDA implementation does not support recurrent state inputs.")
     initial_state = None
     output_final_state = False
 
-    if 'transpose_state_layout' in kwargs:
+    if "transpose_state_layout" in kwargs:
         if state_v_first:
             raise ValueError("Cannot pass both `state_v_first` and the deprecated `transpose_state_layout`.")
         warnings.warn(
@@ -772,25 +857,17 @@ def chunk_kda_ascendc(
             DeprecationWarning,
             stacklevel=2,
         )
-        state_v_first = kwargs.pop('transpose_state_layout')
+        state_v_first = kwargs.pop("transpose_state_layout")
 
     # state_v_first is deprecated in favor of the explicit argument, but we keep
     # the value as False for the AscendC implementation.
     state_v_first = False
 
-    if cu_seqlens is not None:
-        if q.shape[0] != 1:
-            raise ValueError(
-                f"The batch size is expected to be 1 rather than {q.shape[0]} when using `cu_seqlens`."
-                f"Please flatten variable-length inputs before processing.",
-            )
-        if initial_state is not None and initial_state.shape[0] != len(cu_seqlens) - 1:
-            raise ValueError(
-                f"The number of initial states is expected to be equal to the number of input sequences, "
-                f"i.e., {len(cu_seqlens) - 1} rather than {initial_state.shape[0]}.",
-            )
-    if initial_state is not None:
-        assert initial_state.dtype == torch.float32, "initial_state must be in float32."
+    if cu_seqlens is not None and q.shape[0] != 1:
+        raise ValueError(
+            f"The batch size is expected to be 1 rather than {q.shape[0]} when using `cu_seqlens`."
+            "Please flatten variable-length inputs before processing.",
+        )
 
     A_log, dt_bias = None, None
     if use_gate_in_kernel:
@@ -826,7 +903,7 @@ def chunk_kda_ascendc(
 
     if scale is None:
         scale = K**-0.5
-    return ChunkKDAFunction.apply(
+    return _ChunkKDAFunction.apply(
         q,
         k,
         v,

@@ -97,12 +97,12 @@ class KimiK31ProTrainingModel(KimiK31ProForConditionalGeneration):
         return_dict: bool | None = None,
         **kwargs: object,
     ) -> LlavaCausalLMOutputWithPast:
-        """Return CE plus mean DSA KL, leaving gradient accumulation to the caller.
+        """Return CE and available DSA KL, leaving gradient accumulation to the caller.
 
         Detached scalar ``loss_metrics`` are for generic engine logging. Layer
         KL references are cleared after composition; the returned loss owns the
-        graph until backward. Evaluation reports CE only, as indexers do not
-        construct a KL target in eval mode. Module checkpoint replay restores
+        graph until backward. Without KL targets, including evaluation and
+        unsupported devices, report CE only. Module checkpoint replay restores
         live KL attributes through the registered replay context.
         """
         if use_cache or return_dict is False:
@@ -139,9 +139,11 @@ class KimiK31ProTrainingModel(KimiK31ProForConditionalGeneration):
                 output["loss"] = ce_loss
                 output["loss_metrics"] = {"lm_loss": ce_loss.detach()}
                 if self.training:
-                    dsa_loss = torch.stack([layer.indexer_loss.float() for layer in layers]).mean()
-                    output["loss"] = ce_loss + dsa_loss
-                    output["loss_metrics"]["dsa_loss"] = dsa_loss.detach()
+                    indexer_losses = [layer.indexer_loss.float() for layer in layers if layer.indexer_loss is not None]
+                    if indexer_losses:
+                        dsa_loss = torch.stack(indexer_losses).mean()
+                        output["loss"] = ce_loss + dsa_loss
+                        output["loss_metrics"]["dsa_loss"] = dsa_loss.detach()
             return output
         finally:
             for layer in layers:

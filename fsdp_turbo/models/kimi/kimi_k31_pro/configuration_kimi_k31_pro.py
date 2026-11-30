@@ -286,7 +286,7 @@ class KimiK31ProConfig(PretrainedConfig):
             pad_token_id (int): The token ID to use for padding.
     """
 
-    model_type = "kimi_k31"
+    model_type = "kimi_k31_pro"
 
     def __init__(
         self,

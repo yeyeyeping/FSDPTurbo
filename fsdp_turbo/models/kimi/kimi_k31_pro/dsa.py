@@ -24,15 +24,18 @@ from torch import nn
 from torch.nn import functional as F
 
 from fsdp_turbo.ops.flash_attn import flash_attention_forward
-from fsdp_turbo.ops.lightning_indexer import lightning_indexer_topk, lightning_indexer_kl_loss
+from fsdp_turbo.ops.lightning_indexer import (
+    lightning_indexer_kl_loss,
+    lightning_indexer_topk,
+)
 from fsdp_turbo.ops.sparse_flash_attention import sparse_flash_attention
 from .configuration_kimi_k31_pro import KimiLinearConfig
 from .modeling_kimi_k31_pro import KimiK31ProForConditionalGeneration as KimiK31ProBaseForConditionalGeneration
 from .modeling_kimi_linear import (
-    KimiMLAAttention,
     KimiDecoderLayer,
-    KimiLinearModel,
     KimiLinearForCausalLM,
+    KimiLinearModel,
+    KimiMLAAttention,
 )
 from .moe import FSDPTurboKimiSparseMoeBlock
 
@@ -98,6 +101,13 @@ class KimiDSAAttention(KimiMLAAttention):
         """
         if past_key_values is not None:
             raise NotImplementedError("Kimi DSA training requires use_cache=False")
+        self.indexer_loss = None
+        enable_indexer_loss = (
+            self.training
+            and torch.is_grad_enabled()
+            and hidden_states.device.type == "npu"
+            and "Ascend950" in torch.accelerator.get_device_name(hidden_states.device.index)
+        )
         batch, sequence, _ = hidden_states.shape
         query_latent = self.q_a_layernorm(self.q_a_proj(hidden_states))
         query = self.q_b_proj(query_latent).view(batch, sequence, self.num_heads, self.q_head_dim)
@@ -106,11 +116,21 @@ class KimiDSAAttention(KimiMLAAttention):
         latent = self.kv_a_layernorm(latent)
         if self.indexer.implementation == "ascendc":
             return self._forward_sparse_mla(
-                hidden_states, query_latent, query, latent, key_rotary, attention_mask, cu_seqlens
+                hidden_states,
+                query_latent,
+                query,
+                latent,
+                key_rotary,
+                attention_mask,
+                cu_seqlens,
+                enable_indexer_loss,
             )
         expanded = self.kv_b_proj(latent).view(batch, sequence, self.num_heads, self.qk_nope_head_dim + self.v_head_dim)
         key_plain, value = expanded.split([self.qk_nope_head_dim, self.v_head_dim], dim=-1)
-        key = torch.cat((key_plain, key_rotary.unsqueeze(2).expand(-1, -1, self.num_heads, -1)), dim=-1)
+        key = torch.cat(
+            (key_plain, key_rotary.unsqueeze(2).expand(-1, -1, self.num_heads, -1)),
+            dim=-1,
+        )
         query, key, value = (tensor.transpose(1, 2) for tensor in (query, key, value))
         positions = torch.arange(sequence, device=hidden_states.device)
         visible = (positions[:, None] >= positions[None, :])[None, :, :].expand(batch, -1, -1)
@@ -136,15 +156,15 @@ class KimiDSAAttention(KimiMLAAttention):
         visible = visible | (
             ~visible.any(-1, keepdim=True) & torch.eye(sequence, device=hidden_states.device, dtype=torch.bool)
         )
-        scores = self.indexer(hidden_states, query_latent)
-        scores = scores.masked_fill(~visible, -torch.inf)
+        with torch.set_grad_enabled(enable_indexer_loss):
+            scores = self.indexer(hidden_states, query_latent).masked_fill(~visible, -torch.inf)
         # Stable sorting defines ties by key position, including early causal rows.
         indices = torch.argsort(scores.detach(), dim=-1, descending=True, stable=True)[
             ..., : min(self.indexer.topk, sequence)
         ]
         selected = torch.zeros_like(visible).scatter(-1, indices, True) & visible
         sparse_mask = torch.zeros_like(scores).masked_fill(~selected, -torch.inf).unsqueeze(1)
-        if self.training:
+        if enable_indexer_loss:
             # Distill the mean MLA-head distribution on the selected keys. The
             # teacher and discrete selection are detached, leaving KL gradients
             # only on the indexer's scores for those same keys.
@@ -190,6 +210,7 @@ class KimiDSAAttention(KimiMLAAttention):
         key_rotary: torch.Tensor,
         attention_mask: torch.Tensor | None,
         cu_seqlens: torch.Tensor | None,
+        enable_indexer_loss: bool,
     ) -> torch.Tensor:
         """Apply absorbed MLA with the same parameter tensors and explicit source scale."""
         if self.training and self.attention_dropout != 0:
@@ -223,7 +244,8 @@ class KimiDSAAttention(KimiMLAAttention):
         # attention, preserving the original projection parameters and scale.
         query_plain, query_rope = query.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
         query_absorbed = torch.einsum("bshd,hdr->bshr", query_plain, key_projection)
-        index_query, index_key, index_weights = self.indexer.project(hidden_states, query_latent)
+        with torch.set_grad_enabled(enable_indexer_loss):
+            index_query, index_key, index_weights = self.indexer.project(hidden_states, query_latent)
         # For Hidx=32,Didx=128 the combined multiplier is exactly 1/64,
         # representable in BF16 without an additional rounding operation.
         index_weights = index_weights * (self.indexer.num_heads * self.indexer.head_dim) ** -0.5
@@ -252,9 +274,21 @@ class KimiDSAAttention(KimiMLAAttention):
             if cu_seqlens is None:
                 # Rebuild the canonical singleton batch stride for BSND.
                 parts = [tensor.unsqueeze(0) for tensor in parts]
-            index_query_part, index_key_part, weights_part, query_part, key_part, query_rope_part, key_rope_part = parts
+            (
+                index_query_part,
+                index_key_part,
+                weights_part,
+                query_part,
+                key_part,
+                query_rope_part,
+                key_rope_part,
+            ) = parts
             indices = lightning_indexer_topk(
-                index_query_part, index_key_part, weights_part, self.indexer.topk, cu_seqlens
+                index_query_part,
+                index_key_part,
+                weights_part,
+                self.indexer.topk,
+                cu_seqlens,
             )
             output, maximum, denominator = sparse_flash_attention(
                 query_part,
@@ -268,7 +302,7 @@ class KimiDSAAttention(KimiMLAAttention):
                 cu_seqlens=cu_seqlens,
                 return_softmax_stats=True,
             )
-            if self.training:
+            if enable_indexer_loss:
                 losses.append(
                     lightning_indexer_kl_loss(
                         index_query_part,
@@ -290,7 +324,7 @@ class KimiDSAAttention(KimiMLAAttention):
                 1, length, self.num_heads, self.v_head_dim
             )
             outputs.append(F.pad(output, (0, 0, 0, 0, 0, sequence - length)))
-        if self.training:
+        if enable_indexer_loss:
             self.indexer_loss = sum(losses) / max(sum(lengths), 1) if losses else index_weights.float().sum() * 0
         output = torch.cat(outputs, dim=0).reshape(batch, sequence, -1).contiguous()
         if self.use_output_gate:

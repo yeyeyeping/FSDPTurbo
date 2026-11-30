@@ -72,11 +72,6 @@ except ImportError as _error:
     chunk_gdn_npu = fused_recurrent_gdn_npu = None
     log_warning_once(_logger, f"NPU GDN is unavailable: {_error}")
 try:
-    from fsdp_turbo.ops.npu.chunk_kda import chunk_kda_npu
-except ImportError as _error:
-    chunk_kda_npu = None
-    log_warning_once(_logger, f"NPU KDA is unavailable: {_error}")
-try:
     from fsdp_turbo.ops.npu.sinkhorn import hc_split_sinkhorn_npu
 except ImportError:  # triton is optional; the package must still load without it
     hc_split_sinkhorn_npu = None
@@ -101,7 +96,6 @@ __all__ = [
     'causal_conv1d_update_npu',
     'chunk_gdn_npu',
     'fused_recurrent_gdn_npu',
-    'chunk_kda_npu',
     'engram_forward_npu',
     'engram_backward_npu',
     'engram_wkv_npu',

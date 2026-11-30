@@ -39,20 +39,23 @@ _SFA_GRAD = getattr(torch_npu, "npu_sparse_flash_attention_grad", None)
 _HAS_TORCH_NPU_SFA = _SFA is not None and _SFA_GRAD is not None
 
 
-def squeeze_softmax_stat(stat):
+def _squeeze_softmax_stat(stat):
     """Normalize the singleton KV-head axis of 4-D softmax statistics."""
     if stat.dim() != 4:
         return stat
     return stat.squeeze(1) if stat.shape[1] == 1 else stat.squeeze(2)
 
 
-def make_rope_pair(query, key, rope_head_dim, query_rope=None, key_rope=None):
+def _make_rope_pair(query, key, rope_head_dim, query_rope=None, key_rope=None):
     """Return (query_rope, key_rope) for the operator: pass real rope through,
     zero-fill a model without rope, and reject an unsupported rope width instead
     of silently dropping it.
     """
     if rope_head_dim == 0:
-        return (query.new_zeros((*query.shape[:-1], SFA_ROPE_DIM)), key.new_zeros((*key.shape[:-1], SFA_ROPE_DIM)))
+        return (
+            query.new_zeros((*query.shape[:-1], SFA_ROPE_DIM)),
+            key.new_zeros((*key.shape[:-1], SFA_ROPE_DIM)),
+        )
     if query_rope is None or key_rope is None:
         raise ValueError(f"rope_head_dim={rope_head_dim} but no rope tensors were given.")
     if query_rope.shape[-1] != SFA_ROPE_DIM or key_rope.shape[-1] != SFA_ROPE_DIM:
@@ -63,7 +66,7 @@ def make_rope_pair(query, key, rope_head_dim, query_rope=None, key_rope=None):
     return query_rope.contiguous(), key_rope.contiguous()
 
 
-class SparseFlashAttentionFunction(torch.autograd.Function):
+class _SparseFlashAttentionFunction(torch.autograd.Function):
     @staticmethod
     def forward(
         ctx,
@@ -98,7 +101,17 @@ class SparseFlashAttentionFunction(torch.autograd.Function):
             attention_mode=SFA_ATTENTION_MODE,
             return_softmax_lse=True,
         )
-        ctx.save_for_backward(query, key, value, sparse_indices, query_rope, key_rope, out, softmax_max, softmax_sum)
+        ctx.save_for_backward(
+            query,
+            key,
+            value,
+            sparse_indices,
+            query_rope,
+            key_rope,
+            out,
+            softmax_max,
+            softmax_sum,
+        )
         ctx.scale = scale
         ctx.sparse_mode = sparse_mode
         ctx.actual_seq_qlen = actual_seq_qlen
@@ -106,7 +119,10 @@ class SparseFlashAttentionFunction(torch.autograd.Function):
         ctx.layout = layout
         if return_softmax_stats:
             if layout == "BSND":
-                maximum, denominator = squeeze_softmax_stat(softmax_max), squeeze_softmax_stat(softmax_sum)
+                maximum, denominator = (
+                    _squeeze_softmax_stat(softmax_max),
+                    _squeeze_softmax_stat(softmax_sum),
+                )
             else:
                 maximum, denominator = softmax_max.squeeze(0), softmax_sum.squeeze(0)
             ctx.mark_non_differentiable(maximum, denominator)
@@ -115,7 +131,17 @@ class SparseFlashAttentionFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, d_out, *_stats_grads):
-        (query, key, value, sparse_indices, query_rope, key_rope, out, softmax_max, softmax_sum) = ctx.saved_tensors
+        (
+            query,
+            key,
+            value,
+            sparse_indices,
+            query_rope,
+            key_rope,
+            out,
+            softmax_max,
+            softmax_sum,
+        ) = ctx.saved_tensors
         dq, dk, dv, dq_rope, dk_rope, *_ = _SFA_GRAD(
             query,
             key,
@@ -207,7 +233,13 @@ def sparse_flash_attention_ascendc(
     shared_kv = key is value
     query, key = query.contiguous(), key.contiguous()
     value = key if shared_kv else value.contiguous()
-    query_rope, key_rope = make_rope_pair(query, key, rope_head_dim, query_rope, key_rope)
+    query_rope, key_rope = _make_rope_pair(
+        query,
+        key,
+        rope_head_dim,
+        query_rope,
+        key_rope,
+    )
 
     layout = "BSND"
     actual_seq_qlen = None
@@ -230,7 +262,7 @@ def sparse_flash_attention_ascendc(
         actual_seq_qlen = torch.full((query.shape[0],), query_length, dtype=torch.int32, device=query.device)
         actual_seq_kvlen = torch.full((query.shape[0],), key_length, dtype=torch.int32, device=key.device)
 
-    return SparseFlashAttentionFunction.apply(
+    return _SparseFlashAttentionFunction.apply(
         query,
         key,
         value,

@@ -15,19 +15,20 @@
 
 from __future__ import annotations
 
+import itertools
 from typing import TYPE_CHECKING
 
 import torch
 
-from fsdp_turbo.ops.cpu.chunk_kda import kda_gate, l2norm
+from fsdp_turbo.ops.kda.chunk_kda_eager import kda_gate, l2norm
 from fsdp_turbo.ops.registry import register_op
 
 if TYPE_CHECKING:
-    from fsdp_turbo.ops.kda_p2p import KdaStateContext
+    from .chunk_kda_p2p import KdaStateContext
 
 
-@register_op("chunk_kda_p2p", "cpu")
-def chunk_kda_p2p_cpu(
+@register_op("chunk_kda_p2p", "eager")
+def chunk_kda_p2p_eager(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -46,7 +47,7 @@ def chunk_kda_p2p_cpu(
     heads, dim = k.shape[2:]
     identity = torch.eye(dim, device=q.device).expand(heads, dim, dim)
     summaries = []
-    for start, end in zip(cu_seqlens[:-1], cu_seqlens[1:]):
+    for start, end in itertools.pairwise(cu_seqlens):
         transition, state = identity, torch.zeros_like(identity)
         for token in range(start, end):
             key = k[0, token]
@@ -60,7 +61,7 @@ def chunk_kda_p2p_cpu(
         summaries.append(torch.cat((state, transition), -1))
     initial_states = state_context.compute_initial_states(torch.stack(summaries))
     outputs = []
-    for index, (start, end) in enumerate(zip(cu_seqlens[:-1], cu_seqlens[1:])):
+    for index, (start, end) in enumerate(itertools.pairwise(cu_seqlens)):
         state = initial_states[index]
         for token in range(start, end):
             key = k[0, token]

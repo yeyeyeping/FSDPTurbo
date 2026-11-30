@@ -76,6 +76,7 @@ def test_kda_packing_short_document_chunk_boundary_and_padding(accelerator):
 @pytest.mark.parametrize("lengths", [(1, 2, 65), (64, 129), (65, 2113)])
 @pytest.mark.parametrize("query_heads", [32, 96])
 def test_native_dsa_packing_logits_kl_and_gradients(accelerator, lengths, query_heads):
+    enable_kl = "Ascend950" in torch.accelerator.get_device_name(accelerator)
     config = KimiLinearConfig(
         hidden_size=256,
         intermediate_size=512,
@@ -108,26 +109,37 @@ def test_native_dsa_packing_logits_kl_and_gradients(accelerator, lengths, query_
         [0, *torch.tensor(lengths).cumsum(0).tolist(), physical_length], device=accelerator, dtype=torch.int32
     )
     mask = torch.tensor([[1] * valid_length + [0] * 7], device=accelerator)
-    indexer_backend = importlib.import_module("fsdp_turbo.ops.npu.lightning_indexer")
+    indexer_backend = importlib.import_module("fsdp_turbo.ops.lightning_indexer.lightning_indexer_ascendc")
     sfa_backend = importlib.import_module("fsdp_turbo.ops.sparse_flash_attention.sparse_flash_attention_ascendc")
     with ExitStack() as stack:
-        calls = [
-            stack.enter_context(patch.object(module, name, wraps=getattr(module, name)))
-            for module, name in (
-                (indexer_backend.torch_npu, "npu_lightning_indexer"),
-                (sfa_backend, "_SFA"),
-                (indexer_backend.torch_npu, "npu_sparse_lightning_indexer_grad_kl_loss"),
-                (sfa_backend, "_SFA_GRAD"),
+        calls = {
+            label: stack.enter_context(patch.object(module, name, wraps=getattr(module, name)))
+            for label, module, name in (
+                ("indexer", indexer_backend.torch_npu, "npu_lightning_indexer"),
+                ("attention", sfa_backend, "_SFA"),
+                ("backward", sfa_backend, "_SFA_GRAD"),
             )
-        ]
+        }
+        if enable_kl:
+            native_kl = indexer_backend.torch_npu.npu_sparse_lightning_indexer_grad_kl_loss
+            calls["kl"] = stack.enter_context(
+                patch.object(indexer_backend.torch_npu, "npu_sparse_lightning_indexer_grad_kl_loss", wraps=native_kl)
+            )
         output = model(hidden, attention_mask=mask, cu_seqlens=boundaries)
-        assert [call.call_count for call in calls] == [1, 1, 1, 0]
-        assert calls[0].call_args.kwargs["layout_query"] == "TND"
-        assert calls[1].call_args.kwargs["layout_query"] == "TND"
-        assert calls[2].call_args.kwargs["layout"] == "TND"
-        (output[:, :valid_length].float().square().mean() + model.indexer_loss).backward(retain_graph=True)
-        assert calls[3].call_count == 1
-        assert calls[3].call_args.kwargs["layout"] == "TND"
+        assert calls["indexer"].call_count == calls["attention"].call_count == 1
+        assert calls["backward"].call_count == 0
+        assert calls["indexer"].call_args.kwargs["layout_query"] == "TND"
+        assert calls["attention"].call_args.kwargs["layout_query"] == "TND"
+        loss = output[:, :valid_length].float().square().mean()
+        if enable_kl:
+            assert model.indexer_loss is not None
+            assert calls["kl"].call_count == 1 and calls["kl"].call_args.kwargs["layout"] == "TND"
+            loss = loss + model.indexer_loss
+        else:
+            assert model.indexer_loss is None
+        loss.backward(retain_graph=True)
+        assert calls["backward"].call_count == 1
+        assert calls["backward"].call_args.kwargs["layout"] == "TND"
     model.zero_grad(set_to_none=True)
     hidden.grad = None
     packed_kl = model.indexer_loss
@@ -135,20 +147,35 @@ def test_native_dsa_packing_logits_kl_and_gradients(accelerator, lengths, query_
     start = 0
     for length in lengths:
         parts.append(separate(reference[:, start : start + length]))
-        losses.append(separate.indexer_loss * length)
+        if enable_kl:
+            losses.append(separate.indexer_loss * length)
+        else:
+            assert separate.indexer_loss is None
         start += length
-    expected_kl = sum(losses) / valid_length
+    expected_kl = sum(losses) / valid_length if enable_kl else None
     expected = torch.cat(parts, dim=1)
     assert_relative_close(output[:, :valid_length], expected, 0.025)
-    torch.testing.assert_close(packed_kl, expected_kl, rtol=0.05, atol=1e-5)
+    if enable_kl:
+        torch.testing.assert_close(packed_kl, expected_kl, rtol=0.05, atol=1e-5)
+    else:
+        assert packed_kl is expected_kl is None
     assert torch.count_nonzero(output[:, valid_length:]) == 0
     upstream = torch.randn_like(expected)
-    ((output[:, :valid_length].float() * upstream.float()).sum() + packed_kl).backward()
-    ((expected.float() * upstream.float()).sum() + expected_kl).backward()
+    loss = (output[:, :valid_length].float() * upstream.float()).sum()
+    expected_loss = (expected.float() * upstream.float()).sum()
+    if enable_kl:
+        loss = loss + packed_kl
+        expected_loss = expected_loss + expected_kl
+    loss.backward()
+    expected_loss.backward()
     assert_relative_close(hidden.grad[:, :valid_length], reference.grad[:, :valid_length], 0.05)
     assert torch.count_nonzero(hidden.grad[:, valid_length:]) == 0
     for name, parameter in model.named_parameters():
-        assert_relative_close(parameter.grad, dict(separate.named_parameters())[name].grad, 0.08)
+        expected_gradient = dict(separate.named_parameters())[name].grad
+        if not enable_kl and name.startswith("indexer."):
+            assert parameter.grad is expected_gradient is None, name
+        else:
+            assert_relative_close(parameter.grad, expected_gradient, 0.08)
     altered = hidden.detach().clone()
     altered[:, : lengths[0]] *= 10
     changed = model(altered, attention_mask=mask, cu_seqlens=boundaries)
@@ -165,6 +192,8 @@ def test_native_dsa_packing_logits_kl_and_gradients(accelerator, lengths, query_
 @pytest.mark.parametrize("deterministic", [False, True])
 def test_native_96_head_kl_matches_cpu_reference(accelerator, packed, deterministic):
     """PR14709 KL must match independent FP32 loss/gradients in both layouts."""
+    if "Ascend950" not in torch.accelerator.get_device_name(accelerator):
+        pytest.skip("Native Indexer KL requires Ascend950")
     from fsdp_turbo.ops.lightning_indexer import lightning_indexer_topk, lightning_indexer_kl_loss
     from fsdp_turbo.ops.lightning_indexer.lightning_indexer_eager import lightning_indexer_kl_loss_eager
     from fsdp_turbo.ops.sparse_flash_attention import sparse_flash_attention

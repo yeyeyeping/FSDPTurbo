@@ -120,20 +120,20 @@ def test_bool_additive_masks_empty_rows_and_gradient_isolation():
     expected = model(hidden, additive)
     torch.testing.assert_close(actual, expected)
     assert torch.isfinite(actual).all() and torch.count_nonzero(actual[0]) == 0
-    auxiliary = model.indexer_loss
+    assert model.indexer_loss is None
     main_gradients = torch.autograd.grad(
         actual.square().sum(), tuple(model.indexer.parameters()), allow_unused=True, retain_graph=True
     )
     assert all(value is None for value in main_gradients)
-    hidden_gradient = torch.autograd.grad(auxiliary, hidden, allow_unused=True, retain_graph=True)[0]
-    assert hidden_gradient is None
+    actual.square().sum().backward()
+    assert hidden.grad is not None and torch.isfinite(hidden.grad).all()
     empty = model(hidden, torch.zeros(2, 7))
-    assert torch.count_nonzero(empty) == 0 and model.indexer_loss.item() == 0
-    model.indexer_loss.backward()
-    assert all(torch.isfinite(parameter.grad).all() for parameter in model.indexer.parameters())
+    assert torch.count_nonzero(empty) == 0 and model.indexer_loss is None
+    empty.sum().backward()
+    assert all(parameter.grad is None for parameter in model.indexer.parameters())
 
 
-def test_sparse_causality_padding_and_indexer_gradients():
+def test_sparse_causality_padding_without_indexer_kl():
     torch.manual_seed(43)
     model = KimiDSAAttention(configuration(2), 0)
     hidden = torch.randn(1, 9, 32)
@@ -145,10 +145,11 @@ def test_sparse_causality_padding_and_indexer_gradients():
     first = model(hidden, mask)
     second = model(changed, mask)
     torch.testing.assert_close(first[:, :6], second[:, :6])
-    (second.square().mean() + model.indexer_loss).backward()
-    assert model.indexer.wq_b.weight.grad is not None
-    assert model.indexer.wq_b.weight.grad.abs().sum() > 0
-    assert torch.isfinite(model.indexer.wq_b.weight.grad).all()
+    assert model.indexer_loss is None
+    second.square().mean().backward()
+    assert all(parameter.grad is None for parameter in model.indexer.parameters())
+    assert model.o_proj.weight.grad.abs().sum() > 0
+    assert torch.isfinite(model.o_proj.weight.grad).all()
 
 
 def test_all_full_attention_layers_are_dsa():
@@ -163,7 +164,8 @@ def test_optional_gdn_does_not_disable_other_npu_operators():
     from fsdp_turbo.ops import registry
     from fsdp_turbo.ops.rms_norm.rms_norm_ascendc import rms_norm_ascendc
 
-    for operator in ("flash_attention", "chunk_kda", "grouped_matmul", "permute"):
+    assert callable(registry.get_op("chunk_kda"))
+    for operator in ("flash_attention", "grouped_matmul", "permute"):
         assert registry.get_op(operator, "npu").__module__.startswith("fsdp_turbo.ops.npu.")
     assert registry._BACKEND_REGISTRY["rms_norm"]["ascendc"]["npu"] is rms_norm_ascendc
     assert callable(registry.get_op("rms_norm"))
@@ -244,7 +246,7 @@ class KimiK31ProRegistrationTests(unittest.TestCase):
         legacy_model = type('LegacyKimiModel', (), {})
         config_registry = {'kimi_k3': legacy_config, 'kimi_linear': legacy_linear_config}
         model_registry = {legacy_config: legacy_model}
-        variant_config = type('KimiK31ProConfig', (), {'model_type': 'kimi_k31'})
+        variant_config = type('KimiK31ProConfig', (), {'model_type': 'kimi_k31_pro'})
         variant_model = type('KimiK31ProForConditionalGeneration', (), {})
         config_module = ModuleType(f'{package_name}.configuration_kimi_k31_pro')
         config_module.KimiK31ProConfig = variant_config
@@ -282,10 +284,10 @@ class KimiK31ProRegistrationTests(unittest.TestCase):
             package.register_kimi_k31_pro()
             package.register_kimi_k31_pro()
 
-        self.assertEqual(set(config_registry), {'kimi_k3', 'kimi_linear', 'kimi_k31'})
+        self.assertEqual(set(config_registry), {'kimi_k3', 'kimi_linear', 'kimi_k31_pro'})
         self.assertIs(config_registry['kimi_k3'], legacy_config)
         self.assertIs(config_registry['kimi_linear'], legacy_linear_config)
-        self.assertIs(config_registry['kimi_k31'], variant_config)
+        self.assertIs(config_registry['kimi_k31_pro'], variant_config)
         self.assertIs(model_registry[legacy_config], legacy_model)
         self.assertIs(model_registry[variant_config], variant_model)
 
@@ -367,14 +369,15 @@ class TestKimiK31ProNPU:
         mask = torch.ones(2, 17)
         mask[0, 14:] = 0
         expected = reference(hidden, mask)
-        expected_loss = expected.float().square().mean() + reference.indexer_loss
+        assert reference.indexer_loss is None
+        expected_loss = expected.float().square().mean()
         expected_loss.backward()
         outputs, gradients = [], []
         for _ in range(2):
             model.zero_grad(set_to_none=True)
             actual_hidden.grad = None
             output = model(actual_hidden, mask.to(actual_hidden.device))
-            loss = output.float().square().mean() + model.indexer_loss
+            loss = output.float().square().mean()
             loss.backward()
             outputs.append(output.detach().cpu())
             gradients.append(actual_hidden.grad.detach().cpu())
@@ -382,6 +385,9 @@ class TestKimiK31ProNPU:
         torch.testing.assert_close(gradients[0], hidden.grad, rtol=0.05, atol=0.003)
         assert torch.equal(outputs[0], outputs[1]) and torch.equal(gradients[0], gradients[1])
         for name, parameter in model.named_parameters():
+            if name.startswith("indexer."):
+                assert parameter.grad is None and dict(reference.named_parameters())[name].grad is None
+                continue
             torch.testing.assert_close(
                 parameter.grad.cpu(), dict(reference.named_parameters())[name].grad, rtol=0.05, atol=0.003
             )

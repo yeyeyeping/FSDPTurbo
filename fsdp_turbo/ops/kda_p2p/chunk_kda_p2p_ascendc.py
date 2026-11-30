@@ -26,7 +26,7 @@ import torch
 from fsdp_turbo.ops.registry import register_op
 
 if TYPE_CHECKING:
-    from fsdp_turbo.ops.kda_p2p import KdaStateContext
+    from .chunk_kda_p2p import KdaStateContext
 
 
 class _ChunkKdaP2P(torch.autograd.Function):
@@ -215,8 +215,8 @@ class _ChunkKdaP2P(torch.autograd.Function):
         )
 
 
-@register_op("chunk_kda_p2p", "npu")
-def chunk_kda_p2p_npu(
+@register_op("chunk_kda_p2p", "ascendc", devices=("npu",))
+def chunk_kda_p2p_ascendc(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
