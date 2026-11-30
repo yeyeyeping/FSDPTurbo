@@ -39,7 +39,7 @@ from .indexer import (
 )
 from .layers import apply_rotary_emb
 from .model_args import ModelArgs
-from .runtime import ContextParallelAttentionState, TNDDocumentState, _tnd_indexer_state
+from .runtime import ContextParallelAttentionState, TNDDocumentState
 
 
 @dataclass
@@ -62,7 +62,6 @@ class CPAttention(Attention):
     def __init__(self, layer_id: int, args: ModelArgs) -> None:
         super().__init__(layer_id, args)
         self.enable_long_sequence_chunking = args.enable_long_sequence_chunking
-        self.reuse_tnd_indexer_on_recompute = args.reuse_tnd_indexer_on_recompute
 
     def forward(
         self,
@@ -228,7 +227,7 @@ class CPAttention(Attention):
 
         indexer = self.indexer
         if indexer.use_fused_lightning_indexer:
-            indices, candidates = self._index_document(
+            indices, candidates = self._compute_fused_index_tiles(
                 projection, index_key_state[segment.doc_id], candidate_state.get(segment.doc_id)
             )
             if indexer.is_candidate_source:
@@ -262,22 +261,6 @@ class CPAttention(Attention):
         return compressed, indices
 
     @torch.no_grad()
-    def _index_document(self, projection, keys, candidates):
-        state = _tnd_indexer_state(self.cp_runtime) if self.reuse_tnd_indexer_on_recompute else {}
-        cache = state.get("cache")
-        position = state.get("position")
-        segment = projection.segment
-        key = (self.layer_id, segment.doc_id, segment.q_lo, segment.q_hi)
-        if position is not None:
-            if position >= len(cache) or cache[position][0] != key:
-                raise RuntimeError("TND indexer replay does not match the forward layer/document order.")
-            state["position"] += 1
-            return cache[position][1]
-        result = self._compute_fused_index_tiles(projection, keys, candidates)
-        if cache is not None:
-            cache.append((key, result))
-        return result
-
     def _compute_fused_index_tiles(self, projection, keys, candidates):
         indexer = self.indexer
         segment = projection.segment

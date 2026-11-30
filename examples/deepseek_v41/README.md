@@ -500,7 +500,3 @@ TND融合indexer需开启`model.use_fused_lightning_indexer: true`，并同时�
 ## TND长序列CP配置
 
 1M模型结构可参考`model_config/config_16P_A5_1mseq.json`。在选用的模型JSON中设置`enable_long_sequence_chunking: true`和`long_sequence_chunking_plan`，在本地训练YAML中设置`data.sfa_layout: TND`、`data.batch_size: 1`，并按实际卡数配置KV-AllGather CP、EP及专家FSDP。数据可使用含`documents`数组的packed JSONL，或通过`data.pack_online: true`从未打包记录生成，详见[在线打包](../../docs/zh/features/online_packing.md)。输出头chunk loss、融合indexer query分块、attention分块及整层recompute可以同时开启；recompute需要`flatten_inputs: true`、`early_stop: false`。fused compressor已支持多文档TND，可按设备和算子环境启用。
-
-融合indexer不可用时，可设置`use_fused_lightning_indexer: false`使用整段FP32索引计算；TND与BSND均不再支持非融合流式top-k。`max_dense_index_elements`、`index_key_tile`和`candidate_query_tile`已移除，旧配置须删除这些字段。attention分块、chunk loss和整层recompute仍可独立使用；indexer结果重放复用仅适用于TND融合路径。支持范围与缓存说明见[packed-TND上下文并行](../../docs/zh/features/context_parallel.md#deepseek-v41-packed-tnd上下文并行)。
-
-在模型JSON中设置`reuse_tnd_indexer_on_recompute: true`可复用TND融合indexer结果，默认关闭。缓存按batch、层和文档隔离；KV、attention及通信仍整层重算，BSND不受影响。

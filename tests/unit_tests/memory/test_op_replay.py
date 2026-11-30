@@ -32,7 +32,7 @@ class _StubCache:
         self.store = {}
         self._next = 0
 
-    def put(self, tensor):
+    def put(self, tensor, quantizer=None):
         handle = f"h{self._next}"
         self._next += 1
         self.store[handle] = tensor

@@ -40,7 +40,6 @@ from fsdp_turbo.ops.sparse_indexer_loss import collect_indexer_gradients
 
 from . import model as reference_model
 from .engram.host_offload_engram import HostOffloadEngram
-from .runtime import _TNDIndexerReplay
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
@@ -77,17 +76,6 @@ def _shared_attn_replay_isolation(module):
         return nullcontext()
     runtime = reference_model.shared_attn
     return runtime.replay_window(runtime.snapshot())
-
-
-@register_replay_context
-def _tnd_indexer_replay_context(module):
-    """Optionally reuse indexer results while replaying a TND layer."""
-    if module is not None:
-        for child in module.modules():
-            runtime = getattr(child, "cp_runtime", None)
-            if runtime is not None and getattr(child, "reuse_tnd_indexer_on_recompute", False):
-                return _TNDIndexerReplay(runtime)
-    return nullcontext()
 
 
 @dataclass

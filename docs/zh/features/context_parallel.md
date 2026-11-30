@@ -170,7 +170,6 @@ DeepSeek-V4.1的KV AllGather CP将序列切成连续等长分片，Q保持本地
 | 配置 | 作用 |
 |---|---|
 | `enable_long_sequence_chunking`、`long_sequence_chunking_plan` | `enable_long_sequence_chunking`默认为`false`，控制attention、共享专家和mHC分块。`attention_query_tile`控制本卡Q投影、注意力和输出投影的分块重算，`shared_expert_chunk_size`控制共享专家，`mhc_pre_sequence_tile_size`控制融合mHC premix。三项均可设为`0`单独关闭。索引器分块仅支持TND融合路径，需同时设置`enable_long_sequence_chunking: true`和`long_sequence_chunking_plan.index_query_tile > 0`才启用；BSND融合路径由算子内部处理，非融合索引器保留整段计算。 |
-| `reuse_tnd_indexer_on_recompute` | DSV41模型开关，默认`false`。仅TND重计算可复用原forward的indexer选择结果；关闭时重新计算indexer，BSND不受影响。可在模型JSON顶层设置，Training也支持在YAML的`model`段覆盖。 |
 | `memory.chunk_loss`、`memory.chunk_loss_size` | 按本卡token分块计算词表投影和交叉熵。先在完整序列上移位标签，再切给各rank，保留跨卡的下一个token目标，按全局有效目标数归一化。 |
 
 Turbo示例从`model.config_path`指向的模型JSON读取长序列分块参数，FSDPTraining则可在YAML的`model`段配置。做整层重计算时，在`recompute_plan`中指定`model.layers.{*}`或具体层，设置`flatten_inputs: true`、`early_stop: false`，以便重放跨层KV和CP/EP通信。[分块参数定义](../../../fsdp_turbo/models/deepseek/deepseek_v41/model_args.py)
@@ -290,11 +289,3 @@ memory:
 ```
 
 packed-TND的runtime由 `tnd.py` 统一装配：CP阶段调用 `install_tnd_context_parallel(model, group, cp_plan)`，把runtime挂到模型后返回同一个模型；trainer只需调用 `split_tnd_batch(model, batch)` 取本rank的切分，非packed-TND批次返回`None`。runtime的查找、布局判断和分段逻辑都留在`tnd.py`，trainer不感知模型包装层级。
-
-### TND indexer结果缓存
-
-模型参数`reuse_tnd_indexer_on_recompute`默认为`false`，只接受布尔值。启用后，packed-TND的fused indexer在原始前向保存top-k索引和候选块，Block重计算按层号、文档号和查询区间复用这些无梯度结果，省去反向中的indexer查询投影和索引选择。压缩KV的梯度连接仍由显式跨层状态保留。缓存以额外的索引显存换取重计算时间；eager indexer和BSND路径不使用该缓存。
-
-Turbo示例沿用模型参数加载入口：在`model.config_path`指向的模型JSON中加入`"reuse_tnd_indexer_on_recompute": true`，或在Python中传入`ModelArgs(reuse_tnd_indexer_on_recompute=True)`。同时开启训练YAML中的`model.use_fused_lightning_indexer: true`和上文的Block重计算配置。该开关属于模型参数，不是`FSDPTurboConfig`字段；未开启重计算时不保存索引结果。
-
-缓存按批次管理，`TNDRuntime.start_batch`创建新缓存状态；同一计算图的重复backward会从各自Block的起点重新读取。重放顺序不匹配时报错，重放正常结束或异常退出时均清除游标。使用非嵌套Block checkpoint，并在开始下一批次前完成当前批次的backward。可与`memory.chunk_loss`同时使用。

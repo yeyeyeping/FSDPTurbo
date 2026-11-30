@@ -103,8 +103,6 @@ class ModelArgs:
     index_n_heads: int = 16
     index_head_dim: int = 64
     index_topk: int = 64
-    # Keep TND indexer selections for checkpoint replay instead of recomputing them.
-    reuse_tnd_indexer_on_recompute: bool = False
     # Dispatch attention to CANN SparseFlashMla/SparseFlashMlaGrad on NPU.
     # Enable the fused indexer on Ascend950DT. The 910B/910C/910_93
     # candidate implementation is reserved for future development.
@@ -172,8 +170,6 @@ class ModelArgs:
             self.ops["partial_rope"] = "eager"
         if not isinstance(self.enable_long_sequence_chunking, bool):
             raise ValueError("enable_long_sequence_chunking must be a boolean")
-        if not isinstance(self.reuse_tnd_indexer_on_recompute, bool):
-            raise ValueError("reuse_tnd_indexer_on_recompute must be a boolean")
         plan = self.long_sequence_chunking_plan
         if isinstance(plan, dict):
             self.long_sequence_chunking_plan = LongSequenceChunkingPlan(**plan)

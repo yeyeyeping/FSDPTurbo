@@ -16,10 +16,8 @@ from fsdp_turbo.models.deepseek.deepseek_v41.attention import Attention
 from fsdp_turbo.models.deepseek.deepseek_v41.cp_attention import CPAttention
 from fsdp_turbo.models.deepseek.deepseek_v41.layers import Block, apply_rotary_emb, make_identity_pre_mix
 from fsdp_turbo.models.deepseek.deepseek_v41.model_args import ModelArgs, LongSequenceChunkingPlan
-from fsdp_turbo.models.deepseek.deepseek_v41.runtime import (
-    ContextParallelAttentionState,
-    _tnd_indexer_state,
-)
+from fsdp_turbo.models.deepseek.deepseek_v41.runtime import ContextParallelAttentionState
+from fsdp_turbo.ops.lightning_indexer import lightning_indexer as indexer_ops
 
 
 def _reference_tnd_attention(query, key_value, sinks, positions, scale, **kwargs):
@@ -254,8 +252,8 @@ def test_unaligned_raw_halo_matches_full_prefix_loss_and_gradients(monkeypatch, 
 @pytest.mark.parametrize(
     "options,expected",
     [
-        ({}, 0),
-        ({"long_sequence_chunking_plan": {}}, 0),
+        ({}, 256),
+        ({"long_sequence_chunking_plan": {}}, 256),
         ({"long_sequence_chunking_plan": {"index_query_tile": 0}}, 0),
         ({"long_sequence_chunking_plan": {"index_query_tile": 4}}, 4),
     ],
@@ -293,11 +291,11 @@ def test_fused_index_tiles_keep_local_queries_and_candidates(monkeypatch, chunki
 
     monkeypatch.setattr(cp_attention, "fused_lightning_indexer", traced)
     indexer.chunking_plan = LongSequenceChunkingPlan(index_query_tile=0)
-    full, full_candidates = attention._index_document(projection, keys, None)
+    full, full_candidates = attention._compute_fused_index_tiles(projection, keys, None)
     assert calls == [(20, 10, None)]
     calls.clear()
     indexer.chunking_plan = LongSequenceChunkingPlan(index_query_tile=4)
-    tiled, candidates = attention._index_document(projection, keys, None)
+    tiled, candidates = attention._compute_fused_index_tiles(projection, keys, None)
     assert calls == ([(4, 7, 10), (4, 9, 14), (2, 10, 18)] if chunking_enabled else [(20, 10, None)])
     torch.testing.assert_close(tiled, full)
 
@@ -307,9 +305,9 @@ def test_fused_index_tiles_keep_local_queries_and_candidates(monkeypatch, chunki
     indexer.is_candidate_source = False
     indexer.uses_candidates = True
     indexer.chunking_plan = LongSequenceChunkingPlan(index_query_tile=0)
-    full, _ = attention._index_document(projection, keys, full_candidates)
+    full, _ = attention._compute_fused_index_tiles(projection, keys, full_candidates)
     indexer.chunking_plan = LongSequenceChunkingPlan(index_query_tile=4)
-    tiled, _ = attention._index_document(projection, keys, candidates)
+    tiled, _ = attention._compute_fused_index_tiles(projection, keys, candidates)
     torch.testing.assert_close(tiled, full)
 
 
@@ -334,119 +332,9 @@ def test_nonstream_fused_indexer_keeps_unaligned_local_tail(monkeypatch):
         return fused_lightning_indexer_cpu(query, key, weights, **kwargs)
 
     monkeypatch.setattr(cp_attention, "fused_lightning_indexer", traced)
-    indices, _ = attention._index_document(projection, keys, None)
+    indices, _ = attention._compute_fused_index_tiles(projection, keys, None)
     assert calls == [21]
     assert indices.shape[:2] == (1, 11)
-
-
-@pytest.mark.parametrize("streaming", [False, True])
-@pytest.mark.parametrize("chunk_loss", [False, True])
-@pytest.mark.parametrize("same_geometry", [False, True])
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-@pytest.mark.parametrize("reuse", [False, True])
-def test_indexer_replay_preserves_loss_gradients_and_isolation(
-    monkeypatch, streaming, chunk_loss, same_geometry, dtype, reuse
-):
-    from fsdp_turbo.models.deepseek.deepseek_v41 import cp_attention
-    from fsdp_turbo.models.deepseek.deepseek_v41.adapter import build_deepseek_v41_model
-
-    monkeypatch.setattr(torch.accelerator, "current_accelerator", lambda *args: torch.device("cpu"))
-    torch.manual_seed(29)
-    rt = runtime(monkeypatch, [0, 6, 20])
-    monkeypatch.setattr(torch.distributed, "all_reduce", lambda *args, **kwargs: None)
-    args = model_args()
-    args.vocab_size = 16
-    args.reuse_tnd_indexer_on_recompute = reuse
-    args.compress_ratios = (0, 2, 1, 1)
-    args.kv_source_layers = (1, 2)
-    args.index_source_layers = (1, 2, 3)
-    args.index_n_heads = 32
-    args.index_head_dim = 128
-    args.candidate_source_layer = 2
-    args.candidate_topk_blocks = 2048
-    args.candidate_block_size = 8
-    args.enable_long_sequence_chunking = True
-    args.long_sequence_chunking_plan = LongSequenceChunkingPlan(
-        index_query_tile=4 if streaming else 0, attention_query_tile=3
-    )
-    reference = build_deepseek_v41_model(
-        model_args=args,
-        context_parallel=True,
-        use_fused_lightning_indexer=True,
-        chunk_loss=chunk_loss,
-        chunk_loss_size=3,
-    )
-    reference = reference.float() if dtype == torch.float32 else reference.bfloat16()
-    initialize_deepseek_v41_model(reference)
-    reference.set_tnd_context_parallel(rt)
-    replayed = deepcopy(reference, {id(rt): rt})
-    recompute_modules(
-        replayed, RecomputePlanConfig(apply_modules=["model.layers.{*}"], flatten_inputs=True, early_stop=False)
-    )
-    calls = []
-    operation_name = "fused_lightning_indexer"
-    indexer = getattr(cp_attention, operation_name)
-
-    def traced(*inputs, **kwargs):
-        calls.append(kwargs.get("candidate_block_indices") is not None)
-        return indexer(*inputs, **kwargs)
-
-    monkeypatch.setattr(cp_attention, operation_name, traced)
-    boundaries = ([0, 6, 20], [0, 6, 20] if same_geometry else [0, 10, 20])
-    batches = []
-    for ends in boundaries:
-        tokens = torch.randint(args.vocab_size, (1, 20))
-        labels = tokens.clone()
-        labels[:, 3] = -100
-        batches.append(
-            {"input_ids": tokens, "labels": labels, "actual_seq_len": torch.tensor(ends[1:]), "sfa_layout": "TND"}
-        )
-    expected = []
-    for ends, batch in zip(boundaries, batches):
-        rt.start_batch(ends)
-        loss = reference(**batch).loss
-        gradients = torch.autograd.grad(loss, tuple(reference.parameters()), allow_unused=True)
-        expected.append((loss.detach(), gradients))
-        assert _tnd_indexer_state(rt).get("cache") is None
-    assert any(calls) and not all(calls)
-    expected_calls = len(calls)
-    calls.clear()
-    caches = []
-    replay_forward_calls = 0
-    for index, (ends, batch) in enumerate(zip(boundaries, batches)):
-        rt.start_batch(ends)
-        calls_before_forward = len(calls)
-        loss = replayed(**batch).loss
-        forward_calls = len(calls) - calls_before_forward
-        replay_forward_calls += forward_calls
-        torch.testing.assert_close(loss, expected[index][0], atol=0, rtol=0)
-        cache = _tnd_indexer_state(rt).get("cache")
-        caches.append(cache)
-        if reuse:
-            assert len(cache) == 6
-            assert {key[:2] for key, _ in cache} == {(layer, doc) for layer in (1, 2, 3) for doc in (0, 1)}
-            for _, (indices, candidates) in cache:
-                assert not indices.requires_grad and indices.grad_fn is None
-                if candidates is not None:
-                    assert all(value is None or not value.requires_grad for value in candidates)
-        else:
-            assert cache is None
-        live_plan, live_state = rt.plan, rt.shared
-        for retain in (True, False):
-            calls_before_backward = len(calls)
-            actual = torch.autograd.grad(loss, tuple(replayed.parameters()), allow_unused=True, retain_graph=retain)
-            for (name, _), got, want in zip(replayed.named_parameters(), actual, expected[index][1]):
-                if want is None:
-                    assert got is None, name
-                else:
-                    torch.testing.assert_close(got, want, atol=0, rtol=0, msg=name)
-            assert rt.plan is live_plan and rt.shared is live_state
-            assert _tnd_indexer_state(rt).get("cache") is cache
-            assert _tnd_indexer_state(rt).get("position") is None
-            assert len(calls) == calls_before_backward + (0 if reuse else forward_calls)
-    if reuse:
-        assert caches[0] is not caches[1]
-    assert replay_forward_calls == expected_calls
 
 
 @pytest.mark.parametrize("tile", [0, 3])
@@ -464,7 +352,7 @@ def test_packed_documents_match_independent_bsnd_attention(monkeypatch, tile, st
     def reject_fused_tiles(*args, **kwargs):
         pytest.fail("Non-fused TND must use dense selection regardless of index_query_tile")
 
-    monkeypatch.setattr(packed, "_index_document", reject_fused_tiles)
+    monkeypatch.setattr(packed, "_compute_fused_index_tiles", reject_fused_tiles)
     independent = [Attention(0, model_args()).float() for _ in range(2)]
     for model in independent:
         model.load_state_dict(packed.state_dict())
@@ -488,7 +376,7 @@ def test_packed_documents_match_independent_bsnd_attention(monkeypatch, tile, st
             torch.testing.assert_close(got, first + second, atol=2e-6, rtol=2e-5)
 
 
-def _distributed_worker(rank, store, exchange_style, ratio, fused, streaming, reuse):
+def _distributed_worker(rank, store, exchange_style, ratio, fused, streaming):
     from datetime import timedelta
     from unittest.mock import patch
     import torch.distributed as dist
@@ -558,20 +446,22 @@ def _distributed_worker(rank, store, exchange_style, ratio, fused, streaming, re
             patch.object(cp_attention, "indexed_sparse_attention", _reference_tnd_attention),
             patch.object(torch.accelerator, "current_accelerator", lambda *args: torch.device("cpu")),
             patch.object(
-                cp_attention,
-                "fused_lightning_indexer",
-                wraps=cp_attention.fused_lightning_indexer,
+                indexer_ops,
+                "dispatch_op",
+                wraps=indexer_ops.dispatch_op,
             ) as indexer,
         ):
             args = model_args()
             args.max_seq_len = 64
-            args.reuse_tnd_indexer_on_recompute = reuse
             args.compress_ratios = (0, ratio, 1, 1)
             args.kv_source_layers = (1, 2)
             args.index_source_layers = (1, 2, 3)
             args.candidate_source_layer = 2
             args.candidate_topk_blocks = 2
             args.candidate_block_size = 2
+            if fused:
+                args.index_n_heads = 32
+                args.index_head_dim = 128
             reference = Blocks(args, rt)
             if fused:
                 # The eager fused-op backend accepts small test dimensions.
@@ -609,13 +499,10 @@ def _distributed_worker(rank, store, exchange_style, ratio, fused, streaming, re
                     sum(out.square().sum() for out in outputs), (hidden, *model.parameters()), allow_unused=True
                 )
                 assert rt.plan.cu_ends == tuple(ends)
-                if model is replayed and not reuse and fused:
+                if model is replayed and fused:
                     assert indexer.call_count > calls_after_forward
                 else:
                     assert indexer.call_count == calls_after_forward
-                assert _tnd_indexer_state(rt).get("position") is None
-                if not reuse:
-                    assert _tnd_indexer_state(rt).get("cache") is None
                 results.append((outputs, grads))
                 for actual_output, expected_output in zip(outputs, full_outputs):
                     torch.testing.assert_close(actual_output, expected_output[:, keep], atol=3e-5, rtol=3e-4)
@@ -643,11 +530,10 @@ def _distributed_worker(rank, store, exchange_style, ratio, fused, streaming, re
 @pytest.mark.parametrize("exchange_style", ["halo_prefix", "full_prefix"])
 @pytest.mark.parametrize("ratio", [2, 4])
 @pytest.mark.parametrize("fused,streaming", [(False, False), (False, True), (True, True)])
-@pytest.mark.parametrize("reuse", [False, True])
-def test_two_rank_tnd_recompute(tmp_path, exchange_style, ratio, fused, streaming, reuse):
+def test_two_rank_tnd_recompute(tmp_path, exchange_style, ratio, fused, streaming):
     torch.multiprocessing.spawn(
         _distributed_worker,
-        args=((tmp_path / "tnd_store").as_uri(), exchange_style, ratio, fused, streaming, reuse),
+        args=((tmp_path / "tnd_store").as_uri(), exchange_style, ratio, fused, streaming),
         nprocs=2,
         join=True,
     )
@@ -724,7 +610,15 @@ def test_kernel_and_backward_receive_normalized_cp_lengths(monkeypatch, ratio):
 
 @pytest.mark.parametrize("start,length,ratio", [(0, 4, 2), (10, 4, 2), (18, 2, 2), (9, 3, 1)])
 def test_indexer_metadata_right_aligns_local_queries(start, length, ratio):
-    from fsdp_turbo.ops.npu.lightning_indexer import _sequence_metadata
+    import importlib.util
+    from pathlib import Path
+
+    # Load the CPU metadata helper without importing unrelated NPU-only backends.
+    path = Path(indexer_ops.__file__).parents[1] / "npu" / "lightning_indexer.py"
+    spec = importlib.util.spec_from_file_location("_indexer_metadata_reference", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    _sequence_metadata = module._sequence_metadata
 
     query = torch.empty(1, length, 32, 128)
     cu_q, used_q, used_k, residual = _sequence_metadata(query, (start + length) // ratio, ratio, None, start)
