@@ -86,6 +86,110 @@ class ModelConfig:
 
 
 @dataclass
+class MuonOptimizerConfig:
+    """``optimizer.optimizers.<name>`` with ``type: Muon``; fields mirror ``Muon.__init__``.
+
+    ``lr`` / ``weight_decay`` left as ``None`` inherit ``optimizer.lr`` /
+    ``optimizer.weight_decay``.
+    """
+
+    type: str = "Muon"
+    lr: Optional[float] = None
+    weight_decay: Optional[float] = None
+    # Scales the update RMS to match AdamW, so the same lr and decay apply.
+    matched_adamw_rms: float = 0.2
+    # Momentum B = momentum * B + g; Nesterov feeds g + momentum * B to Newton-Schulz.
+    momentum: float = 0.95
+    nesterov: bool = True
+    # Newton-Schulz iterations.
+    ns_steps: int = 5
+    # DeepSeek-V4 coefficients after step 8; needs ns_steps > 8 to take effect.
+    hybrid_ns: bool = False
+    # Equivalent Newton-Schulz on the short-side Gram for matrices with aspect > 1.5.
+    gram_ns: bool = True
+    # Gram NS rebuilds the Gram from the current matrix every this many iterations.
+    gram_ns_reset_steps: int = 2
+    # Owner-exchange transport: "p2p" (batch_isend_irecv) or "alltoall".
+    comm: str = "p2p"
+    # Keep momentum in pinned CPU memory and stream it per wave.
+    swap: bool = False
+    # Fraction of observed memory headroom the dynamic wave budget may use.
+    mem_fraction_static: float = 0.8
+    # Cap on bytes one owner assembles in a communicating wave.
+    p2p_wave_bytes: int = 1 << 30
+    # Per-owner bytes of a wave without communication; None uses the headroom.
+    local_wave_peak_bytes: Optional[int] = None
+    # HSDP: one broadcast batch, and the in-flight cap (None = hsdp_bc_bytes).
+    hsdp_bc_bytes: int = 512 << 20
+    hsdp_bc_inflight_bytes: Optional[int] = None
+    # HSDP: split Newton-Schulz across replicas and broadcast results.
+    enable_hsdp: bool = True
+    # HSDP: number of replica groups to split into; None uses every replica.
+    hsdp_replica_count: Optional[int] = None
+    # Parameter-name patterns Muon must not take (they go to the default optimizer).
+    ignore_params: List[str] = field(default_factory=list)
+    # Per-Head QKV layout; None reads the model config.
+    num_attention_heads: Optional[int] = None
+    num_key_value_heads: Optional[int] = None
+    head_dim: Optional[int] = None
+    hidden_size: Optional[int] = None
+
+
+@dataclass
+class AdamWOptimizerConfig:
+    """``optimizer.optimizers.<name>`` with ``type: AdamW``; fields mirror ``AdamW.__init__``.
+
+    ``lr`` / ``weight_decay`` left as ``None`` inherit ``optimizer.lr`` /
+    ``optimizer.weight_decay``.
+    """
+
+    type: str = "AdamW"
+    lr: Optional[float] = None
+    weight_decay: Optional[float] = None
+    betas: tuple = (0.9, 0.999)
+    eps: float = 1e-8
+    # Keep exp_avg / exp_avg_sq in pinned CPU memory and stream them in batches.
+    swap: bool = False
+    # Bytes of moments copied to the device per swap batch.
+    swap_batch_bytes: int = 64 << 20
+    mem_fraction_static: float = 0.8
+    # torch.optim.AdamW options for the resident step.
+    amsgrad: bool = False
+    maximize: bool = False
+    foreach: Optional[bool] = None
+    capturable: bool = False
+    differentiable: bool = False
+    fused: Optional[bool] = None
+
+    def __post_init__(self) -> None:
+        self.betas = tuple(float(beta) for beta in self.betas)
+
+
+_BUILTIN_OPTIMIZER_CONFIGS = {"muon": MuonOptimizerConfig, "adamw": AdamWOptimizerConfig}
+
+
+def _builtin_optimizer_config(name: str, entry):
+    """Turn a built-in ``optimizers`` entry into its dataclass; other entries stay as given.
+
+    Unknown keys are an error that lists the valid ones; YAML strings follow
+    the field types.
+    """
+    if not isinstance(entry, dict):
+        return entry
+    cls = _BUILTIN_OPTIMIZER_CONFIGS.get(str(entry.get("type", "")).strip().lower())
+    if cls is None:
+        return entry
+    field_types = {item.name: item.type for item in fields(cls)}
+    unknown = sorted(set(entry) - set(field_types))
+    if unknown:
+        raise ValueError(
+            f"optimizer.optimizers.{name}: unknown option(s) {unknown} for type {entry['type']!r}; "
+            f"valid options: {sorted(field_types)}"
+        )
+    return cls(**{key: _coerce_value(value, field_types[key]) for key, value in entry.items()})
+
+
+@dataclass
 class OptimizerConfig:
     optimizer_type: str = "AdamW"
     weight_decay: float = 0.01
@@ -129,6 +233,15 @@ class OptimizerConfig:
     # Swap optimizer (AdamWSwap) only: number of ordered sub-batches the backward
     # prefetch is split into. Default 8.
     swap_prefetch_batches: Optional[int] = None
+    # Named optimizers; when set this replaces optimizer_type. ``type: Muon`` and
+    # ``type: AdamW`` load as MuonOptimizerConfig / AdamWOptimizerConfig. Any
+    # other type stays a dict passed to its constructor unchanged. lr /
+    # weight_decay above are the defaults for entries that leave them unset.
+    optimizers: Dict[str, Union[MuonOptimizerConfig, AdamWOptimizerConfig, Dict[str, Any]]] = field(
+        default_factory=dict
+    )
+    # Explicit parameter ownership: [{optimizer, names, patterns}, ...].
+    routes: List[Dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -608,6 +721,7 @@ class FSDPTurboConfig:
         self.validate_model_config()
         self.validate_indexer_loss_config()
         self.validate_data_config()
+        self.validate_optimizer_config()
         self.validate_tp_config()
         self.validate_swap_config()
         self.validate_recompute_config()
@@ -626,9 +740,8 @@ class FSDPTurboConfig:
         self.validate_vp_config()
         self.validate_memory_snapshot_config()
         self.validate_profile_config()
-        self.validate_optimizer_config()
 
-    def validate_optimizer_config(self):
+    def _validate_swap_optimizer_config(self) -> None:
         """Validate swap-optimizer (AdamWSwap) specific fields."""
         chunk_numel = self.optimizer.swap_chunk_numel
         if isinstance(chunk_numel, bool) or (
@@ -774,6 +887,30 @@ class FSDPTurboConfig:
                 raise ValueError("data.image_column must be a non-empty string for multimodal data.")
             if not isinstance(self.data.conversation_column, str) or not self.data.conversation_column:
                 raise ValueError("data.conversation_column must be a non-empty string for multimodal data.")
+
+    def validate_optimizer_config(self) -> None:
+        """Validate optimizer options; ``optimizers`` entries are checked against constructor signatures."""
+        if isinstance(self.optimizer, dict):
+            self.optimizer = _dict_to_dataclass(OptimizerConfig, self.optimizer)
+        FSDPTurboConfig._validate_swap_optimizer_config(self)
+        optimizer = self.optimizer
+        if not optimizer.optimizers:
+            if optimizer.routes:
+                raise ValueError("optimizer.routes requires optimizer.optimizers.")
+            return
+        if optimizer.optimizer_type != "AdamW":
+            raise ValueError("optimizer.optimizers replaces optimizer.optimizer_type; remove optimizer_type.")
+        from fsdp_turbo.training.factories.optimizer_factory import normalize_optimizer_config
+
+        if not isinstance(optimizer.optimizers, dict):
+            raise ValueError("optimizer.optimizers must be a mapping of name to options")
+        typed = {name: _builtin_optimizer_config(name, entry) for name, entry in optimizer.optimizers.items()}
+        normalized, optimizer.routes = normalize_optimizer_config(typed, optimizer.routes, {})
+        # Built-in entries stay typed; other entries keep their coerced dicts.
+        optimizer.optimizers = {
+            name: entry if isinstance(entry, (MuonOptimizerConfig, AdamWOptimizerConfig)) else normalized[name]
+            for name, entry in typed.items()
+        }
 
     def validate_fsdp_config(self) -> None:
         """Initialize the FSDP plan and validate its prefetch pattern order.

@@ -12,8 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Portable optimizer implementations."""
+"""Portable optimizer implementations without registration side effects."""
 
-from .muon import MuonAdamW
+from .adamw import AdamW
+from .multi_optimizer import MultiOptimizer
+from .muon import Muon
 
-__all__ = ["MuonAdamW"]
+__all__ = ["AdamW", "Muon", "MultiOptimizer"]

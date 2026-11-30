@@ -14,6 +14,7 @@
 
 import logging
 import os
+from contextlib import nullcontext
 from datetime import datetime
 
 # DCP is an optional dependency, so its imports and Stateful implementation are
@@ -47,6 +48,14 @@ except ImportError:
 # {"app": {"optim": {"state": {<param fqn>: {...}}}}}. Keep in sync with the
 # literals used in ``_save_dcp``/``_load_dcp`` and ``_AppState.state_dict``.
 _OPTIM_STATE_KEY_PREFIX = "app.optim.state."
+
+
+def _validate_optimizer_routing(saved_manifest, optimizer):
+    if saved_manifest != getattr(optimizer, "routing_manifest", None):
+        raise ValueError(
+            "Checkpoint optimizer routing manifest differs from the current optimizer "
+            "(or is missing on one side). Use load_optim=False to reset optimizer state."
+        )
 
 
 def dataset_fingerprint(data_cfg) -> str:
@@ -95,6 +104,8 @@ if _HAS_DCP:
             self.strict = strict
             self.consumed_samples = consumed_samples
             self.online_pack_fingerprint = None
+            self.dataset_fingerprint = ""
+            self.dataloader_state_dict = None
 
         def state_dict(self):
             result = {}
@@ -108,10 +119,20 @@ if _HAS_DCP:
                     custom_state_dict = getattr(self.optimizer, "dcp_state_dict", None)
                     if callable(custom_state_dict):
                         result.update(custom_state_dict(self.model))
+                    elif getattr(self.optimizer, "_is_multi_optimizer", False):
+                        # MultiOptimizer already emits a merged flattened optimizer
+                        # state. Passing it back through get_state_dict would make DCP
+                        # interpret that flattened mapping as a regular optimizer dict.
+                        result["model"] = get_model_state_dict(self.model)
+                        result["optim"] = self.optimizer.state_dict()
                     else:
                         model_sd, optim_sd = get_state_dict(self.model, self.optimizer)
                         result["model"] = model_sd
                         result["optim"] = optim_sd
+
+            routing_manifest = getattr(self.optimizer, "routing_manifest", None)
+            if routing_manifest is not None:
+                result["optimizer_routing"] = routing_manifest
 
             # Scheduler (plain state dict).
             if self.scheduler is not None:
@@ -138,6 +159,8 @@ if _HAS_DCP:
             return result
 
         def load_state_dict(self, state_dict):
+            if self.optimizer is not None:
+                _validate_optimizer_routing(state_dict.get("optimizer_routing"), self.optimizer)
             # Model + optimizer via set_state_dict (applies in-place,
             # correctly handling FSDP sharded parameters).
             if self.model is not None:
@@ -155,6 +178,13 @@ if _HAS_DCP:
                             self.model,
                             strict=self.strict,
                         )
+                    elif getattr(self.optimizer, "_is_multi_optimizer", False):
+                        set_model_state_dict(
+                            self.model,
+                            model_state_dict=state_dict.get("model", {}),
+                            options=StateDictOptions(strict=self.strict),
+                        )
+                        self.optimizer.load_state_dict(state_dict.get("optim", {}))
                     else:
                         set_state_dict(
                             self.model,
@@ -312,7 +342,9 @@ class Checkpointer:
                 consumed_samples=consumed_samples,
             )
         }
-        dcp.save(state_dict, checkpoint_id=ckpt_dir)
+        materialize = getattr(optim_to_save, "materialized_optimizer_state", None)
+        with materialize() if callable(materialize) else nullcontext():
+            dcp.save(state_dict, checkpoint_id=ckpt_dir)
         print_rank(logger.info, f"DCP checkpoint saved to {ckpt_dir}")
 
     def _save_torch(
@@ -344,6 +376,9 @@ class Checkpointer:
             state["model_state_dict"] = model.state_dict()
         if optimizer is not None and self.save_optim:
             state["optimizer_state_dict"] = optimizer.state_dict()
+            routing_manifest = getattr(optimizer, "routing_manifest", None)
+            if routing_manifest is not None:
+                state["optimizer_routing"] = routing_manifest
         if scheduler is not None:
             state["scheduler_state_dict"] = scheduler.state_dict()
 
@@ -397,6 +432,16 @@ class Checkpointer:
     def _load_dcp(self, checkpoint_path, model, optimizer, scheduler, strict: bool = True):
         """Load using ``torch.distributed.checkpoint`` (all ranks)."""
         optim_to_load = optimizer if self.load_optim else None
+        if optim_to_load is not None:
+            # DCP writes into live tensors before Stateful.load_state_dict, so
+            # reject incompatible routes before even materializing state.
+            reader = dcp.FileSystemReader(checkpoint_path)
+            saved_manifest = None
+            if "app.optimizer_routing" in reader.read_metadata().state_dict_metadata:
+                routing_state = {"app": {"optimizer_routing": ""}}
+                dcp.load(routing_state, storage_reader=reader)
+                saved_manifest = routing_state["app"]["optimizer_routing"]
+            _validate_optimizer_routing(saved_manifest, optim_to_load)
         app = _AppState(model, optim_to_load, scheduler, strict=strict)
         state_dict = {"app": app}
         if strict:
@@ -409,7 +454,9 @@ class Checkpointer:
             # partial/different-architecture checkpoints can be loaded, as
             # documented for ``strict=False``.
             planner = DefaultLoadPlanner(allow_partial_load=True)
-        dcp.load(state_dict, checkpoint_id=checkpoint_path, planner=planner)
+        materialize = getattr(optim_to_load, "materialized_optimizer_state", None)
+        with materialize() if callable(materialize) else nullcontext():
+            dcp.load(state_dict, checkpoint_id=checkpoint_path, planner=planner)
 
         print_rank(logger.info, f"DCP checkpoint loaded from {checkpoint_path}")
         return {
@@ -421,10 +468,13 @@ class Checkpointer:
         }
 
     def _load_torch(self, checkpoint_path, model, optimizer, scheduler, strict: bool = True):
-        """Fallback load using ``torch.load`` (rank 0 only)."""
+        """Load a trusted, framework-produced checkpoint (rank 0 only)."""
         if callable(getattr(optimizer, "load_dcp_state_dict", None)):
             raise RuntimeError(f"{type(optimizer).__name__} checkpoint restore requires torch.distributed.checkpoint.")
         state = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+
+        if self.load_optim and optimizer is not None:
+            _validate_optimizer_routing(state.get("optimizer_routing"), optimizer)
 
         if model is not None and "model_state_dict" in state:
             model.load_state_dict(state["model_state_dict"], strict=strict)

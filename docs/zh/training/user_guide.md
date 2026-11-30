@@ -45,6 +45,28 @@ trainer.setup()
 trainer.train()
 ```
 
+## 优化器配置
+
+公共学习率、权重衰减和训练控制项位于`optimizer`。需要组合多个优化器（例如Muon加AdamW）时，在`optimizer.optimizers`下按名字列出，每个条目的`type`选择实现，其余键作为构造函数参数；`lr`、`weight_decay`是条目未设置时的默认值。`type: Muon`、`type: AdamW`的全部可配字段及默认值见`fsdp_turbo/fsdp_turbo_config.py`中的`MuonOptimizerConfig`、`AdamWOptimizerConfig`，写错字段名会在加载配置时报错。例如开启两者的状态交换：
+
+```yaml
+optimizer:
+  lr: 1.0e-4
+  weight_decay: 0.01
+  optimizers:
+    muon:
+      type: Muon
+      momentum: 0.95
+      ns_steps: 5
+      swap: true
+    adamw:
+      type: AdamW
+      betas: [0.9, 0.95]
+      swap: true
+```
+
+不写`optimizers`时沿用`optimizer_type`、`adam_beta1`、`adam_beta2`、`adam_epsilon`的原有方式，`optimizer_type: AdamWSwap`仍使用原有交换实现。自定义优化器同样写成`optimizers`条目，并用`optimizer.routes`指定参数。完整字段与参数归属规则见[Muon优化器](../features/muon.md)。
+
 ## 与Transformers原生训练的差异
 
 FSDPTurbo与HuggingFace Transformers原生训练的主要差异：

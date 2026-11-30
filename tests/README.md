@@ -21,6 +21,8 @@ CI 门禁用例看护仓库重点模型和基础特性，覆盖冒烟测试场�
 | UT | ops | causal_conv1d / 反量化 / GDN / KDA / permute 等算子 | [test_causal_conv1d.py](unit_tests/ops/test_causal_conv1d.py) [test_dequant.py](unit_tests/ops/test_dequant.py) [test_gdn.py](unit_tests/ops/test_gdn.py) [test_kda.py](unit_tests/ops/test_kda.py) [test_npu_permute.py](unit_tests/ops/test_npu_permute.py) | Y | | |
 | UT | quantization | MXFP8动态量化 / 量化重计算 / torchao量化接线 | [test_mx_quant.py](unit_tests/quantization/test_mx_quant.py) [test_mxfp8_recompute.py](unit_tests/quantization/test_mxfp8_recompute.py) [test_torchao_wiring.py](unit_tests/quantization/test_torchao_wiring.py) | Y | | |
 | UT | training | dataloader / trainer | [test_dataloader.py](unit_tests/training/test_dataloader.py) [test_trainer.py](unit_tests/training/test_trainer.py) | Y | | |
+| UT | training | Muon与AdamW命名优化器及legacy optimizer_type从配置构建、训练若干步，DCP/torch checkpoint续训 | [test_muon_optimizer.py](unit_tests/training/test_muon_optimizer.py) | Y | | |
+| UT | ops | fused_matmul eager参考结果与ascendc不可用时的回退 | [test_fused_matmul.py](unit_tests/ops/test_fused_matmul.py) | Y | | |
 | UT | utils | module patch | [test_patch.py](unit_tests/utils/test_patch.py) | Y | | |
 | UT | ops | Clipped SwiGLU 参考实现、梯度、边界与接口约束；可选真实 NPU 前反向 | [test_clipped_swiglu.py](unit_tests/ops/test_clipped_swiglu.py) | Y | | |
 | UT | ops | DeepGEMM wo_a 可选后端、参考梯度、非连续输入、重算及配置校验；可选真实 NPU 前反向 | [test_attention_projection.py](unit_tests/ops/test_attention_projection.py) | Y | | |

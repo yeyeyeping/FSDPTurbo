@@ -20,7 +20,6 @@ from typing import Optional
 
 import torch
 import torch.distributed as dist
-from torch.distributed.tensor import DTensor
 
 from fsdp_turbo.fsdp_turbo_config import FSDPTurboConfig, uses_hybrid_cp_zigzag_layout
 from fsdp_turbo.ops.indexer_kl_metric import collect_indexer_kl_metrics
@@ -515,87 +514,29 @@ class BaseTrainer:
             torch_dtype=get_dtype(self.config.model.torch_dtype),
         )
 
-    def build_optimizer(self):
-        """Build optimizer using OptimizerFactory."""
+    def build_optimizer(self) -> torch.optim.Optimizer | None:
+        """Build the configured optimizer and attach training hooks."""
         if self.model is None:
             print_rank(logger.warning, "Model is None, skipping optimizer build.")
             return None
         print_rank(logger.info, "> Building Optimizer...")
         from fsdp_turbo.quantization.cache import hook_optimizer_step
-        from fsdp_turbo.training.factories import OptimizerFactory
+        from fsdp_turbo.training.factories.optimizer_factory import create_optimizer
 
-        kwargs = dict(
-            lr=self.config.optimizer.lr,
-            weight_decay=self.config.optimizer.weight_decay,
-            betas=(self.config.optimizer.adam_beta1, self.config.optimizer.adam_beta2),
-            eps=self.config.optimizer.adam_epsilon,
+        optimizer = create_optimizer(
+            self.model,
+            config=self.config.optimizer,
+            ep_size=self.config.distributed.expert_parallel_size,
+            dram_pool=self.config.dram_pool,
         )
-
-        # Swap optimizer specific kwargs: None means use AdamWSwap internal defaults.
-        # Only forward them for swap optimizers -- plain torch.optim optimizers
-        # (e.g. AdamW) do not accept these and would raise on unexpected kwargs.
-        if self.config.optimizer.optimizer_type == "AdamWSwap":
-            # bigmemory optimizer offload: the factory slices "optimizer" from the shared window owner
-            if (
-                self.config.optimizer.backend == "bigmemory"
-                and self.config.dram_pool.enabled
-                and self.config.dram_pool.backend == "bigmemory"
-            ):
-                kwargs["_bigmemory"] = True
-
-            if self.config.optimizer.mem_fraction_static is not None:
-                kwargs["mem_fraction_static"] = self.config.optimizer.mem_fraction_static
-            if self.config.optimizer.state_keys is not None:
-                kwargs["state_keys"] = self.config.optimizer.state_keys
-            if self.config.optimizer.param_prefetch is not None:
-                kwargs["param_prefetch"] = self.config.optimizer.param_prefetch
-            if self.config.optimizer.swap_chunk_numel is not None:
-                kwargs["chunk_numel"] = self.config.optimizer.swap_chunk_numel
-            if self.config.optimizer.resident_states_ratio is not None:
-                kwargs["resident_states_ratio"] = self.config.optimizer.resident_states_ratio
-            if self.config.optimizer.swap_prefetch_budget_ratio is not None:
-                kwargs["prefetch_budget_ratio"] = self.config.optimizer.swap_prefetch_budget_ratio
-            if self.config.optimizer.swap_prefetch_batches is not None:
-                kwargs["prefetch_batches"] = self.config.optimizer.swap_prefetch_batches
-
-        # ignored_modules (e.g. vision_tower.encoder.blocks, mm_projector) keep
-        # plain nn.Parameter while FSDP-sharded language layers hold DTensor.
-        # In one param group AdamW's foreach path buckets them by (device, dtype)
-        # into the same _foreach_mul_ batch and raises "mixed torch.Tensor and
-        # DTensor". Split them so every foreach bucket is homogeneous; the
-        # hyperparameters stay identical, so the two groups train the same.
-        dtensor_params, plain_params, vocab_params = [], [], []
-        for param in self.model.parameters():
-            if hasattr(param, "_vp_row_grad"):
-                vocab_params.append(param)
-                continue
-            if type(param) is DTensor:  # pylint: disable=unidiomatic-typecheck
-                dtensor_params.append(param)
-            else:
-                plain_params.append(param)
-        param_groups = []
-        if dtensor_params:
-            param_groups.append({"params": dtensor_params})
-        if plain_params:
-            param_groups.append({"params": plain_params})
-
-        if vocab_params:
-            from fsdp_turbo.distributed.vocab_parallel.vocab_sparse_optimizer import VocabSparseAdam
-
-            sparse = VocabSparseAdam(vocab_params, lr=kwargs["lr"], betas=kwargs["betas"], eps=kwargs["eps"])
-            if not param_groups:
-                return sparse
-        optimizer = OptimizerFactory.create(
-            self.config.optimizer.optimizer_type,
-            param_groups,
-            **kwargs,
-        )
-        hook_optimizer_step(self.model, optimizer)
-        self._register_optimizer_states_prefetch(optimizer)
-        if vocab_params:
-            from fsdp_turbo.distributed.vocab_parallel.vocab_optimizer import VocabOptimizer
-
-            return VocabOptimizer(optimizer, sparse)
+        # Training hooks are for the legacy optimizer_type path only: named optimizers
+        # and a vocabulary-only model's bare sparse optimizer are returned unhooked.
+        if self.config.optimizer.optimizers or all(hasattr(param, "_vp_row_grad") for param in self.model.parameters()):
+            return optimizer
+        # Training hooks belong to the dense optimizer behind VocabOptimizer.
+        dense = getattr(optimizer, "dense", optimizer)
+        hook_optimizer_step(self.model, dense)
+        self._register_optimizer_states_prefetch(dense)
         return optimizer
 
     def _register_optimizer_states_prefetch(self, optimizer):
@@ -652,6 +593,8 @@ class BaseTrainer:
         print_rank(logger.info, "> Building LR Scheduler...")
         from fsdp_turbo.training.factories import SchedulerFactory
 
+        if any(group.get("lr") is None for group in self.optimizer.param_groups):
+            raise ValueError("The shared trainer scheduler requires lr in every optimizer parameter group")
         max_steps = self._resolve_max_steps()
         return SchedulerFactory.create(
             self.config.optimizer.lr_scheduler_type,
