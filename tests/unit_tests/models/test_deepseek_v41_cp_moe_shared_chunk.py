@@ -1,10 +1,9 @@
 """CP shared-expert chunking must match the full MoE output and gradients."""
 
-import pytest
 import torch
 from torch import nn
 
-from fsdp_turbo.models.deepseek.deepseek_v41.layers import MoE, SharedExpertOverlapMoE
+from fsdp_turbo.models.deepseek.deepseek_v41.layers import MoE
 from fsdp_turbo.models.deepseek.deepseek_v41.model_args import ModelArgs
 
 
@@ -26,10 +25,9 @@ class _RoutedExperts(nn.Module):
         return self.proj(hidden_states).float() * weights.float()
 
 
-@pytest.mark.parametrize("moe_cls", [MoE, SharedExpertOverlapMoE])
-def test_chunked_shared_expert_matches_full_moe_forward_and_backward(moe_cls):
+def test_chunked_shared_expert_matches_full_moe_forward_and_backward():
     torch.manual_seed(11)
-    moe = moe_cls(layer_id=0, args=ModelArgs(dim=4, moe_inter_dim=7, swiglu_limit=2.0))
+    moe = MoE(layer_id=0, args=ModelArgs(dim=4, moe_inter_dim=7, swiglu_limit=2.0))
     moe.gate = _Gate()
     moe.experts = _RoutedExperts()
     moe.shared_experts.float()

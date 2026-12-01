@@ -15,7 +15,7 @@ from fsdp_turbo import quantization
 from fsdp_turbo.fsdp_turbo_config import QuantizeConfig
 from fsdp_turbo.ops import quantize as quant_ops
 from fsdp_turbo.ops import registry
-from fsdp_turbo.ops.moe import mx_quant_group_gemm
+from fsdp_turbo.quantization.mx_group_gemm import mx_quant_group_gemm
 from fsdp_turbo.quantization import build_model_converter
 
 

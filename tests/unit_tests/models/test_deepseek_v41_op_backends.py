@@ -72,7 +72,6 @@ def fixture_layers_module(monkeypatch):
         f"{package_name}.experts": _module(
             f"{package_name}.experts",
             DeepSeekV41Experts=PlaceholderModule,
-            DispatchOverlapExperts=PlaceholderModule,
         ),
         f"{package_name}.model_args": _module(
             f"{package_name}.model_args",

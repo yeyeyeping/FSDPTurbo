@@ -128,7 +128,30 @@ FSDPTurbo的EP路径要求experts模块持有**3D张量参数**，而非ModuleLi
 - **并行度组合约束**：`expert_parallel_size`需能整除每层专家总数，且`expert_parallel_size × expert_fully_shard_parallel_size ≤ 总设备数`。
 - **专家负载均衡**：训练中可观察路由分布（top-k选择的专家频率），若出现严重不均，可考虑调整模型侧路由温度，或使用`fixed_router`（调试手段：以固定均匀路由替代实际路由，避免负载不均带来的性能与精度问题，仅在`expert_parallel_size > 1`时生效）。
 - **EFSDP**：当专家参数量较大时，开启`apply_efsdp_modules`对专家参数进一步做FSDP2全分片，降低单卡显存占用。
-- **a2a同步点缓存**：`all2all`与`mc2` dispatcher在前向缓存a2a split sizes。激活重计算的重放路径直接复用缓存（跳过计数、EP all-gather与D2H同步），`mc2`的backward权重梯度GMM复用device侧每专家token总数作为`group_list`（免去host求和与pageable H2D同步）。由`distributed.ep_plan.reuse_dispatch_splits`控制（默认关闭），详见[激活重计算](recompute.md)。`ep_balance`开启时`all2all`路径的preprocess走负载均衡接口，不经过该缓存。
+- **a2a同步点缓存**：`all2all`、`mc2`与`chunkmoe` dispatcher在前向缓存a2a split sizes。激活重计算的重放路径直接复用缓存（跳过计数、EP all-gather与D2H同步），`mc2`的backward权重梯度GMM复用device侧每专家token总数作为`group_list`（免去host求和与pageable H2D同步）。由`distributed.ep_plan.reuse_dispatch_splits`控制（默认关闭），详见[激活重计算](recompute.md)。`ep_balance`开启时`all2all`路径的preprocess走负载均衡接口，不经过该缓存。
+- **ChunkMoE输出长度**：接收缓冲区的token数作为`repeat_interleave`的`output_size`，避免从device上的重复次数读取动态输出长度。该路径同样支持空chunk。
+
+## ChunkMoE共享专家首尾通信掩盖
+
+DeepSeek-V4.1通过`enable_shared_expert_overlap`显式控制ChunkMoE共享专家重叠，默认关闭。FSDPTraining在训练YAML的`model`段读取该开关并传给模型，无需修改模型JSON。
+开启时选择`SharedExpertOverlapMoE`，其前向直接将共享专家计算拆成两个阶段；关闭时沿用普通MoE路径，不执行共享专家重叠回调。
+开启后采用以下调度：
+
+- 首组chunk发起dispatch后、等待接收结果前，执行共享专家的W1和W3投影。
+- 最后一组chunk发起combine后、等待返回结果前，执行共享专家的裁剪SwiGLU和W2投影。
+- 等待路由分支完成后，将两分支按原路径转换为FP32相加，再转换回输入dtype。
+
+每次完整MoE前向只在首组dispatch和末组combine处执行共享专家计算。
+沿用现有计算流和异步通信，不新增设备流，不改变路由专家集合通信的顺序与次数。
+外层FFN重计算重新建立局部中间状态并重放同一调度；本实现未调整反向通信调度。
+
+调度条件：
+
+- `enable_shared_expert_overlap: true`，EP dispatcher为`chunkmoe`，`chunk_moe_recompute: false`。外层FFN重计算重放相同首尾调度；直接传入回调与内部pair重计算的非法组合仍报错。
+- CP下关闭共享专家token分块，且`shared_experts`保持原始Expert类，没有独立forward包装或模块hooks；可以在外层layer或FFN配置FSDP、重计算和激活卸载。
+- 调用方负责满足上述配置约定；没有额外的初始化兼容性检查，不满足条件时应关闭此开关。
+
+共享gate/up的FP32激活存活时间会延长，实际显存峰值和吞吐收益需在目标设备验证。
 
 ## 负载均衡接口
 

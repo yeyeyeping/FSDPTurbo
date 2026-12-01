@@ -19,10 +19,18 @@ import torch
 import torch.distributed as dist
 from torch.utils.checkpoint import checkpoint, set_checkpoint_early_stop
 
-from fsdp_turbo.distributed.expert_parallel.utils import get_num_global_tokens_per_local_expert
+from fsdp_turbo.distributed.expert_parallel.utils import (
+    get_num_global_tokens_per_local_expert,
+    pop_dispatch_splits,
+    push_dispatch_splits,
+)
 from fsdp_turbo.distributed.expert_parallel.dispatcher import experts_computation, apply_activation
 from fsdp_turbo.fsdp_turbo_config import EPPlanConfig
 from fsdp_turbo.ops.moe import grouped_matmul, permute, unpermute
+from fsdp_turbo.quantization.mx_group_gemm import reuse_mx_quant_weights
+
+
+_CHUNK_DISPATCH_CACHE_ATTR = "_fsdp_turbo_a2a_split_cache_chunkmoe"
 
 
 def _group_size(group):
@@ -122,8 +130,16 @@ class _ChunkMetadata:
     tokens_per_expert: torch.Tensor
 
 
-def batched_pre_dispatch_metadata(chunk_indices, num_global_experts, ep_group=None):
-    """One all-gather and one blocking host transfer for all chunk splits."""
+def batched_pre_dispatch_metadata(chunk_indices, num_global_experts, ep_group=None, expert_module=None):
+    """Gather current chunk counts, reusing only their matching checkpoint replay.
+
+    All EP ranks must share the checkpoint schedule and replay forwards in
+    reverse order. Normal forwards always count the current routing indices.
+    """
+    signature = (num_global_experts, tuple(indices.shape for indices in chunk_indices))
+    cached = pop_dispatch_splits(expert_module, _CHUNK_DISPATCH_CACHE_ATTR)
+    if cached is not None and cached[0] == signature:
+        return cached[1]
     ep_size = _group_size(ep_group)
     ep_rank = dist.get_rank(ep_group) if ep_size > 1 else 0
     if num_global_experts <= 0 or num_global_experts % ep_size:
@@ -143,10 +159,12 @@ def batched_pre_dispatch_metadata(chunk_indices, num_global_experts, ep_group=No
     sends = counts.reshape(len(chunk_indices), ep_size, num_local_experts).sum(-1)
     receives = local_counts.sum(-1)
     host_splits = torch.stack((sends, receives), dim=1).cpu().tolist()
-    return [
+    metadata = [
         _ChunkMetadata(splits[0], splits[1], per_rank, per_rank.sum(0))
         for splits, per_rank in zip(host_splits, local_counts)
     ]
+    push_dispatch_splits(expert_module, (signature, metadata), _CHUNK_DISPATCH_CACHE_ATTR)
+    return metadata
 
 
 def post_dispatch_pre_combine(
@@ -174,7 +192,9 @@ def post_dispatch_pre_combine(
             torch.arange(num_global_experts, dtype=torch.int32, device=hidden_states.device) % num_local_experts
         )
         global_input_tokens_local_experts_indices = torch.repeat_interleave(
-            _expert_ids_per_ep_rank, num_global_tokens_per_local_expert.ravel()
+            _expert_ids_per_ep_rank,
+            num_global_tokens_per_local_expert.ravel(),
+            output_size=hidden_states.shape[0],
         )
         hidden_states, post_dispatch_unpermute_indices = permute(
             hidden_states, global_input_tokens_local_experts_indices, use_eager=not fused
@@ -220,14 +240,21 @@ def chunkmoe_experts_forward_fn(
     quant_config=None,
     expert_module=None,
     ep_plan: EPPlanConfig = None,
+    dispatch_overlap: Callable[[], None] | None = None,
+    combine_overlap: Callable[[], None] | None = None,
     **kwargs,
 ):
     """Dispatch contiguous token chunks in pairs, padding rank tails empty.
 
     Chunk count must agree across ranks even when their token counts differ.
     All-empty batches still execute one chunk to preserve the autograd graph.
+    Overlap callbacks run once after the first pair's dispatch launches and
+    after the last pair's combine launches, before their respective waits.
+    Callback state belongs to the caller's forward; inner pair checkpointing
+    is unsupported. An outer FFN checkpoint rebuilds that state on replay.
     """
-
+    if ep_plan.chunk_moe_recompute and (dispatch_overlap is not None or combine_overlap is not None):
+        raise ValueError("ChunkMoE overlap callbacks require chunk_moe_recompute=False; use outer FFN recompute.")
     num_tokens = hidden_states.shape[0]
     if ep_plan.moe_num_chunks:
         num_chunks = ep_plan.moe_num_chunks
@@ -246,8 +273,9 @@ def chunkmoe_experts_forward_fn(
         ]
 
     chunks_hs, chunks_index, chunks_weights = map(split, (hidden_states, top_k_index, top_k_weights))
-    metadata = batched_pre_dispatch_metadata(chunks_index, num_global_experts, ep_group)
+    metadata = batched_pre_dispatch_metadata(chunks_index, num_global_experts, ep_group, expert_module)
 
+    @reuse_mx_quant_weights()
     def forward_pair(*args):
         # Tensor arguments are explicit checkpoint inputs. The final argument
         # identifies the pair; no loop variable is captured by reference.
@@ -265,6 +293,9 @@ def chunkmoe_experts_forward_fn(
             inverse_indices.append(inverse)
             modes.append(mode)
 
+        if first == 0 and dispatch_overlap is not None:
+            dispatch_overlap()
+
         combined = []
         for offset, meta in enumerate(pair_metadata):
             pending, received = dispatched[offset]
@@ -276,7 +307,9 @@ def chunkmoe_experts_forward_fn(
                 meta.output_splits,
                 meta.input_splits,
             )
-            local_ids = torch.repeat_interleave(expert_ids_per_ep_rank, meta.tokens_per_rank.reshape(-1))
+            local_ids = torch.repeat_interleave(
+                expert_ids_per_ep_rank, meta.tokens_per_rank.reshape(-1), output_size=received.shape[0]
+            )
             local, inverse = permute(received, local_ids, use_eager=not modes[offset])
             local = experts_computation(
                 local,
@@ -292,6 +325,9 @@ def chunkmoe_experts_forward_fn(
             local = unpermute(local, inverse, use_eager=not modes[offset])
             pending, returned = _A2AStart.apply(local, ep_group, meta.input_splits, meta.output_splits)
             combined.append((pending, local, returned))
+
+        if first + len(pair_metadata) == num_chunks and combine_overlap is not None:
+            combine_overlap()
 
         outputs = []
         for offset, meta in enumerate(pair_metadata):

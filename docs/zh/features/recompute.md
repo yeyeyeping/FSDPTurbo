@@ -108,8 +108,14 @@ split计数必然相同，因此前向侧缓存、重算侧直接复用：
   graph task内（checkpoint重算的forward在saved-tensor unpack中执行）。
 - **开关**：`distributed.ep_plan.reuse_dispatch_splits`默认关闭；设为`true`后重算与反向均走缓存优化，
   关闭时回退原有路径，语义不变。
+  `expert_parallelize_modules()`根据传入的`ep_plan`初始化缓存策略；外部训练框架只需透传该配置，
+  未提供`dispatch_split_cache_cap`时使用默认上限8。显式传入的`dispatch_split_policy`优先于配置。
 
 ## 注意事项
+
+`chunkmoe`也支持`reuse_dispatch_splits`：整层FFN重计算时，缓存全部chunk的host splits与device侧专家计数；重放仅重做路由排列、A2A和专家计算。缓存与其他dispatcher分离，并按专家数及各chunk形状核对。正常前向始终重新统计，不跨训练步复用真实路由结果。
+
+缓存沿用每专家模块的有界LIFO策略：所有EP rank须具有一致的检查点调用顺序，未完成的前向按逆序重放；当前微批次前向后立即反向的梯度累积流程满足该条件。不要对同一专家模块的多个未完成计算图按任意顺序反向。缓存缺失或形状不匹配时回到原统计路径，所有rank须保持相同的缓存生命周期。只启用`chunk_moe_recompute`时，元数据本就位于内部checkpoint之外；无需同时对完整FFN再包一层checkpoint。
 
 - **与上下文并行（CP）的组合**：重计算与Ulysses CP可同时开启，重计算作用于CP切分后的本rank序列片段，两者互不冲突。
 - **与CPU Offload的组合**：重计算降低激活显存，CPU Offload降低参数/梯度显存，两者叠加可进一步压缩显存峰值，但会增加计算与数据搬运开销。

@@ -28,7 +28,7 @@ from fsdp_turbo.ops.sqrtsoftplus_router import sqrtsoftplus_router
 
 from .activation import limited_swiglu, silu_mul
 from .engram import Engram, EngramLayout
-from .experts import DeepSeekV41Experts, DispatchOverlapExperts
+from .experts import DeepSeekV41Experts
 from .model_args import ModelArgs
 from .runtime import ContextParallelAttentionState, shared_attn
 from .mhc import MHCPost, MHCPre
@@ -235,9 +235,22 @@ class Expert(nn.Module):
         self.use_fused_clipped_swiglu = use_fused_clipped_swiglu
 
     def forward(self, x: torch.Tensor, weights: torch.Tensor | None = None) -> torch.Tensor:
-        dtype = x.dtype
-        gate = self.w1(x).float()
-        up = self.w3(x).float()
+        """Apply the shared expert with FP32 activation and input-dtype projections."""
+        gate, up = self.input_projections(x)
+        return self.output_projection(gate, up, x.dtype, weights)
+
+    def input_projections(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Project gate and up branches, retaining the original FP32 activation inputs."""
+        return self.w1(x).float(), self.w3(x).float()
+
+    def output_projection(
+        self,
+        gate: torch.Tensor,
+        up: torch.Tensor,
+        dtype: torch.dtype,
+        weights: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Apply clipped SwiGLU, optional weights, and the original-dtype down projection."""
         if self.use_fused_clipped_swiglu and self.swiglu_limit > 0:
             x = limited_swiglu(torch.cat((gate, up), dim=-1), self.swiglu_limit, fused=True)
         else:
@@ -312,37 +325,31 @@ class MoE(nn.Module):
 
 
 class SharedExpertOverlapMoE(MoE):
-    """Compute the shared branch while EP dispatch is in flight on its communication stream."""
-
-    experts_cls = DispatchOverlapExperts
+    """Overlap shared computation with ChunkMoE dispatch and combine."""
 
     def forward(
         self, x: torch.Tensor, image_mask: torch.Tensor | None = None, *, shared_expert_chunk_size: int = 0
     ) -> torch.Tensor:
-        """Preserve FP32 branch accumulation and one final cast to the residual dtype."""
+        """Split shared computation across the first dispatch and last combine."""
         shape = x.size()
         x = x.view(-1, self.dim)
         weights, indices = self.gate(x, None if image_mask is None else image_mask.flatten())
+        shared_inputs = (None, None)
         shared_output = None
 
-        def compute_shared():
-            nonlocal shared_output
-            if shared_expert_chunk_size and x.shape[0] > shared_expert_chunk_size:
-                shared_output = torch.cat(
-                    [
-                        checkpoint(self.shared_experts, chunk, use_reentrant=False, preserve_rng_state=False)
-                        for chunk in x.split(shared_expert_chunk_size)
-                    ],
-                    dim=0,
-                )
-            else:
-                shared_output = self.shared_experts(x)
+        def project_shared():
+            nonlocal shared_inputs
+            shared_inputs = self.shared_experts.input_projections(x)
 
-        routed_output = self.experts(x, indices, weights, dispatch_overlap=compute_shared)
-        if shared_output is None:
-            raise RuntimeError("The expert dispatcher did not execute the shared-expert callback")
-        output = routed_output.float() + shared_output.float()
-        return output.type_as(x).view(shape)
+        def finish_shared():
+            nonlocal shared_inputs, shared_output
+            shared_output = self.shared_experts.output_projection(*shared_inputs, x.dtype)
+            shared_inputs = (None, None)
+
+        routed_output = self.experts(
+            x, indices, weights, dispatch_overlap=project_shared, combine_overlap=finish_shared
+        )
+        return (routed_output.float() + shared_output.float()).to(x.dtype).view(shape)
 
 
 class Block(nn.Module):

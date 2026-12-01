@@ -16,7 +16,7 @@ torchao-ascend是仓库名，其Python包名仍为`torchao_npu`，下文的导�
 
 单独`import fsdp_turbo`不会显式激活量化扩展。未安装量化依赖时，
 非量化训练仍可导入；实际使用量化或兼容API时需要安装torchao、torchao-ascend及其运行依赖。
-`fsdp_turbo/ops/moe.py::mx_quant_group_gemm()`在调用时延迟导入`torchao_npu`，
+`fsdp_turbo/quantization/mx_group_gemm.py::mx_quant_group_gemm()`在调用时延迟导入`torchao_npu`，
 保证独立调用该入口时也会激活扩展；已经激活时不会重复注册。
 
 外部脚本若要使用同样的初始化入口，可以按以下顺序导入：
@@ -52,10 +52,10 @@ build_model_converter(quantization_plan).convert(model)
 保持`isinstance()`判断和阶段标记一致。缓存API直接导出`cache.py`中的实现，
 与FSDPTurbo内部共享同一份缓存状态。上层项目必须同步迁移导入路径。
 
-分组矩阵乘法入口移动到`fsdp_turbo/ops/moe.py::mx_quant_group_gemm`：
+分组矩阵乘法入口移动到`fsdp_turbo/quantization/mx_group_gemm.py::mx_quant_group_gemm`：
 
 ```python
-from fsdp_turbo.ops.moe import mx_quant_group_gemm
+from fsdp_turbo.quantization.mx_group_gemm import mx_quant_group_gemm
 
 output = mx_quant_group_gemm(inputs, weight, group_list, quant_config)
 ```
@@ -223,6 +223,12 @@ Linear 与 GMM 使用不同的 callable，避免两种重建规则共用结果�
 `cache.py::hook_optimizer_step` 安装后，同一步复用重建结果，
 在 optimizer.step 更新主权重前清空缓存；清理前必须已经完成该步的反向和重计算。
 未安装 hook 时，缓存函数直接重新计算。缓存结果必须有独立存储，不能与主权重共享。
+
+ChunkMoE的MXFP8即时量化在一次双chunk调用内复用权重及scale的前反向布局，反向权重仍使用连续存储。重计算重新建立缓存，退出调用时清理，不跨microbatch或optimizer.step保留；激活量化、路由和各chunk的权重梯度保持独立。此复用不作用于W4A8或LP-AG权重。
+
+未建立ChunkMoE缓存作用域时，权重准备使用调用内的临时字典，不跨调用复用。
+
+ChunkMoE缓存作用域内，非LP-AG的MX系列专家统一进入框架GMM封装，包括空token输入、无梯度模式和W4A8。入口显式传递梯度模式，算子内部仅在需要梯度的普通MXFP8权重分支复用准备结果；缓存命中时同时跳过dtype转换和布局转换。空token输入不再回退到`_EmptyProjection`，前反向直接经过量化、激活和GMM算子，需使用支持该输入的NPU算子版本。LP-AG及其他量化类型保留原有专家计算入口。
 
 ## 验证范围
 

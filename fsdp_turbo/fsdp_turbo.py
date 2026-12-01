@@ -19,7 +19,6 @@ import torch
 from fsdp_turbo.distributed.expert_parallel.expert_fully_shard_parallel import (
     expert_fully_shard_modules,
 )
-from fsdp_turbo.distributed.expert_parallel.utils import DispatchSplitPolicy
 from fsdp_turbo.distributed.fully_shard_parallel.fully_shard_parallel import (
     fully_shard_parallel_modules,
 )
@@ -179,11 +178,6 @@ class FSDPTurbo(torch.nn.Module):
                     max_seq_length=self.config.data.max_seq_length,
                     ulysses_size=self.config.distributed.ulysses_parallel_size,
                 )
-            # Rides on each expert container; dispatchers read per-module settings.
-            dispatch_split_policy = DispatchSplitPolicy(
-                enabled=plan.reuse_dispatch_splits,
-                cache_cap=plan.dispatch_split_cache_cap,
-            )
             efsdp = self.parallel_state.expert_fully_shard_parallel_size
             moonep_efsdp = plan.dispatcher == "moonep" and efsdp > 1
             from fsdp_turbo.quantization.cache import cached_weight_quant
@@ -194,7 +188,6 @@ class FSDPTurbo(torch.nn.Module):
                 self.parallel_state.get_ep_device_mesh(),
                 plan,
                 edp_mesh=self.parallel_state.get_device_mesh("edp"),
-                dispatch_split_policy=dispatch_split_policy,
                 quantization_options=dict(
                     enable_lp_all_gather=quant_plan.enable_fsdp_low_precision_all_gather,
                     fsdp_world_size=quant_plan.fsdp_world_size,

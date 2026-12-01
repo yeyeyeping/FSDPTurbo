@@ -148,6 +148,24 @@ def quant_experts_forward(
     quantization stack; the dispatcher owns the activation selection and the
     EP balance hook and hands both over as callbacks.
     """
+    from fsdp_turbo.quantization.mx_group_gemm import mx_quant_weight_reuse_enabled
+
+    config = getattr(weight_owner, "_quant_config", None)
+    if (
+        mx_quant_weight_reuse_enabled()
+        and isinstance(config, MXFP8GMMConfig)
+        and not config.enable_fsdp_low_precision_all_gather
+    ):
+        return mx_quant_reuse_weight_experts_forward(
+            weight_owner,
+            hidden_states,
+            split_list,
+            gate_up_weights,
+            down_weights,
+            config=config,
+            activation_fn=activation_fn,
+            prepare_down_fn=prepare_down_fn,
+        )
     return weight_owner.experts_forward(
         hidden_states,
         split_list,
@@ -155,6 +173,44 @@ def quant_experts_forward(
         gate_up_weight=gate_up_weights,
         down_weight=down_weights,
         prepare_down_fn=prepare_down_fn,
+    )
+
+
+def mx_quant_reuse_weight_experts_forward(
+    weight_owner: torch.nn.Module,
+    hidden_states: torch.Tensor,
+    split_list: torch.Tensor,
+    gate_up_weights: torch.Tensor,
+    down_weights: torch.Tensor,
+    config: MXFP8GMMConfig,
+    activation_fn: Callable[[torch.Tensor], torch.Tensor],
+    prepare_down_fn: Optional[Callable] = None,
+) -> torch.Tensor:
+    """Run MX expert projections through the framework GMM within a chunk pair."""
+    from fsdp_turbo.quantization.mx_group_gemm import mx_quant_group_gemm
+
+    group_list = torch.cumsum(split_list, dim=0).to(torch.int64)
+    grad_enabled = torch.is_grad_enabled()
+    intermediate = mx_quant_group_gemm(
+        hidden_states,
+        gate_up_weights,
+        group_list,
+        config,
+        grad_enabled=grad_enabled,
+        weight_owner=weight_owner,
+        weight_attr="gate_up_proj",
+    )
+    intermediate = activation_fn(intermediate)
+    if prepare_down_fn is not None:
+        down_weights = prepare_down_fn(down_weights)
+    return mx_quant_group_gemm(
+        intermediate,
+        down_weights,
+        group_list,
+        config,
+        grad_enabled=grad_enabled,
+        weight_owner=weight_owner,
+        weight_attr="down_proj",
     )
 
 
