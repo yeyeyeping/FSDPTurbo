@@ -12,7 +12,7 @@ FSDPTurbo采用**配置驱动**的特性管理架构：特性以YAML配置为入
 | `FSDPTurbo` | `fsdp_turbo/fsdp_turbo.py` | 主入口，按固定顺序对模型应用各特性 |
 | `apply_module_patches` / `patch_namespace_members` | `fsdp_turbo/utils/patch.py` | 函数/方法级替换，幂等安装 |
 | `module_name_match` | `fsdp_turbo/utils/str_match.py` | 模块名通配符匹配 |
-| `register_op` / `dispatch_op` | `fsdp_turbo/ops/registry.py` | 多后端（CPU/NPU）算子注册与分发 |
+| `register_op` / `dispatch_op` | `fsdp_turbo/ops/registry.py` | 多后端算子注册与分发 |
 
 开发者只需新增一个配置项 + 一个模块变换函数，并在`FSDPTurbo`中接入，即可添加新特性。
 
@@ -195,29 +195,40 @@ module_patches:
 
 ## 多后端算子开发
 
-涉及设备相关算子的特性（如MoE grouped matmul），使用算子注册表实现CPU/NPU多后端：
+涉及设备相关算子的特性（如MoE grouped matmul）通过算子注册表实现多后端。新增算子一律按`fsdp_turbo/ops/<算子名>/`目录组织：接口文件提供语义入口并完成分发，实现后端文件提供具体实现，调用方只调语义入口；目录、命名与注册的完整约定见[多算子后端](../features/op_backends.md)。
 
 ```python
-# fsdp_turbo/ops/npu/grouped_matmul.py
+# fsdp_turbo/ops/my_op/my_op_eager.py
 from fsdp_turbo.ops.registry import register_op
 
-@register_op('grouped_matmul', 'npu')
-def grouped_matmul_npu(inputs, m_split, weights):
-    ...  # NPU 加速实现
+@register_op("my_op", "eager")
+def my_op_eager(x):
+    return x * 2
 ```
 
 ```python
-# 调用侧与设备解耦
+# fsdp_turbo/ops/my_op/my_op.py
 from fsdp_turbo.ops.registry import dispatch_op
 
-output = dispatch_op('grouped_matmul', inputs, m_split, weights)
+from . import my_op_eager  # noqa: F401  (import triggers registration)
+
+try:  # NPU backends import torch_npu; skip them where it is unavailable
+    from . import my_op_ascendc  # noqa: F401
+except ImportError:
+    pass
+
+def my_op(x):
+    """Run my_op using the configured backend."""
+    return dispatch_op("my_op", x)
 ```
 
 说明如下：
 
-- 算子按设备组织在`fsdp_turbo/ops/{cpu,npu,triton}/`目录下，同名算子各目录一份实现。
-- **CPU实现必须提供**：既是正确性参考实现（单测基线），也是无加速后端时的fallback——`get_op`在目标设备未注册时自动回退CPU实现并打印一次告警。
-- 自定义autograd算子（如`fsdp_turbo/ops/npu/grouped_matmul_mc2.py`的`AllToAllGroupedMatmul`）应继承`torch.autograd.Function`，再通过注册表暴露统一的dispatch入口。
+- 一个算子一个目录，目录名、接口文件名、对外接口名三者一致；一个目录只提供一个对外接口、只注册一个算子名。
+- 每个算子必须提供`eager`通用兜底实现，并至少提供一个加速后端；后端由注册表按`ascendc → tilelang → tilekernels → triton → eager`的优先级自动选择，也可用顶层`ops.<算子名>`配置固定。
+- 加速后端可能依赖`torch_npu`或AscendC运行库（NPU后端文件内允许`import torch_npu`），接口文件必须用`try/except ImportError`容错导入；不得让`import fsdp_turbo.ops`在无`torch_npu`的环境失败，`eager`兜底必须始终可用。
+- 调用方只调语义入口，不在业务代码里散落`dispatch_op`；自定义autograd算子在实现后端内继承`torch.autograd.Function`，并在目录内完成前反向绑定。
+- 旧设备维度方案（`fsdp_turbo/ops/{cpu,npu,cuda}/`）已冻结：只允许删除，不得新增或修改代码；算子新接口落地后，同步删除它在旧方案中的实现。
 
 ## 开发实践指南
 
@@ -252,11 +263,12 @@ output = dispatch_op('grouped_matmul', inputs, m_split, weights)
 │   ├── [ ] FSDPTurbo 新增 apply_xxx_modules，未启用直接返回
 │   └── [ ] 确认插入位置在 FSDP2 分片之前
 ├── 设备算子（如涉及）
-│   ├── [ ] 注册 CPU 参考实现
-│   └── [ ] 注册 NPU 加速实现
+│   ├── [ ] 按`ops/<算子名>/`组织目录，接口与实现分离
+│   ├── [ ] 提供`eager`通用兜底实现
+│   └── [ ] 至少注册一个加速后端，调用方只调语义入口
 └── 测试验证
     ├── [ ] 配置解析与校验单测
-    ├── [ ] 模块匹配/变换单测（CPU 实现作为基线）
+    ├── [ ] 模块匹配/变换单测（`eager`实现作为基线）
     └── [ ] 特性开/关对比：loss 一致性 + 显存/性能收益
 ```
 

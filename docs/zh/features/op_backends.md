@@ -88,7 +88,7 @@ setter校验后复制非空选择，修改原dict不会影响分发，非法配�
 
 ## 新算子接入
 
-按算子组织目录，主文件负责语义接口和分发，后端文件负责具体实现。只添加真实实现，不创建占位文件：
+按算子组织目录：一个算子一个目录，目录名、主文件名与对外接口名三者一致，主文件负责语义接口和分发，后端文件负责具体实现。只添加真实实现，不创建占位文件：
 
 ```text
 ops/
@@ -96,9 +96,12 @@ ops/
     __init__.py
     my_op.py
     my_op_eager.py
-    my_op_triton_npu.py
-    my_op_triton_cuda.py
+    my_op_triton.py
 ```
+
+一个目录只导出一个对外接口，不把多个算子合并到同一目录或同一文件。实现接口拆成独立前向和反向（如`my_op_fwd`、`my_op_bwd`）时，可在`my_op.py`内完成前反向绑定，对外接口仍取`my_op`，实现侧保留`my_op_fwd`/`my_op_bwd`命名。
+
+旧设备维度方案（`fsdp_turbo/ops/{cpu,npu,cuda}/`）已冻结：只允许删除，不得新增或修改代码；算子新接口落地后，同步删除它在旧方案中的实现。
 
 在实现函数上注册后端及设备范围：
 
@@ -113,9 +116,13 @@ def my_op_eager(x):
 def my_op_triton_npu(x):
     # Call the concrete kernel implementation here.
     ...
+
+@register_op("my_op", "triton", devices=("cuda",))
+def my_op_triton_cuda(x):
+    ...
 ```
 
-`devices`是实现的适用范围；省略时注册为通用实现。一个后端可分别注册NPU和CUDA实现，后端名称仍统一使用`triton`。
+`devices`是实现的适用范围；省略时注册为通用实现。一个后端可分别注册NPU和CUDA实现，两段实现写在同一个后端文件里，后端名称仍统一使用`triton`。
 
 主文件导入实现模块，完成注册后提供语义入口：
 
@@ -123,7 +130,7 @@ def my_op_triton_npu(x):
 import torch
 from fsdp_turbo.ops.registry import dispatch_op
 
-from . import my_op_eager, my_op_triton_npu, my_op_triton_cuda  # noqa: F401
+from . import my_op_eager, my_op_triton  # noqa: F401
 
 def my_op(x: torch.Tensor) -> torch.Tensor:
     """Run my_op using the configured backend."""

@@ -18,12 +18,14 @@ your harness has already loaded it into context, treat the loaded content as
 authoritative; if you cannot confirm that, read the file from disk. Do not rely on
 this file as a substitute — it is only a pointer and a summary.
 
-The guide currently defines 27 rules grouped into 9 categories: device and backend
+The guide currently defines 28 rules grouped into 9 categories: device and backend
 (`torch.accelerator` abstraction, `torch_npu` import isolation, fused-operator
-registration with an `eager` fallback, and one directory per operator with
-`<op>.py` as the interface plus `<op>_<implementation>.py` per implementation
-backend — `eager`/`ascendc`/`tilekernels`/`tilelang`/`triton`, with no
-`ops/cpu`, `ops/npu` or `ops/cuda` subdirectories), module
+registration with an `eager` fallback, and exactly one operator per directory —
+the directory name equals its single public interface name, with `<op>.py` as
+that interface plus `<op>_<implementation>.py` per implementation backend —
+`eager`/`ascendc`/`tilekernels`/`tilelang`/`triton`; the legacy
+`ops/{cpu,npu,cuda}/` scheme is delete-only and must be removed once an
+operator's new interface lands), module
 design (structure-first design, cohesion with a small public surface, decoupling
 so a single folder can be moved out), model adaptation (the `fsdp_turbo.models`
 leaf boundary, no patching of model code, structure code only with parameter JSON
@@ -56,6 +58,9 @@ security (no unsafe deserialization or command execution).
      startup injection in `fsdp_turbo/utils/device.py`;
    - adding files under the legacy device directories
      `fsdp_turbo/ops/{cpu,npu,cuda,triton}/` instead of a per-operator directory;
+   - adding or modifying code under `fsdp_turbo/ops/{cpu,npu,cuda}/`, which is
+     delete-only, or keeping an operator's legacy implementation after its new
+     interface lands;
    - any import of `fsdp_turbo.models` from inside the `fsdp_turbo` package;
    - cross-directory imports between model directories under `fsdp_turbo/models/`;
    - runtime patching of model classes or members under `fsdp_turbo/models/`
@@ -72,7 +77,9 @@ security (no unsafe deserialization or command execution).
      YAML config;
    - a new operator added as a single `ops/<op>.py` file instead of the
      `ops/<op>/` directory (`<op>.py` interface plus `<op>_<implementation>.py`
-     per backend, as in `fsdp_turbo/ops/mhc/`);
+     per backend, as in `fsdp_turbo/ops/sparse_flash_attention/`);
+   - several operators exported or registered from one `ops/` directory or one
+     file, or a directory whose name differs from its public interface name;
    - code changes without the matching documentation update;
    - editing `docs/zh/_menu.md` or `docs/en/_menu.md`, which are manually curated
      lists of commercially released features;

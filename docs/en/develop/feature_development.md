@@ -12,7 +12,7 @@ FSDPTurbo uses a **configuration-driven** feature management architecture: featu
 | `FSDPTurbo` | `fsdp_turbo/fsdp_turbo.py` | Main entry point; applies features to the model in a fixed order |
 | `apply_module_patches`/`patch_namespace_members` | `fsdp_turbo/utils/patch.py` | Function/method-level replacement with idempotent installation |
 | `module_name_match` | `fsdp_turbo/utils/str_match.py` | Module name wildcard matching |
-| `register_op`/`dispatch_op` | `fsdp_turbo/ops/registry.py` | Operator registration and dispatch across multiple backends (CPU/NPU) |
+| `register_op`/`dispatch_op` | `fsdp_turbo/ops/registry.py` | Operator registration and dispatch across implementation backends |
 
 Developers can add a new feature by simply adding one configuration item and one module transformation function, and integrating them into `FSDPTurbo`.
 
@@ -195,29 +195,40 @@ The following notes apply:
 
 ## Multi-Backend Operator Development
 
-Features that involve device-related operators (such as MoE grouped matmul) use the operator registry to support multiple backends (CPU/NPU):
+Features that involve device-related operators (such as MoE grouped matmul) use the operator registry to support multiple backends. A new operator always lives in its own `fsdp_turbo/ops/<op>/` directory: the interface file provides the semantic entry and dispatch, backend files provide the implementations, and callers use only the semantic entry. For the full directory, naming, registration, and dispatch conventions, see `fsdp_turbo/ops/` and `fsdp_turbo/ops/registry.py`.
 
 ```python
-# fsdp_turbo/ops/npu/grouped_matmul.py
+# fsdp_turbo/ops/my_op/my_op_eager.py
 from fsdp_turbo.ops.registry import register_op
 
-@register_op('grouped_matmul', 'npu')
-def grouped_matmul_npu(inputs, m_split, weights):
-    ...  # NPU-accelerated implementation
+@register_op("my_op", "eager")
+def my_op_eager(x):
+    return x * 2
 ```
 
 ```python
-# Call side decoupled from the device
+# fsdp_turbo/ops/my_op/my_op.py
 from fsdp_turbo.ops.registry import dispatch_op
 
-output = dispatch_op('grouped_matmul', inputs, m_split, weights)
+from . import my_op_eager  # noqa: F401  (import triggers registration)
+
+try:  # NPU backends import torch_npu; skip them where it is unavailable
+    from . import my_op_ascendc  # noqa: F401
+except ImportError:
+    pass
+
+def my_op(x):
+    """Run my_op using the configured backend."""
+    return dispatch_op("my_op", x)
 ```
 
 The following notes apply:
 
-- Operators are organized by device under `fsdp_turbo/ops/{cpu,npu,triton}/`, with one implementation per directory for operators with the same name.
-- **A CPU implementation is required**: it serves both as the correctness reference implementation (the unit test baseline) and as the fallback when no accelerated backend is available — `get_op` automatically falls back to the CPU implementation and prints a warning once when the target device is not registered.
-- Custom autograd operators (such as `AllToAllGroupedMatmul` in `fsdp_turbo/ops/npu/grouped_matmul_mc2.py`) should inherit from `torch.autograd.Function` and then expose a unified dispatch entry point through the registry.
+- One operator per directory: the directory name matches the interface file name and the public interface name; a directory exports exactly one operator interface and registers exactly one operator name.
+- Every operator must provide an `eager` portable fallback and at least one accelerated backend; the registry selects the backend by the `ascendc → tilelang → tilekernels → triton → eager` priority, and the top-level `ops.<op>` config can pin one.
+- Accelerated backends may depend on `torch_npu` or the AscendC runtime (`import torch_npu` is allowed inside an NPU backend file); import them in the interface file inside `try/except ImportError`. Never let `import fsdp_turbo.ops` fail where `torch_npu` is unavailable — the `eager` fallback must always remain importable.
+- Callers use only the semantic entry and never scatter `dispatch_op` in business code; custom autograd operators subclass `torch.autograd.Function` inside the implementation backend and bind forward/backward in the operator directory.
+- The legacy device-dimension scheme (`fsdp_turbo/ops/{cpu,npu,cuda}/`) is frozen: only deletion is allowed, with no new or modified code; once an operator's new interface lands, delete its legacy implementation in the same change.
 
 ## Development Practice Guide
 
@@ -252,11 +263,12 @@ Feature Creation Checklist
 │   ├── [ ] Add apply_xxx_modules in FSDPTurbo; return directly when disabled
 │   └── [ ] Confirm the insertion position is before FSDP2 sharding
 ├── Device operators (if involved)
-│   ├── [ ] Register the CPU reference implementation
-│   └── [ ] Register the NPU-accelerated implementation
+│   ├── [ ] Organize the operator under `ops/<op>/` with interface and implementations separated
+│   ├── [ ] Provide an `eager` portable fallback
+│   └── [ ] Register at least one accelerated backend; callers use only the semantic entry
 └── Testing and validation
     ├── [ ] Unit tests for config parsing and validation
-    ├── [ ] Unit tests for module matching/transformation (CPU implementation as the baseline)
+    ├── [ ] Unit tests for module matching/transformation (`eager` implementation as the baseline)
     └── [ ] Feature on/off comparison: loss consistency + memory/performance gains
 ```
 
