@@ -87,7 +87,7 @@ def main():
     args = ap.parse_args()
 
     from fsdp_turbo.ops import set_ops_backend_config
-    from fsdp_turbo.ops.rope.rope_ascendc import _cann_ops, _pack_partial_coefficients
+    from fsdp_turbo.ops.rope.rope_ascendc import _pack_partial_coefficients, ops
     from fsdp_turbo.ops.rope import partial_rope
     from fsdp_turbo.utils.device import set_accelerator_compatible
 
@@ -98,10 +98,8 @@ def main():
     s, h, D, rd = args.seq, args.heads, args.head_dim, args.rd
     freqs = build_freqs(s, rd, dev)
     _report(f"device={dev} seq={s} heads={h} head_dim={D} rope_dim={rd}")
-    try:
-        _cann_ops()
-    except ModuleNotFoundError:
-        _report("FAIL: cann_ops_transformer / inplace_partial_rotary_mul missing")
+    if ops is None:
+        _report("FAIL: cann_ops_transformer is unavailable")
         return 1
     set_ops_backend_config({"partial_rope": "ascendc", "inplace_rope": "eager"})
 
@@ -142,12 +140,11 @@ def main():
     g_ref = base.grad[..., -rd:]
 
     g = torch.ones_like(x)
-    _ops = _cann_ops()
 
     r1, r2 = _pack_partial_coefficients(freqs.real, freqs.imag, inverse=False, dtype=dt)
     stage(f"cos/sin cached shapes r1={tuple(r1.shape)} r2={tuple(r2.shape)} dtype={r1.dtype} dev={r1.device}")
     g_out = g.clone()
-    _ops.inplace_partial_rotary_mul_backward(g_out, r1, r2, rotary_mode="interleave", partial_slice=[D - rd, D])
+    ops.inplace_partial_rotary_mul_backward(g_out, r1, r2, rotary_mode="interleave", partial_slice=[D - rd, D])
     stage("fused backward done")
     rel = (g_ref - g_out[..., -rd:]).abs().max().item() / (g_ref.abs().max().item() or 1.0)
     lead_b = (g_out[..., :-rd].float() - 1.0).abs().max().item()

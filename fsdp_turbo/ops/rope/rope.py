@@ -53,7 +53,8 @@ def rope(
     mode pairs adjacent elements, otherwise the two halves are paired.
     inverse negates sin. Pass a view for partial RoPE. inplace uses copy_
     and retains normal autograd restrictions on writing to leaf tensors.
-    Select the implementation through ops.rope.
+    Select the implementation through ops.rope using standard dispatch.
+    Fused implementations reject unsupported inputs or missing dependencies.
     """
     if x.ndim not in (3, 4) or x.shape[-1] == 0 or x.shape[-1] % 2:
         raise ValueError("RoPE requires 3-D/4-D x with a positive even last dimension")
@@ -91,6 +92,7 @@ def inplace_rope(
     are left untouched. Accepts [B,S,D] and [B,S,H,D].
     Full-width rotation requires fixed real floating-point coefficients
     broadcastable to the input without expanding it. Select via ops.inplace_rope.
+    Unsupported fused inputs or unavailable dependencies raise directly.
 
     When the triton kernel runs it mutates x's storage in place yet returns a
     fresh autograd-tracked tensor, so always use the return value
@@ -126,18 +128,20 @@ def partial_rope(
     sin: torch.Tensor,
     *,
     inverse: bool = False,
+    inplace: bool = True,
 ) -> torch.Tensor:
-    """Rotate the trailing rope block of q/o in place, on the best backend available.
+    """Rotate the trailing rope block of q/o, optionally preserving the input.
 
     Equivalent to ``inplace_rope(x, cos, sin, interleaved=True, inverse=inverse,
-    inplace=True)`` but with its own ops.partial_rope selection, so tuning q/o
+    inplace=inplace)`` but with its own ops.partial_rope selection, so tuning q/o
     cannot move the path taken by kv/latent/indexer/context-parallel callers.
-    AscendC uses the CANN partial kernel where supported, otherwise RotaryMul.
+    Unsupported fused layouts or missing kernel packages raise directly.
+    Select eager explicitly to use PyTorch small ops.
     Always consume the returned tensor to preserve the Triton autograd edge.
     """
-    return dispatch_op("partial_rope", x, cos, sin, inverse=inverse)
+    return dispatch_op("partial_rope", x, cos, sin, inverse=inverse, inplace=inplace)
 
 
 def rotary_mul(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-    """Compute x*cos + rotate_half(x)*sin with full-width coefficients."""
+    """Compute half rotation with full-width coefficients using standard dispatch."""
     return dispatch_op("rotary_mul", x, cos, sin)

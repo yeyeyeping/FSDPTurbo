@@ -57,7 +57,7 @@ def inplace_rope(
     inverse: bool = False,
     inplace: bool = False,
 ) -> torch.Tensor:
-    """Rotate the trailing block of a full [nope | rope] head; reference fallback."""
+    """Rotate the trailing block of a full [nope | rope] head with PyTorch ops."""
     rotary_dim = 2 * cos.shape[-1]
     rope_x = x[..., -rotary_dim:]
     if cos.ndim == 2:
@@ -66,10 +66,7 @@ def inplace_rope(
         cos = cos.reshape(coeff_shape)
         sin = sin.reshape(coeff_shape)
     rotated = rope(rope_x, cos, sin, interleaved=interleaved, inverse=inverse)
-    if inplace:
-        x[..., -rotary_dim:] = rotated
-        return x
-    out = x.clone()
+    out = x if inplace else x.clone()
     out[..., -rotary_dim:] = rotated
     return out
 
@@ -81,9 +78,10 @@ def partial_rope(
     sin: torch.Tensor,
     *,
     inverse: bool = False,
+    inplace: bool = True,
 ) -> torch.Tensor:
-    """Device-agnostic fallback for ``partial_rope``; the reference semantics."""
-    return inplace_rope(x, cos, sin, interleaved=True, inverse=inverse, inplace=True)
+    """Device-agnostic PyTorch implementation of ``partial_rope``."""
+    return inplace_rope(x, cos, sin, interleaved=True, inverse=inverse, inplace=inplace)
 
 
 @register_op("rotary_mul", "eager")

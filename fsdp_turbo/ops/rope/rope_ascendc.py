@@ -11,21 +11,18 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""RotaryMul with native interleave mode and bounded coefficient caching.
-
-Retain 128-wide kernel alignment without padding when 32/64-wide interleaved
-heads (or single-head tokens) can be grouped by reshape. Other layouts retain
-padding. Model frequencies/dimensions are unchanged.
-"""
+"""RotaryMul at the original rotary width with bounded coefficient caching."""
 
 from collections import OrderedDict
-from functools import lru_cache
 
 import torch
-import torch.nn.functional as F
 
 from fsdp_turbo.ops.registry import register_op
-from .rope_eager import rope as rope_torch
+
+try:
+    from cann_ops_transformer import ops
+except ImportError:
+    ops = None
 
 try:
     import torch_npu
@@ -37,31 +34,28 @@ except ImportError:
 _COEFFICIENT_CACHE = OrderedDict()
 _CACHE_MAX_ENTRIES = 32
 _CACHE_MAX_BYTES = 64 * 1024 * 1024
-_cache_bytes = 0
 
 
 def clear_rope_cache() -> None:
     """Release cached coefficients, e.g. when unloading a model."""
-    global _cache_bytes
     _COEFFICIENT_CACHE.clear()
-    _cache_bytes = 0
 
 
-def _cache_store(key, sources, built):
-    """Store ``built`` under ``key``, evicting LRU entries to respect the budget."""
-    global _cache_bytes
+def _cache_store(key, sources, coefficients):
+    """Store coefficients and retain their sources, evicting LRU entries as needed."""
     if key is None:
         return
-    size = sum(t.numel() * t.element_size() for t in built if t is not None)
-    size += sum(t.untyped_storage().nbytes() for t in sources)
+    size = sum(tensor.numel() * tensor.element_size() for tensor in coefficients)
+    size += sum(tensor.untyped_storage().nbytes() for tensor in sources)
     if size > _CACHE_MAX_BYTES:
         return
+    used_bytes = sum(entry_bytes for _, _, entry_bytes in _COEFFICIENT_CACHE.values())
     while _COEFFICIENT_CACHE and (
-        len(_COEFFICIENT_CACHE) >= _CACHE_MAX_ENTRIES or _cache_bytes + size > _CACHE_MAX_BYTES
+        len(_COEFFICIENT_CACHE) >= _CACHE_MAX_ENTRIES or used_bytes + size > _CACHE_MAX_BYTES
     ):
-        _cache_bytes -= _COEFFICIENT_CACHE.popitem(last=False)[1][5]
-    _COEFFICIENT_CACHE[key] = (*sources, *built, size)
-    _cache_bytes += size
+        _, (_, _, evicted_bytes) = _COEFFICIENT_CACHE.popitem(last=False)
+        used_bytes -= evicted_bytes
+    _COEFFICIENT_CACHE[key] = (sources, coefficients, size)
 
 
 def _coefficient_key(tensor):
@@ -76,32 +70,7 @@ def _coefficient_key(tensor):
 
 
 @torch.inference_mode(False)
-@torch.no_grad()
-def _build_coefficients(cos, sin, *, interleaved, inverse, grouping=None, dtype=None):
-    # Cache entries first built in inference must still be usable by training
-    # autograd, which cannot save inference tensors for backward.
-    cos, sin = cos.float(), sin.float()
-    if inverse:
-        sin = -sin
-    factor = 64 // cos.shape[-1] if grouping else 1
-    if grouping == "sequence":
-        cos = cos.reshape(1, cos.shape[1] // factor, 1, 64)
-        sin = sin.reshape(1, sin.shape[1] // factor, 1, 64)
-    padding = 0 if grouping else (-cos.shape[-1]) % 64
-    if padding:
-        cos, sin = F.pad(cos, (0, padding), value=1), F.pad(sin, (0, padding))
-    if interleaved:
-        cos, sin = cos.repeat_interleave(2, -1), sin.repeat_interleave(2, -1)
-        if grouping == "heads":
-            cos, sin = torch.cat([cos] * factor, -1), torch.cat([sin] * factor, -1)
-    else:
-        cos, sin = torch.cat((cos, cos), -1), torch.cat((sin, sin), -1)
-    if dtype is not None:
-        cos, sin = cos.to(dtype), sin.to(dtype)
-    return cos.contiguous(), sin.contiguous(), (-sin).contiguous()
-
-
-def _pack_coefficients(cos, sin, *, interleaved, inverse, grouping=None, dtype=None):
+def _pack_coefficients(cos, sin, *, interleaved, inverse):
     key = None
     # No Python cache mutation in compiled graphs. Inference tensors lack a
     # version counter; bypass caching to avoid stale values after mutation.
@@ -112,27 +81,28 @@ def _pack_coefficients(cos, sin, *, interleaved, inverse, grouping=None, dtype=N
                 _coefficient_key(sin),
                 interleaved,
                 inverse,
-                grouping,
-                dtype,
             )
         except RuntimeError:
             pass
-    if key is not None and key in _COEFFICIENT_CACHE:
+    cached = _COEFFICIENT_CACHE.get(key)
+    if cached is not None:
         _COEFFICIENT_CACHE.move_to_end(key)
-        return _COEFFICIENT_CACHE[key][2:5]
-    packed_cos, packed_sin, backward_sin = _build_coefficients(
-        cos,
-        sin,
-        interleaved=interleaved,
-        inverse=inverse,
-        grouping=grouping,
-        dtype=dtype,
-    )
-    _cache_store(key, (cos, sin), (packed_cos, packed_sin, backward_sin))
-    return packed_cos, packed_sin, backward_sin
+        _, coefficients, _ = cached
+        return coefficients
+    sources = cos, sin
+    cos, sin = cos.float(), sin.float()
+    if inverse:
+        sin = -sin
+    if interleaved:
+        cos, sin = cos.repeat_interleave(2, -1), sin.repeat_interleave(2, -1)
+    else:
+        cos, sin = torch.cat((cos, cos), -1), torch.cat((sin, sin), -1)
+    packed = cos.contiguous(), sin.contiguous(), (-sin).contiguous()
+    _cache_store(key, sources, packed)
+    return packed
 
 
-class _FixedRotaryMul(torch.autograd.Function):
+class _RotaryMulFunction(torch.autograd.Function):
     """Save only fixed coefficients, including cached transpose-rotation sin."""
 
     @staticmethod
@@ -151,7 +121,7 @@ class _FixedRotaryMul(torch.autograd.Function):
         cos, sin, backward_sin = ctx.saved_tensors
         # The transpose of the rotation negates sin, even for non-unit
         # coefficients. Reuse this Function to support higher-order gradients.
-        grad = _FixedRotaryMul.apply(
+        grad = _RotaryMulFunction.apply(
             grad_output.contiguous(),
             cos,
             backward_sin,
@@ -164,8 +134,7 @@ class _FixedRotaryMul(torch.autograd.Function):
 def _supports_fused_layout(shape, coeff_shape, interleaved):
     """Conservative RotaryMul limits for the normalized BSND layout."""
     batch, sequence, heads, dim = shape
-    padded_dim = ((dim + 127) // 128) * 128
-    if min(shape) == 0 or padded_dim >= 896 or batch >= 1000 or heads >= 1000:
+    if min(shape) == 0 or dim % 2 or dim >= 896 or batch >= 1000 or heads >= 1000:
         return False
     if interleaved:
         return batch * heads < 1000 and coeff_shape == (1, sequence, 1, dim // 2)
@@ -176,8 +145,8 @@ def _supports_fused_layout(shape, coeff_shape, interleaved):
     )
 
 
-def _rotary_mul_adapter(x, cos, sin, *, interleaved, inverse):
-    original_cos, original_sin = cos, sin
+def _apply_rotary_mul(x, cos, sin, *, interleaved, inverse):
+    """Normalize BSND layout and rotate at the original width, restoring dtype."""
     value = x
     if x.ndim == 3:
         value = value.unsqueeze(2)
@@ -187,52 +156,9 @@ def _rotary_mul_adapter(x, cos, sin, *, interleaved, inverse):
         cos = cos.reshape((1,) * (4 - cos.ndim) + cos.shape)
         sin = sin.reshape((1,) * (4 - sin.ndim) + sin.shape)
     if not _supports_fused_layout(tuple(value.shape), tuple(cos.shape), interleaved):
-        return rope_torch(
-            x,
-            original_cos,
-            original_sin,
-            interleaved=interleaved,
-            inverse=inverse,
-        )
-    value = value.float()
-    half = x.shape[-1] // 2
-    padding = (-half) % 64
-    grouping = None
-    factor = 128 // x.shape[-1] if x.shape[-1] in (32, 64) else 1
-    if interleaved and factor > 1:
-        if value.shape[2] % factor == 0:
-            grouping = "heads"
-        elif value.shape[2] == 1 and value.shape[1] % factor == 0:
-            grouping = "sequence"
-    cos, sin, backward_sin = _pack_coefficients(
-        cos,
-        sin,
-        interleaved=interleaved,
-        inverse=inverse,
-        grouping=grouping,
-    )
-    if interleaved:
-        # Pair adjacent heads (same position) or single-head tokens (with
-        # individually packed frequencies). Independent rotary pairs never
-        # cross a head/token boundary. No padding or gradient slicing needed.
-        if grouping == "heads":
-            packed = value.reshape(value.shape[0], value.shape[1], value.shape[2] // factor, 128)
-        elif grouping == "sequence":
-            packed = value.reshape(value.shape[0], value.shape[1] // factor, 1, 128)
-        else:
-            packed = F.pad(value, (0, 2 * padding)) if padding else value.contiguous()
-        result = _FixedRotaryMul.apply(packed.contiguous(), cos, sin, backward_sin, True)
-        result = result.reshape(value.shape) if grouping else result[..., : x.shape[-1]]
-    else:
-        if padding:
-            left, right = value.chunk(2, -1)
-            packed = torch.cat((F.pad(left, (0, padding)), F.pad(right, (0, padding))), -1)
-        else:
-            packed = value.contiguous()
-        result = _FixedRotaryMul.apply(packed, cos, sin, backward_sin, False)
-        if padding:
-            left, right = result.chunk(2, -1)
-            result = torch.cat((left[..., :half], right[..., :half]), -1)
+        raise ValueError(f"RotaryMul does not support input {tuple(value.shape)} with coefficients {tuple(cos.shape)}")
+    cos, sin, backward_sin = _pack_coefficients(cos, sin, interleaved=interleaved, inverse=inverse)
+    result = _RotaryMulFunction.apply(value.float().contiguous(), cos, sin, backward_sin, interleaved)
     if x.ndim == 3:
         result = result.squeeze(2)
     return result.to(x.dtype)
@@ -248,40 +174,33 @@ def rope(
     inverse: bool = False,
     inplace: bool = False,
 ) -> torch.Tensor:
-    """Run RotaryMul in FP32, retaining coefficient caching and layout packing."""
+    """Run RotaryMul in FP32 at the original width, retaining coefficient caching."""
     if x.device.type != "npu":
         raise ValueError("Fused RoPE requires NPU tensors")
     if torch_npu is None or not hasattr(torch_npu, "npu_rotary_mul"):
-        raise ModuleNotFoundError("RoPE requires torch_npu.npu_rotary_mul")
-    result = _rotary_mul_adapter(x, cos, sin, interleaved=interleaved, inverse=inverse)
+        raise RuntimeError("AscendC RoPE requires torch_npu.npu_rotary_mul")
+    result = _apply_rotary_mul(x, cos, sin, interleaved=interleaved, inverse=inverse)
     return x.copy_(result) if inplace else result
 
 
 @torch.inference_mode(False)
 @torch.no_grad()
 def _pack_partial_coefficients(cos, sin, *, inverse, dtype):
-    """``(r1, r2)`` for ``inplace_partial_rotary_mul``, from ``[S, rd/2]`` rows.
-
-    That operator's D axis must equal the rope width, so this layout gets none of
-    the 128-wide alignment padding ``_build_coefficients`` applies for RotaryMul:
-    adjacent pairs only, duplicated to cover each pair. It shares
-    ``_COEFFICIENT_CACHE`` -- same key function (so storage reuse and ``_version``
-    staleness behave identically) and the same byte budget.
-
-    As in ``_build_coefficients``, the cached entries must be ordinary tensors:
-    coefficients first built during inference are later saved for backward when
-    the same model resumes training.
-    """
+    """Pack [S, rd/2] rows without padding, using the shared coefficient cache."""
     key = None
     if not torch.compiler.is_compiling():
         try:
             key = (_coefficient_key(cos), _coefficient_key(sin), 'partial', inverse, dtype)
         except RuntimeError:
             pass
-    if key is not None and key in _COEFFICIENT_CACHE:
+    cached = _COEFFICIENT_CACHE.get(key)
+    if cached is not None:
         _COEFFICIENT_CACHE.move_to_end(key)
-        return _COEFFICIENT_CACHE[key][2:4]
+        _, coefficients, _ = cached
+        return coefficients
 
+    # Retain the keyed storage, not the FP32/negated temporaries below.
+    sources = cos, sin
     sequence, half = cos.shape
     cos, sin = cos.float(), sin.float()
     if inverse:
@@ -289,64 +208,36 @@ def _pack_partial_coefficients(cos, sin, *, inverse, dtype):
     width = 2 * half
     r1 = cos.repeat_interleave(2, -1).reshape(1, sequence, 1, width).to(dtype).contiguous()
     r2 = sin.repeat_interleave(2, -1).reshape(1, sequence, 1, width).to(dtype).contiguous()
-    _cache_store(key, (cos, sin), (r1, r2, None))
+    _cache_store(key, sources, (r1, r2))
     return r1, r2
 
 
-def _broadcast_coefficients(cos, sin, rope_x):
-    """Normalize sequence coefficients for batch/head broadcasting."""
-    if cos.ndim != 2:
-        return cos, sin
-    shape = (1, cos.shape[0], *([1] if rope_x.ndim == 4 else []), cos.shape[-1])
-    return cos.reshape(shape), sin.reshape(shape)
-
-
 def _partial_coefficient_pairs(cos, sin, sequence):
-    """Flatten a supported coefficient layout to one ``[S, rd/2]`` row per position.
-
-    ``partial_rope`` accepts what ``inplace_rope`` accepts: the documented
-    ``[S, rd/2]`` rows and the canonical ``[1, S, 1, rd/2]`` broadcast the ``rope``
-    wrapper builds from them. The fused operators index coefficients by position,
-    so any other broadcastable layout returns None and the caller falls back to
-    the reference, which broadcasts on its own.
-    """
+    """Return [S, rd/2] rows, rejecting layouts the partial kernels cannot index."""
     if cos.ndim == 2:
         pairs = cos, sin
     elif cos.ndim == 4 and cos.shape[0] == 1 and cos.shape[2] == 1:
         pairs = cos.reshape(cos.shape[1], cos.shape[-1]), sin.reshape(sin.shape[1], sin.shape[-1])
     else:
-        return None
+        raise ValueError("Fused partial RoPE requires [S,R/2] or [1,S,1,R/2] coefficients")
     positions = pairs[0].shape[0]
     if positions == sequence:
         return pairs
-    if positions == 1:
-        return None
     raise ValueError(f"cos/sin cover {positions} positions but x has {sequence}.")
 
 
-@lru_cache(maxsize=1)
-def _cann_ops():
-    """Resolve both kernels before any in-place write can occur."""
-    try:
-        from cann_ops_transformer import ops
-
-        _ = ops.inplace_partial_rotary_mul, ops.inplace_partial_rotary_mul_backward
-    except Exception as error:
-        # Kernel execution remains outside this availability probe.
-        raise ModuleNotFoundError("CANN partial RoPE requires inplace_partial_rotary_mul and its backward.") from error
-    return ops
-
-
 class _CannPartialRotary(torch.autograd.Function):
-    """In-place partial RoPE saving only coefficients for its fused backward."""
+    """Partial RoPE saving only coefficients for its fused backward."""
 
     @staticmethod
-    def forward(ctx, x, r1, r2, rd):
-        ops = _cann_ops()
+    def forward(ctx, x, r1, r2, rd, inplace):
+        if ops is None:
+            raise RuntimeError("CANN partial RoPE requires cann_ops_transformer")
         ctx.rd = rd
         ctx.save_for_backward(r1, r2)
-        # CANN requires 4-D; [b, s, d] rotates through a view.
-        xin = x if x.dim() == 4 else x.unsqueeze(2)
+        out = x if inplace else x.clone(memory_format=torch.contiguous_format)
+        # Clone inside the Function so input views do not acquire CopySlices.
+        xin = out if out.dim() == 4 else out.unsqueeze(2)
         ops.inplace_partial_rotary_mul(
             xin,
             r1,
@@ -354,13 +245,13 @@ class _CannPartialRotary(torch.autograd.Function):
             rotary_mode="interleave",
             partial_slice=[x.shape[-1] - rd, x.shape[-1]],
         )
-        ctx.mark_dirty(x)
-        return x
+        if inplace:
+            ctx.mark_dirty(x)
+        return out
 
     @staticmethod
     def backward(ctx, grad_output):
         r1, r2 = ctx.saved_tensors
-        ops = _cann_ops()
         dim = grad_output.shape[-1]
         # Other branches or repeated backward may share even contiguous gradients.
         grad_x = grad_output.clone(memory_format=torch.contiguous_format)
@@ -372,47 +263,27 @@ class _CannPartialRotary(torch.autograd.Function):
             rotary_mode="interleave",
             partial_slice=[dim - ctx.rd, dim],
         )
-        return grad_x, None, None, None
-
-
-def cann_partial_rotary(
-    x: torch.Tensor,
-    r1: torch.Tensor,
-    r2: torch.Tensor,
-    rd: int,
-) -> torch.Tensor:
-    """Rotate the trailing ``rd`` channels of ``x`` in place and return ``x``.
-
-    ``r1``/``r2`` must be interleave-packed ``[1, S, 1, rd]`` coefficients in
-    ``x.dtype``. Reject odd or oversized rotary widths and position mismatches
-    before dispatching to the device kernel.
-    """
-    if rd % 2 or rd > x.shape[-1]:
-        raise ValueError(f"invalid rope dim rd={rd} for a tensor with last dim {x.shape[-1]}.")
-    if x.shape[1] != r1.shape[1]:
-        raise ValueError(f"cos/sin cover {r1.shape[1]} positions but x has {x.shape[1]}.")
-    return _CannPartialRotary.apply(x, r1, r2, rd)
+        return grad_x, None, None, None, None
 
 
 @register_op("partial_rope", "ascendc", devices=("npu",))
-def partial_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, *, inverse: bool = False) -> torch.Tensor:
-    """Use CANN partial rotation or RotaryMul for unsupported partial layouts."""
+def partial_rope(
+    x: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    *,
+    inverse: bool = False,
+    inplace: bool = True,
+) -> torch.Tensor:
+    """Use CANN partial rotation, rejecting unsupported inputs or dependencies."""
     rotary_dim = 2 * cos.shape[-1]
-    rope_x = x[..., -rotary_dim:]
-    pairs = _partial_coefficient_pairs(cos, sin, rope_x.shape[1])
-
-    if pairs is not None and x.is_contiguous():
-        try:
-            _cann_ops()
-        except ModuleNotFoundError:
-            pass
-        else:
-            r1, r2 = _pack_partial_coefficients(*pairs, inverse=inverse, dtype=x.dtype)
-            return cann_partial_rotary(x, r1, r2, rotary_dim)
-
-    coeff_cos, coeff_sin = _broadcast_coefficients(cos, sin, rope_x)
-    x[..., -rotary_dim:] = rope(rope_x, coeff_cos, coeff_sin, interleaved=True, inverse=inverse)
-    return x
+    pairs = _partial_coefficient_pairs(cos, sin, x.shape[1])
+    if not x.is_contiguous() or x.numel() == 0:
+        raise ValueError("CANN partial RoPE requires a non-empty contiguous input")
+    if rotary_dim > x.shape[-1]:
+        raise ValueError(f"invalid rope dim rd={rotary_dim} for a tensor with last dim {x.shape[-1]}.")
+    r1, r2 = _pack_partial_coefficients(*pairs, inverse=inverse, dtype=x.dtype)
+    return _CannPartialRotary.apply(x, r1, r2, rotary_dim, inplace)
 
 
 @register_op("inplace_rope", "ascendc", devices=("npu",))
@@ -429,15 +300,10 @@ def inplace_rope(
     rotary_dim = 2 * cos.shape[-1]
     rope_x = x[..., -rotary_dim:]
     if cos.ndim == 2:
-        # Normalize sequence coefficients for batch/head broadcasting.
         coeff_shape = (1, cos.shape[0], *([1] if rope_x.ndim == 4 else []), cos.shape[-1])
-        cos = cos.reshape(coeff_shape)
-        sin = sin.reshape(coeff_shape)
+        cos, sin = cos.reshape(coeff_shape), sin.reshape(coeff_shape)
     rotated = rope(rope_x, cos, sin, interleaved=interleaved, inverse=inverse)
-    if inplace:
-        x[..., -rotary_dim:] = rotated
-        return x
-    out = x.clone()
+    out = x if inplace else x.clone()
     out[..., -rotary_dim:] = rotated
     return out
 
@@ -446,5 +312,5 @@ def inplace_rope(
 def rotary_mul(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
     """Apply native half rotation with full-width coefficients."""
     if torch_npu is None or not hasattr(torch_npu, "npu_rotary_mul"):
-        raise ModuleNotFoundError("rotary_mul requires torch_npu.npu_rotary_mul")
+        raise RuntimeError("AscendC RotaryMul requires torch_npu.npu_rotary_mul")
     return torch_npu.npu_rotary_mul(x, cos, sin)

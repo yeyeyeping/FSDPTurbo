@@ -39,7 +39,7 @@ class _FusedPartialRotaryReplacement:
 def _fused_operator_replacement(monkeypatch):
     """Route the fused leg through the PyTorch replacement and reset the cache."""
     replacement = _FusedPartialRotaryReplacement()
-    monkeypatch.setattr(npu_rope, "_cann_ops", lambda: replacement)
+    monkeypatch.setattr(npu_rope, "ops", replacement)
     npu_rope.clear_rope_cache()
     yield replacement
     npu_rope.clear_rope_cache()
@@ -109,21 +109,16 @@ def test_canonical_broadcast_coefficients_match_two_dimensional_rows(fused_opera
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_layout_without_a_sequence_axis_falls_back_to_the_reference(fused_operator, monkeypatch, dtype):
-    """One rotation shared by every position cannot be indexed; the reference broadcasts it."""
+def test_layout_without_a_sequence_axis_is_rejected(fused_operator, dtype):
+    """A fused partial kernel requires an explicit coefficient row per position."""
     sequence, half, heads, batch = 8, 16, 4, 2
     cos, sin = _coefficients(sequence, half, dtype)
     shared_cos, shared_sin = cos[:1].reshape(1, 1, 1, half), sin[:1].reshape(1, 1, 1, half)
     base = torch.randn(batch, sequence, heads, 2 * half, dtype=dtype)
 
-    # Exercise the layout fallback with CPU storage instead of an NPU kernel.
-    monkeypatch.setattr(npu_rope, "rope", rope_torch)
-
-    reference = inplace_rope_cpu(base.clone(), shared_cos, shared_sin, interleaved=True, inverse=True, inplace=True)
-    got = npu_rope.partial_rope(base.clone(), shared_cos, shared_sin, inverse=True)
-
+    with pytest.raises(ValueError, match="positions"):
+        npu_rope.partial_rope(base.clone(), shared_cos, shared_sin, inverse=True)
     assert not fused_operator.coefficient_shapes
-    _assert_matches_reference(got, reference, dtype)
 
 
 def test_position_count_mismatch_is_rejected(fused_operator):

@@ -51,7 +51,7 @@ def test_triton_rotation_preserves_output_and_shared_input_gradients(monkeypatch
         calls.append(value.shape)
         return value.copy_(rope_eager.inplace_rope(value, cos.unsqueeze(-2), sin.unsqueeze(-2), interleaved=True))
 
-    monkeypatch.setattr(rope_triton, "_get_inplace_rope", lambda: native_rotation)
+    monkeypatch.setattr(rope_triton, "triton_inplace_rope", native_rotation)
     shape = (2, 5, 3, 12) if rank == 4 else (2, 5, 12)
     leaf = torch.randn(shape, requires_grad=True)
     cos, sin = torch.randn(5, 4), torch.randn(5, 4)
@@ -66,27 +66,20 @@ def test_triton_rotation_preserves_output_and_shared_input_gradients(monkeypatch
 
 
 @pytest.mark.parametrize("rotary_available", [False, True])
-def test_partial_rope_missing_triton_preserves_fp32_fallback(monkeypatch, rotary_available):
+def test_partial_rope_missing_triton_raises_without_switching_backend(monkeypatch, rotary_available):
     monkeypatch.setitem(registry._BACKEND_REGISTRY["partial_rope"], "triton", {"cpu": rope_triton.partial_rope})
     registry.set_ops_backend_config({"partial_rope": "triton"})
 
     def missing_kernel(*args, **kwargs):
-        raise ModuleNotFoundError("Optional rotary kernel unavailable")
+        raise RuntimeError("Required rotary kernel unavailable")
 
-    monkeypatch.setattr(rope_triton, "_get_inplace_rope", missing_kernel)
+    monkeypatch.setattr(rope_triton, "triton_inplace_rope", None)
     monkeypatch.setattr(rope_ascendc, "rope", rope_eager.rope if rotary_available else missing_kernel)
     leaf = torch.linspace(-2, 2, 320).reshape(2, 5, 2, 16).to(torch.bfloat16).requires_grad_()
     angles = torch.arange(20, dtype=torch.float32).reshape(5, 4) * 0.12345
     cos, sin = angles.cos(), angles.sin()
-    expected = rope_eager.partial_rope(leaf.clone(), cos, sin, inverse=True)
-    actual = partial_rope(leaf.clone(), cos, sin, inverse=True)
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-    torch.testing.assert_close(
-        torch.autograd.grad(actual.sum(), leaf)[0],
-        torch.autograd.grad(expected.sum(), leaf)[0],
-        rtol=0,
-        atol=0,
-    )
+    with pytest.raises(RuntimeError, match="Triton RoPE requires mindspeed_ops"):
+        partial_rope(leaf.clone(), cos, sin, inverse=True)
 
 
 @pytest.mark.parametrize("layout", ["unbatched", "bsnd", "tnd"])

@@ -102,27 +102,16 @@ def main():
     args_ns = ap.parse_args()
 
     from fsdp_turbo.models.deepseek.deepseek_v41.adapter import build_deepseek_v41_model_args
-    from fsdp_turbo.ops.rope.rope_ascendc import _cann_ops
+    from fsdp_turbo.ops.rope.rope_ascendc import ops
     from fsdp_turbo.utils.device import set_accelerator_compatible
 
     set_accelerator_compatible()
     torch.accelerator.set_device_index(args_ns.device)
     dev = torch.accelerator.current_accelerator()
-    try:
-        _cann_ops()
-        available = True
-    except ModuleNotFoundError:
-        available = False
+    available = ops is not None
     _report(f"device={dev} seq={args_ns.seq} operator_available={available}")
     if not available:
-        # Hard gate.  Without the operator both arms fall back to the reference
-        # path, so the graphs are identical and every tolerance below passes
-        # vacuously -- a false success exactly where a regression matters most.
-        _report(
-            "\n[FAIL] inplace_partial_rotary_mul is unavailable (cann_ops_transformer "
-            "missing or too old): OFF and ON would both run the reference path, so "
-            "this run would not cover the fused operator at all."
-        )
+        _report("\n[FAIL] cann_ops_transformer is unavailable; cannot test fused partial RoPE.")
         return 1
 
     base_args = build_deepseek_v41_model_args(config_path=_MODEL_CONFIG)

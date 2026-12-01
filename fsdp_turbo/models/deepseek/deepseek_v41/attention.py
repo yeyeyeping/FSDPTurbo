@@ -238,7 +238,7 @@ class Attention(nn.Module):
         kernel. The operator locates the trailing rotary block itself, so the
         whole tensor is passed, exactly like the reference `apply_rotary_emb`.
         """
-        return partial_rope(x, freqs_cis.real, freqs_cis.imag, inverse=inverse)
+        return partial_rope(x, freqs_cis.real, freqs_cis.imag, inverse=inverse, inplace=False)
 
     def forward(
         self,
@@ -330,7 +330,6 @@ class Attention(nn.Module):
         )
         if sfa_layout == "TND":
             o = o.reshape(output_shape)
-        o = o.clone()
         o = self._rope_q_o(o, freqs_cis, True)
 
         # wo_a is block-diagonal over groups (each projects only its own heads), hence einsum not
