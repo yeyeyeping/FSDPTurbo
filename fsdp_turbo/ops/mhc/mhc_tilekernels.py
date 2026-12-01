@@ -14,18 +14,67 @@
 
 """Lazy TileKernels mHC post autograd adapter for Ascend 950."""
 
+import logging
 from functools import lru_cache
 
 import torch
 from torch.autograd.function import once_differentiable
 
 from fsdp_turbo.ops.registry import register_op
+from fsdp_turbo.utils.log import log_warning_once
+
+logger = logging.getLogger(__name__)
 
 
 @lru_cache(maxsize=None)
 def _validate_device(device: torch.device) -> None:
     if "950" not in torch.accelerator.get_device_name(device):
         raise ValueError("TileKernels mHC post currently requires Ascend 950.")
+
+
+@lru_cache(maxsize=1)
+def _disable_callee_allocated_outputs() -> None:
+    """Configure caller-owned outputs once if TileLang exposes the required APIs."""
+    try:
+        from tilelang import disable_cache
+        from tilelang.ascend.backend import BACKEND
+        from tilelang.env import env
+
+        get_backend = getattr(env, "get_default_execution_backend", None)
+        if not callable(get_backend) or not callable(disable_cache):
+            raise AttributeError("TileLang execution backend or cache API is unavailable")
+        if get_backend() == "cython":
+            return
+        backends = getattr(BACKEND, "execution_backends", None)
+        if backends is None:
+            raise AttributeError("TileLang execution_backends is unavailable")
+        targets = []
+        for backend in backends:
+            name = getattr(backend, "name", None)
+            if name is None:
+                raise AttributeError("TileLang execution backend name is unavailable")
+            if name == "tvm_ffi":
+                capability = getattr(backend, "supports_callee_allocated_outputs", None)
+                if capability is None:
+                    raise AttributeError("TileLang supports_callee_allocated_outputs is unavailable")
+                if capability:
+                    targets.append(backend)
+    except (ImportError, AttributeError) as error:
+        log_warning_once(
+            logger,
+            "Skipping the TileKernels mHC post caller-owned-output workaround: "
+            f"TileLang internal APIs are unavailable ({error}). "
+            "mHC post will continue with the installed backend's output allocation policy.",
+        )
+        return
+
+    if targets:
+        # Caller-owned outputs avoid the mixed CANN backward DLPack crash.
+        # Disable caching because allocation capabilities are absent from cache keys.
+        disable_cache()
+        for backend in targets:
+            # Mutate the shared frozen spec so compilation and adapters see the change.
+            object.__setattr__(backend, "supports_callee_allocated_outputs", False)
 
 
 class _TileKernelsMhcPostFunction(torch.autograd.Function):
@@ -42,6 +91,7 @@ class _TileKernelsMhcPostFunction(torch.autograd.Function):
                 "packages for Ascend 950. Set ops.mhc_post to eager to use PyTorch."
             ) from error
         # Resolve both kernels before forward so missing backward can fall back.
+        _disable_callee_allocated_outputs()
         ctx.backward_kernel = mhc_post_bwd
         ctx.save_for_backward(x, residual, post, comb)
         return mhc_post_fwd(x, residual, post.unsqueeze(-1), comb)
@@ -68,6 +118,9 @@ def mhc_post(
     Contiguous copies and mix casts remain in the autograd graph. All four
     input gradients are returned in input order. Only first-order gradients
     are supported; kernel input errors propagate without native fallback.
+    The first call disables TileLang caching and callee-owned TVM-FFI outputs
+    process-wide when supported; missing workaround APIs warn and are skipped.
+    Start a fresh process after changing backends.
     """
     _validate_device(residual.device)
     return _TileKernelsMhcPostFunction.apply(

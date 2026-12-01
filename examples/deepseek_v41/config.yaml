@@ -21,6 +21,7 @@ ops:
   partial_rope: triton
   mhc_pre_sinkhorn_premix: ascendc
   mhc_post: ascendc
+  sqrtsoftplus_router: eager  # tilekernels enables the fused router
 
 optimizer:
   optimizer_type: "AdamW"

@@ -11,8 +11,8 @@ from fsdp_turbo.ops import registry
     [
         ("", {}),
         (
-            "ops:\n  mhc_post: eager\n  mhc_pre_sinkhorn_premix: null",
-            {"mhc_post": "eager", "mhc_pre_sinkhorn_premix": None},
+            "ops:\n  mhc_post: eager\n  mhc_pre_sinkhorn_premix: null\n  sqrtsoftplus_router: tilekernels",
+            {"mhc_post": "eager", "mhc_pre_sinkhorn_premix": None, "sqrtsoftplus_router": "tilekernels"},
         ),
         ("ops:\n  mhc_post: tilelang", {"mhc_post": "tilelang"}),
     ],

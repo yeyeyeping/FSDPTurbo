@@ -24,6 +24,7 @@ from torch.utils.checkpoint import checkpoint
 
 from fsdp_turbo.ops.rms_norm import rms_norm
 from fsdp_turbo.ops.rope import inplace_rope
+from fsdp_turbo.ops.sqrtsoftplus_router import sqrtsoftplus_router
 
 from .activation import limited_swiglu, silu_mul
 from .engram import Engram, EngramLayout
@@ -192,6 +193,16 @@ class Gate(nn.Module):
     def forward(self, x: torch.Tensor, image_mask: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         """x: [n, dim]; image_mask: [n] bool, True for tokens inside an image span."""
         scores = linear(x.float(), self.weight.float()) / self.gate_temp
+        if self.score_func == "sqrtsoftplus" and self.norm_topk_prob and self.topk > 1:
+            use_image_bias = image_mask is not None and self.bias_vl is not None
+            return sqrtsoftplus_router(
+                scores,
+                self.bias,
+                self.topk,
+                self.route_scale,
+                self.bias_vl if use_image_bias else None,
+                image_mask if use_image_bias else None,
+            )
         if self.score_func == "softmax":
             scores = scores.softmax(dim=-1)
         elif self.score_func == "sigmoid":

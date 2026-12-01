@@ -210,6 +210,7 @@ SparseFlashMla路径时，设置`FSDP_TURBO_CMP_MASK_MODE_WITHOUT_KV=3`；<term>
 | SparseLightningIndexerKLLossGrad 融合算子 | `model.indexer_loss_coeff` 默认为 `0.0`，设为正值时启用辅助梯度。`model.use_fused_lightning_indexer_loss` 默认为 `false`，使用 PyTorch；设为 `true` 时优先使用融合 SLIG，缺少算子或输入形状不受支持时回退到 PyTorch。 |
 | LightningIndexerKLLoss 融合算子 | 设置 `model.track_indexer_kl_loss: true` 且 `model.indexer_loss_coeff > 0`，在日志步记录 `Indexer KL`。`model.use_fused_indexer_kl_loss` 控制 KL 标量计算：默认 `true`，优先使用融合算子，不支持时回退；设为 `false` 时使用输入设备上的 PyTorch 实现。指标按有效 query 取平均、跨层求和并乘以 `indexer_loss_coeff`，不参与梯度计算。 |
 | MhcPreSinkhornPremix/MhcPost融合算子 | 顶层`ops.mhc_pre_sinkhorn_premix`和`ops.mhc_post`设为`ascendc`；设为`eager`使用PyTorch实现 |
+| TileKernels sqrtsoftplus router | 设置顶层`ops.sqrtsoftplus_router: tilekernels`，支持归一化sqrtsoftplus路由且topk>1；显式`eager`保留PyTorch路径，省略配置自动选择。详见[TileKernels](../../docs/zh/features/tilekernels.md#sqrtsoftplus-router) |
 | TileKernels MhcPost | Ascend 950PR&950DT系列产品可选；设置顶层`ops.mhc_post: tilekernels`，仅替换post |
 | Engram Gate后端 | `model.engram_gate_impl`取`eager`（默认）、`pypto`或`tilekernels`；TileKernels在Ascend 950PR&950DT系列产品上保留查表与WKV、仅替换gate |
 | Clipped SwiGLU 前反向融合 | 可选；设置 `model.use_fused_clipped_swiglu: true`，模型的 `swiglu_limit` 必须大于 0 |

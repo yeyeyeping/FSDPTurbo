@@ -8,6 +8,7 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import torch
 import torch.nn.functional as F
 from torch import nn
 
@@ -170,3 +171,66 @@ def test_model_args_preserves_partial_rope_default_and_copies_selections(selecti
     assert args.ops == {**selections, "partial_rope": expected}
     assert args.ops is not selections
     assert selections == original
+
+
+@pytest.mark.parametrize(
+    "score_func,norm_topk_prob,topk,uses_router",
+    [
+        ("sqrtsoftplus", True, 2, True),
+        ("softmax", True, 2, False),
+        ("sqrtsoftplus", False, 2, False),
+        ("sqrtsoftplus", True, 1, False),
+    ],
+)
+def test_gate_routes_only_normalized_sqrtsoftplus(
+    layers_module, monkeypatch, score_func, norm_topk_prob, topk, uses_router
+):
+    layers, _ = layers_module
+    router = Mock(return_value=(object(), object()))
+    monkeypatch.setattr(layers, "sqrtsoftplus_router", router)
+    gate = SimpleNamespace(
+        weight=torch.eye(4),
+        gate_temp=2.0,
+        score_func=score_func,
+        norm_topk_prob=norm_topk_prob,
+        topk=topk,
+        route_scale=2.5,
+        bias=torch.zeros(4),
+        bias_vl=torch.ones(4),
+    )
+    inputs = torch.arange(8, dtype=torch.float32).reshape(2, 4)
+    image_mask = torch.tensor([False, True])
+    result = layers.Gate.forward(gate, inputs, image_mask)
+    if uses_router:
+        assert result is router.return_value
+        router.assert_called_once()
+        logits, bias, actual_topk, scale, bias_vl, mask = router.call_args.args
+        torch.testing.assert_close(logits, inputs / 2)
+        assert bias is gate.bias and bias_vl is gate.bias_vl and mask is image_mask
+        assert actual_topk == topk and scale == gate.route_scale
+    else:
+        router.assert_not_called()
+        assert result[0].shape == (2, topk)
+
+
+@pytest.mark.parametrize(
+    "cp_size,backend,rejected",
+    [(2, "tilekernels", True), (1, "tilekernels", False), (2, "eager", False), (2, None, False)],
+)
+def test_native_cp_validates_router_in_model_adapter(monkeypatch, cp_size, backend, rejected):
+    from fsdp_turbo.models.deepseek.deepseek_v41.adapter import DeepseekV41ForCausalLMAdapter
+
+    adapter = SimpleNamespace(
+        model_args=ModelArgs(ops={"sqrtsoftplus_router": backend}),
+        tnd_context_parallel=None,
+        _kv_cp_group=None,
+    )
+    group = object()
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda actual_group: cp_size)
+    if rejected:
+        with pytest.raises(ValueError, match="ops.sqrtsoftplus_router=tilekernels"):
+            DeepseekV41ForCausalLMAdapter.set_context_parallel_group(adapter, group)
+        assert adapter._kv_cp_group is None
+    else:
+        DeepseekV41ForCausalLMAdapter.set_context_parallel_group(adapter, group)
+        assert adapter._kv_cp_group is (group if cp_size > 1 else None)

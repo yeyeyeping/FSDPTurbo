@@ -214,12 +214,16 @@ class DeepseekV41ForCausalLMAdapter(nn.Module):
 
         The adapter passes this group to every attention layer and to CP loss.
         A single-rank group retains the ordinary training/inference path.
+        Multi-rank BSND CP rejects an explicitly selected TileKernels router.
         """
         if group is None:
             raise ValueError("Native KV-AllGather CP requires an explicit process group.")
         if self.tnd_context_parallel is not None:
             raise ValueError("native BSND CP cannot be combined with packed-TND CP.")
-        self._kv_cp_group = group if torch.distributed.get_world_size(group) > 1 else None
+        cp_size = torch.distributed.get_world_size(group)
+        if cp_size > 1 and self.model_args.ops.get("sqrtsoftplus_router") == "tilekernels":
+            raise ValueError("DeepSeek-V4.1 BSND CP does not support ops.sqrtsoftplus_router=tilekernels.")
+        self._kv_cp_group = group if cp_size > 1 else None
 
     def set_tnd_context_parallel(self, runtime: TNDRuntime) -> list[nn.Module]:
         """Attach the packed-TND runtime to every attention layer.

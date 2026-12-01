@@ -5,7 +5,7 @@ These tests validate adapter/autograd contracts, not native kernel numerics.
 """
 
 import sys
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -69,8 +69,43 @@ def test_mhc_post_eager_forward_and_all_gradients(batch, seqlength, dtype):
     _assert_forward_and_gradients(mhc_post, _make_inputs(batch, seqlength, dtype, noncontiguous=True))
 
 
+@pytest.fixture(name="tilelang_api")
+def fixture_tilelang_api(monkeypatch):
+    # Stub external APIs while exercising capability detection and caching.
+    package = ModuleType("tilelang")
+    package.__path__ = []
+    package.disable_cache = Mock()
+    ascend = ModuleType("tilelang.ascend")
+    ascend.__path__ = []
+    backend_module = ModuleType("tilelang.ascend.backend")
+    backend = SimpleNamespace(name="tvm_ffi", supports_callee_allocated_outputs=True)
+    other_backend = SimpleNamespace(name="other", supports_callee_allocated_outputs=True)
+    backend_module.BACKEND = SimpleNamespace(execution_backends=[other_backend, backend])
+    env_module = ModuleType("tilelang.env")
+    env = SimpleNamespace(get_default_execution_backend=Mock(return_value="auto"))
+    env_module.env = env
+    package.ascend = ascend
+    package.env = env_module
+    ascend.backend = backend_module
+    for name, module in (
+        ("tilelang", package),
+        ("tilelang.ascend", ascend),
+        ("tilelang.ascend.backend", backend_module),
+        ("tilelang.env", env_module),
+    ):
+        monkeypatch.setitem(sys.modules, name, module)
+    return SimpleNamespace(
+        package=package,
+        backend_module=backend_module,
+        backend=backend,
+        other_backend=other_backend,
+        env=env,
+    )
+
+
 @pytest.fixture(name="tilekernels_adapter")
-def fixture_tilekernels_adapter(monkeypatch):
+def fixture_tilekernels_adapter(monkeypatch, tilelang_api):
+    mhc_tilekernels._disable_callee_allocated_outputs.cache_clear()
     mhc_tilekernels._validate_device.cache_clear()
     monkeypatch.setattr(torch.accelerator, "get_device_name", lambda device: "Ascend950", raising=False)
 
@@ -99,6 +134,7 @@ def fixture_tilekernels_adapter(monkeypatch):
     monkeypatch.setitem(sys.modules, "tile_kernels", package)
     monkeypatch.setitem(sys.modules, "tile_kernels.mhc", kernels)
     yield mhc_tilekernels, kernels
+    mhc_tilekernels._disable_callee_allocated_outputs.cache_clear()
     mhc_tilekernels._validate_device.cache_clear()
 
 
@@ -112,9 +148,18 @@ def fixture_tilekernels_adapter(monkeypatch):
     ids=["fp32_contiguous", "bf16_strided", "bf16_mixes_strided"],
 )
 def test_mhc_post_tilekernels_forward_and_all_gradients(
-    tilekernels_adapter, monkeypatch, dtype, mix_dtype, noncontiguous
+    tilekernels_adapter, tilelang_api, monkeypatch, dtype, mix_dtype, noncontiguous
 ):
     adapter, kernels = tilekernels_adapter
+    forward = kernels.mhc_post_fwd.side_effect
+
+    def checked_forward(*args):
+        tilelang_api.package.disable_cache.assert_called_once_with()
+        assert tilelang_api.backend.supports_callee_allocated_outputs is False
+        assert tilelang_api.other_backend.supports_callee_allocated_outputs is True
+        return forward(*args)
+
+    kernels.mhc_post_fwd.side_effect = checked_forward
     # Exercise the real adapter through dispatch using CPU storage for the kernels.
     monkeypatch.setitem(registry._BACKEND_REGISTRY["mhc_post"], "tilekernels", {"cpu": adapter.mhc_post})
     # Dispatch must use the input device even when the default accelerator differs.
@@ -126,6 +171,9 @@ def test_mhc_post_tilekernels_forward_and_all_gradients(
 
     inputs = _make_inputs(dtype=dtype, mix_dtype=mix_dtype, noncontiguous=noncontiguous)
     _assert_forward_and_gradients(call if noncontiguous else mhc_post, inputs)
+    adapter._disable_callee_allocated_outputs()
+    tilelang_api.env.get_default_execution_backend.assert_called_once_with()
+    tilelang_api.package.disable_cache.assert_called_once_with()
     kernels.mhc_post_fwd.assert_called_once()
     kernels.mhc_post_bwd.assert_called_once()
 
@@ -155,3 +203,51 @@ def test_mhc_post_tilekernels_kernel_errors_propagate(tilekernels_adapter, phase
     with pytest.raises(RuntimeError, match="kernel execution failed"):
         adapter.mhc_post(*_make_inputs()).sum().backward()
     kernel.assert_called_once()
+
+
+@pytest.mark.parametrize("mode", ["cython", "already_disabled", "no_tvm_ffi"])
+def test_mhc_workaround_preserves_unaffected_backends(tilekernels_adapter, tilelang_api, monkeypatch, mode):
+    adapter, _ = tilekernels_adapter
+    warning = Mock()
+    monkeypatch.setattr(adapter, "log_warning_once", warning)
+    if mode == "cython":
+        tilelang_api.env.get_default_execution_backend.return_value = "cython"
+    elif mode == "already_disabled":
+        tilelang_api.backend.supports_callee_allocated_outputs = False
+    else:
+        tilelang_api.backend_module.BACKEND.execution_backends = [tilelang_api.other_backend]
+    adapter._disable_callee_allocated_outputs()
+    tilelang_api.package.disable_cache.assert_not_called()
+    assert tilelang_api.other_backend.supports_callee_allocated_outputs is True
+    assert tilelang_api.backend.supports_callee_allocated_outputs is (mode != "already_disabled")
+    warning.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "owner,attribute",
+    [
+        ("package", "disable_cache"),
+        ("backend_module", "BACKEND"),
+        ("env", "get_default_execution_backend"),
+        ("backend", "name"),
+        ("backend", "supports_callee_allocated_outputs"),
+    ],
+)
+def test_mhc_workaround_missing_api_warns_and_keeps_post_available(
+    tilekernels_adapter, tilelang_api, monkeypatch, owner, attribute
+):
+    adapter, kernels = tilekernels_adapter
+    warning = Mock()
+    monkeypatch.setattr(adapter, "log_warning_once", warning)
+    disable_cache = tilelang_api.package.disable_cache
+    monkeypatch.delattr(getattr(tilelang_api, owner), attribute)
+    _assert_forward_and_gradients(adapter.mhc_post, _make_inputs())
+    adapter._disable_callee_allocated_outputs()
+    warning.assert_called_once()
+    assert warning.call_args.args[0] is adapter.logger
+    assert "Skipping the TileKernels mHC post caller-owned-output workaround" in warning.call_args.args[1]
+    assert "will continue" in warning.call_args.args[1]
+    disable_cache.assert_not_called()
+    assert tilelang_api.other_backend.supports_callee_allocated_outputs is True
+    kernels.mhc_post_fwd.assert_called_once()
+    kernels.mhc_post_bwd.assert_called_once()
