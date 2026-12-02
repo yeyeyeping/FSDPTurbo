@@ -1,4 +1,4 @@
-"""Training cache capacity and lazy decode storage must preserve model behavior."""
+"""Full-sequence workspaces must preserve values and gradients across input shapes."""
 
 import pytest
 import torch
@@ -21,7 +21,6 @@ def _backend_config(monkeypatch):
 
 def _args(**overrides):
     values = dict(
-        max_batch_size=4,
         max_seq_len=32,
         dim=8,
         head_dim=4,
@@ -74,18 +73,18 @@ def test_compressor_training_cache_uses_actual_local_shape(monkeypatch):
     assert set(model.state_dict()) == state_keys
 
 
-def test_compressor_decode_preserves_cache_between_steps(monkeypatch):
+def test_compressor_eval_uses_current_input_capacity(monkeypatch):
     monkeypatch.setattr(compressor_module, "compressor", _fake_compressor)
     model = Compressor(_args(max_seq_len=4096), 0).eval()
     assert model.state_cache is None
     with torch.no_grad():
         model(torch.randn(1, 3, 8), 0)
         cache = model.state_cache
-        assert cache.shape == (17, 1024, 8)  # Configured batch=4, four blocks per sample, plus sentinel.
-        cache.fill_(7)
-        model(torch.randn(1, 1, 8), 3)
+        assert cache.shape == (2, 1024, 8)
+        model(torch.randn(1, 3, 8), 0)
         assert model.state_cache is cache
-        assert torch.all(cache == 7)
+        model(torch.randn(2, 1026, 8), 0)
+        assert model.state_cache.shape == (5, 1024, 8)
     model.train()
     model(torch.randn(1, 2, 8), 0)
     assert model.state_cache.shape == (2, 1024, 8)
@@ -119,22 +118,17 @@ def test_compressor_preserves_fp32_projection_and_gradients(dtype, ratio, seed):
 
 @pytest.mark.parametrize("ratio", [2, 4])
 @torch.no_grad()
-def test_compressor_decode_matches_prefill_across_blocks(ratio):
+def test_compressor_full_sequence_batches_match_independent_samples(ratio):
     torch.manual_seed(42)
     model = Compressor(_args(max_seq_len=2048, compress_ratios=(ratio,)), 0).eval()
     for parameter in model.parameters():
         parameter.uniform_(-0.2, 0.2)
     inputs = torch.randn(2, 1024 + ratio, 8, dtype=torch.bfloat16)
     expected = model(inputs, 0)
-    prefix = model(inputs[:, :1023], 0)
-    parts = [prefix]
-    for position in range(1023, inputs.shape[1]):
-        output = model(inputs[:, position : position + 1], position)
-        if (position + 1) % ratio:
-            assert output is None
-        else:
-            parts.append(output)
-    torch.testing.assert_close(torch.cat(parts, dim=1), expected)
+    parts = [model(sample.unsqueeze(0), 0) for sample in inputs]
+    torch.testing.assert_close(torch.cat(parts, dim=0), expected)
+    model(inputs[:, :ratio], 0)
+    torch.testing.assert_close(model(inputs, 0), expected)
 
 
 def test_ratio_one_preserves_plain_projection():
@@ -148,38 +142,32 @@ def test_ratio_one_preserves_plain_projection():
 
 
 @torch.no_grad()
-def test_attention_and_indexer_reuse_decode_caches():
+def test_attention_and_indexer_full_sequences_do_not_reuse_history():
     torch.manual_seed(19)
     attention = Attention(0, _args()).float()
     for parameter in attention.parameters():
         parameter.uniform_(0.1, 0.2)
     inputs = torch.randn(1, 4, 8)
 
-    def compressed_kv(tokens, start):
+    def compressed_kv(tokens):
+        shared_attn.reset()
         query_latent = attention.q_norm(attention.wq_a(tokens))
-        kv, _ = attention._compress_kv(tokens, query_latent, start, offset=0)
+        kv, _ = attention._compress_kv(tokens, query_latent, 0, offset=0)
         return kv
 
     saved_state = shared_attn.snapshot()
     try:
-        shared_attn.reset()
-        expected_kv = compressed_kv(inputs, 0)
+        expected_kv = compressed_kv(inputs)
         expected_keys = shared_attn.index_k
-        assert attention.compress_kv_cache is None
-        assert attention.indexer.k_cache is None
+        expected_window, expected_indices = attention._window_kv(inputs, attention.freqs_cis[:4], 0)
 
-        shared_attn.reset()
         attention.eval()
-        compressed_kv(inputs[:, :3], 0)
-        kv_cache = attention.compress_kv_cache
-        key_cache = attention.indexer.k_cache
-        assert kv_cache is not None and key_cache is not None
-
-        # The fourth token completes the second compression group.
-        actual_kv = compressed_kv(inputs[:, 3:], 3)
-        assert attention.compress_kv_cache is kv_cache
-        assert attention.indexer.k_cache is key_cache
+        compressed_kv(torch.randn(2, 6, 8))
+        actual_kv = compressed_kv(inputs)
         torch.testing.assert_close(actual_kv, expected_kv)
-        torch.testing.assert_close(key_cache[:1, :2], expected_keys)
+        torch.testing.assert_close(shared_attn.index_k, expected_keys)
+        actual_window, actual_indices = attention._window_kv(inputs, attention.freqs_cis[:4], 0)
+        torch.testing.assert_close(actual_window, expected_window)
+        torch.testing.assert_close(actual_indices, expected_indices)
     finally:
         shared_attn.restore(saved_state)

@@ -9,9 +9,8 @@ from fsdp_turbo.models.deepseek.deepseek_v41.engram.host_offload_engram import (
 
 
 def _build_table() -> HostOffloadEngram:
-    # No shard_(): the buffer is created only when an EP mesh is attached, so
-    # gradient bookkeeping can be exercised on CPU without CANN operators.
-    return HostOffloadEngram(2048, 128, layer_id=1, num_max_tokens_per_rank=16)
+    # Gradient bookkeeping needs neither EP materialization nor a CANN lookup.
+    return HostOffloadEngram(2048, 128, layer_id=1)
 
 
 def _eager_reduce(parts, weight_shape):

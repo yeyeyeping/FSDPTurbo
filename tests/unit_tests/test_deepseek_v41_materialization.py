@@ -89,7 +89,7 @@ def test_materialized_model_accepts_strict_hf_weights(tmp_path, recwarn):
 @pytest.mark.parametrize("has_local_storage", [False, True])
 def test_materialization_leaves_host_engram_storage_untouched(has_local_storage):
     model = nn.Module()
-    model.engram = HostOffloadEngram(2048, 128, layer_id=1, num_max_tokens_per_rank=16)
+    model.engram = HostOffloadEngram(2048, 128, layer_id=1)
     if has_local_storage:
         # Represent a table whose EP hook has already allocated a small local shard.
         model.engram.weight = nn.Parameter(torch.full((2, 128), 7.0, dtype=torch.bfloat16))

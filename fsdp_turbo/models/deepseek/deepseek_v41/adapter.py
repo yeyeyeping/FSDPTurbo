@@ -119,10 +119,23 @@ class DeepseekV41ForCausalLMAdapter(nn.Module):
         self.enable_chunk_loss = chunk_loss
         self.chunk_size = chunk_loss_size
         self._kv_cp_group: torch.distributed.ProcessGroup | None = None
+        self._gradient_offload_tables = tuple(
+            module for module in backbone.modules() if isinstance(module, HostOffloadEngram)
+        )
         # The two CP modes are exclusive.
         self.tnd_context_parallel = None
         if chunk_loss:
             apply_chunkloss_module(backbone.head)
+
+    @torch.no_grad()
+    def offload_gradients(self) -> None:
+        """Synchronously merge Host Engram gradients on CPU after each backward.
+
+        Releases deferred device tensors before the next microbatch. Models
+        without Host Engram tables have no gradients to offload.
+        """
+        for table in self._gradient_offload_tables:
+            table.pending_sparse_grad()
 
     def _cp_chunk_loss_function(self, hidden_states, head_weight, head_bias, labels, *, group):
         """Compute globally normalized CP chunk loss inside the FSDP-managed head call."""
@@ -520,6 +533,8 @@ def build_deepseek_v41_model(
     backend; its dependency is loaded on the first projection call.
     ``use_tnd_vision_flash_attn`` packs isolated images into one fused call.
     ``engram_gate_impl`` selects reference, PyPTO-Pro or TileKernels gating.
+    ``offload_gradients()`` synchronously offloads all Host Engram gradients
+    after each microbatch backward when called by the training loop.
     ``ops`` selects implementation backends per operator. None preserves
     model_args.ops. Missing/None partial_rope selects eager to retain FP32
     coefficients; other missing/None entries use default backend priority.
@@ -590,6 +605,41 @@ def _materialize_parameters(model: nn.Module, device: torch.device) -> None:
             module.register_parameter(name, materialized_parameters[parameter_id])
 
 
+def _init_expert_weight(
+    parameter: torch.Tensor,
+    local_name: str,
+    *,
+    standard_deviation: float,
+    depth_std: float,
+    input_major: bool,
+) -> None:
+    """Sample in linear layout to preserve seeded values, then restore parameter layout."""
+    linear_weight = parameter
+    if input_major:
+        linear_weight = torch.empty_like(parameter.transpose(1, 2), memory_format=torch.contiguous_format)
+
+    if local_name == "gate_up_proj":
+        nn.init.normal_(linear_weight, mean=0.0, std=standard_deviation)
+        if standard_deviation != 0:
+            local_parameter = linear_weight
+            global_row_offset = 0
+            if isinstance(linear_weight, DTensor):
+                local_parameter = linear_weight.to_local()
+                _, global_offset = compute_local_shape_and_global_offset(
+                    linear_weight.shape, linear_weight.device_mesh, linear_weight.placements
+                )
+                global_row_offset = global_offset[1]
+            # Scale only the local intersection with the global up half.
+            global_up_start = linear_weight.shape[1] // 2
+            local_up_start = max(global_up_start - global_row_offset, 0)
+            local_parameter[:, local_up_start:].mul_(depth_std / standard_deviation)
+    else:
+        nn.init.normal_(linear_weight, mean=0.0, std=depth_std)
+
+    if input_major:
+        parameter.copy_(linear_weight.transpose(1, 2))
+
+
 @torch.no_grad()
 def _init_weights(
     module: nn.Module,
@@ -645,25 +695,18 @@ def _init_weights(
                 a=-3.0 * output_std,
                 b=3.0 * output_std,
             )
-        elif isinstance(module, reference_model.DeepSeekV41Experts):
-            depth_std = _depth_std(layer_ids[id(module)], standard_deviation)
-            if local_name == "gate_up_proj":
-                nn.init.normal_(parameter, mean=0.0, std=standard_deviation)
-                if standard_deviation != 0:
-                    local_parameter = parameter
-                    global_row_offset = 0
-                    if isinstance(parameter, DTensor):
-                        local_parameter = parameter.to_local()
-                        _, global_offset = compute_local_shape_and_global_offset(
-                            parameter.shape, parameter.device_mesh, parameter.placements
-                        )
-                        global_row_offset = global_offset[1]
-                    # Scale only the local intersection with the global up half.
-                    global_up_start = parameter.shape[1] // 2
-                    local_up_start = max(global_up_start - global_row_offset, 0)
-                    local_parameter[:, local_up_start:].mul_(depth_std / standard_deviation)
-            else:
-                nn.init.normal_(parameter, mean=0.0, std=depth_std)
+        elif isinstance(module, reference_model.DeepSeekV41Experts) or (
+            module_name.endswith(".ffn.experts") and local_name in {"gate_up_proj", "down_proj"}
+        ):
+            from .experts import _uses_mxfp8_layout
+
+            _init_expert_weight(
+                parameter,
+                local_name,
+                standard_deviation=standard_deviation,
+                depth_std=_depth_std(layer_ids[id(module)], standard_deviation),
+                input_major=_uses_mxfp8_layout(module),
+            )
         elif (f"{module_name}.{local_name}" if module_name else local_name).endswith(
             (".ffn.gate.weight", ".ffn.shared_experts.w2.weight", ".ffn.shared_experts.w3.weight")
         ):

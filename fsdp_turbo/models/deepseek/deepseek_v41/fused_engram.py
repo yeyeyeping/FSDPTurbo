@@ -14,6 +14,8 @@
 
 """DS4.1 Engram variant wired to the fused operator through the ops layer."""
 
+import torch
+
 from fsdp_turbo.ops.engram import fused_engram_wkv
 
 from .engram import Engram
@@ -22,7 +24,8 @@ from .engram import Engram
 class FusedEngram(Engram):
     """Engram variant whose wkv gating runs through the fused NPU kernels."""
 
-    def forward(self, x, hash_ids, token_mask=None):
+    def forward(self, x: torch.Tensor, hash_ids: torch.Tensor, token_mask: torch.Tensor | None = None) -> torch.Tensor:
+        """Fetch n-grams and apply the fused projection and residual gate."""
         memory = self.embed(hash_ids).flatten(-2).to(dtype=x.dtype)
         return fused_engram_wkv(
             x,

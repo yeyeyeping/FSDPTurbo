@@ -565,9 +565,6 @@ class _MultimodalCollator:
 
     def _collate_bsnd_documents(self, documents, image_module):
         parts, lengths, _ = self._process_packed_documents(documents, image_module)
-        max_batch_size = getattr(getattr(self.processor, "model_args", None), "max_batch_size", None)
-        if max_batch_size is not None and len(parts) > max_batch_size:
-            raise ValueError(f"BSND pack has {len(parts)} documents, but model.max_batch_size={max_batch_size}.")
         padded_length = max(lengths)
         pad_token_id = getattr(self.processor.tokenizer, "pad_token_id", None)
         if pad_token_id is None:

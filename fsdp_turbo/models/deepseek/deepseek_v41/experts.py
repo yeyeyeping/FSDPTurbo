@@ -22,6 +22,14 @@ from torch import nn
 from .activation import limited_swiglu
 
 
+def _uses_mxfp8_layout(module: nn.Module) -> bool:
+    """Identify converted MXFP8 experts whose parameters use input-major storage."""
+    from fsdp_turbo.quantization import MXFP8GMMConfig
+
+    config = getattr(module, "_quant_config", None)
+    return MXFP8GMMConfig is not None and isinstance(config, MXFP8GMMConfig) and config.quant_format == "MXFP8"
+
+
 def _use_fused_permute(hidden_states, global_indices):
     # Keep both local permutation pairs on the same backend. Empty send or
     # receive buffers retain eager routing, but must still enter AllToAll.

@@ -29,8 +29,8 @@ from .utils import _packed_sequence_lengths, _sequence_slices
 class Compressor(nn.Module):
     """Pools `compress_ratio` consecutive tokens into one KV latent with a learned softmax gate.
 
-    Returns the latent before RoPE, or None while a group is still filling up -- so during decode it
-    only yields every `compress_ratio` steps, holding the partial group in `state_cache`.
+    Returns complete groups before RoPE, or None when the input contains no complete group.
+    The state buffers are reusable operator workspace sized for the current input.
     Pre-RoPE is deliberate: the indexer needs the unrotated form, so Attention rotates afterwards.
     """
 
@@ -47,10 +47,6 @@ class Compressor(nn.Module):
         if compress_ratio > 1:
             self.wgate = Linear(args.dim, head_dim, dtype=torch.float32)
             self.state_block_size = min(args.max_seq_len, 1024)
-            self._decode_table_shape = (
-                args.max_batch_size,
-                math.ceil(args.max_seq_len / self.state_block_size),
-            )
             # Training receives CP-local tokens; defer storage until their actual shape is known.
             self.register_buffer("state_cache", None, persistent=False)
             self.register_buffer("state_block_table", None, persistent=False)
@@ -59,7 +55,7 @@ class Compressor(nn.Module):
     def forward(
         self, x: torch.Tensor, start_pos: int, *, cu_seqlens: torch.Tensor | None = None
     ) -> torch.Tensor | None:
-        """Compress complete groups without crossing packed document boundaries."""
+        """Compress complete sequences from position zero, without crossing packed document boundaries."""
         bsz, seqlen, _ = x.size()
         ratio, dtype = self.compress_ratio, x.dtype
         packed_lengths = _packed_sequence_lengths(seqlen, cu_seqlens) if start_pos == 0 else None
@@ -74,33 +70,28 @@ class Compressor(nn.Module):
             return self.norm(self.wkv(x))
 
         positions = torch.full((bsz,), start_pos, dtype=torch.int32, device=x.device)
-        used_state_blocks = math.ceil((start_pos + seqlen) / self.state_block_size)
-        table_shape = (bsz, used_state_blocks) if self.training and start_pos == 0 else self._decode_table_shape
+        blocks_per_sequence = math.ceil(seqlen / self.state_block_size)
+        table_shape = (bsz, blocks_per_sequence)
         if self.state_block_table is None or self.state_block_table.shape != table_shape:
             state_blocks = math.prod(table_shape)
-            # Block zero is reserved by the operator; inference keeps its full decode capacity.
+            # Block zero is reserved by the operator.
             self.state_cache = x.new_zeros(
                 1 + state_blocks, self.state_block_size, 2 * self.head_dim, dtype=torch.float32
             )
             self.state_block_table = torch.arange(1, 1 + state_blocks, dtype=torch.int32, device=x.device).reshape(
                 table_shape
             )
-        state_block_table = self.state_block_table[:bsz, :used_state_blocks].contiguous()
         compressed = compressor(
             x,
             self.wkv.weight,
             self.wgate.weight,
             self.state_cache,
-            state_block_table,
+            self.state_block_table,
             self.ape,
             compress_ratio=ratio,
             start_pos=positions,
         )
-        if start_pos == 0:
-            complete_groups = seqlen // ratio
-            if complete_groups == 0:
-                return None
-            compressed = compressed[:, :complete_groups]
-        elif (start_pos + seqlen) % ratio != 0:
+        complete_groups = seqlen // ratio
+        if complete_groups == 0:
             return None
-        return self.norm(compressed.to(dtype))
+        return self.norm(compressed[:, :complete_groups].to(dtype))

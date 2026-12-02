@@ -25,24 +25,10 @@ remains available.
 from __future__ import annotations
 
 import logging
-from typing import Any
 
 import torch
 import torch.distributed as dist
 from torch import nn
-from torch._library.opaque_object import register_opaque_type
-
-try:
-    from torch._custom_class_base import CustomClassBase as _OpaqueHandleBase
-except ImportError:
-    try:
-        from torch._opaque_base import OpaqueBase as _OpaqueHandleBase
-    except ImportError:
-        try:
-            from torch._library.opaque_object import OpaqueBase as _OpaqueHandleBase
-        except ImportError:
-            _OpaqueHandleBase = object
-
 
 from fsdp_turbo.utils.log import print_rank
 
@@ -64,144 +50,71 @@ def _dedicated_engram_group(ep_group, layer_id):
     return group
 
 
-class _BufferHandle(_OpaqueHandleBase):
-    def __init__(self, value: Any = None):
-        self.value = value
-        self._fetch_contexts = {}
-        self._next_fetch_token = 0
-
-    def store_fetch_context(self, context):
-        token = self._next_fetch_token
-        self._next_fetch_token += 1
-        self._fetch_contexts[token] = context
-        return token
-
-    def pop_fetch_context(self, token):
-        try:
-            return self._fetch_contexts.pop(token)
-        except KeyError as error:
-            raise RuntimeError(f"Unknown or already consumed Engram fetch token: {token}") from error
-
-    def __eq__(self, other):
-        return isinstance(other, _BufferHandle) and self.value is other.value
-
-    def __hash__(self):
-        return 0 if self.value is None else id(self.value)
-
-    def __fx_repr__(self):
-        return "_BufferHandle()", {"_BufferHandle": _BufferHandle}
-
-
-class _TableHandle(_OpaqueHandleBase):
-    def __init__(self, value: Any = None):
-        self.value = value
-
-    def __eq__(self, other):
-        return isinstance(other, _TableHandle) and self.value is other.value
-
-    def __hash__(self):
-        return 0 if self.value is None else id(self.value)
-
-    def __fx_repr__(self):
-        return "_TableHandle()", {"_TableHandle": _TableHandle}
-
-
-register_opaque_type(_BufferHandle, typ="reference")
-register_opaque_type(_TableHandle, typ="reference")
-
-
-@torch.library.custom_op("fsdp_turbo_engram::fetch", mutates_args="unknown")
-def _fetch(
-    weight: torch.Tensor,
-    indices: torch.Tensor,
-    buffer: _BufferHandle,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    fetched, fetch_context = buffer.value.engram_fetch(indices.contiguous())()
-    token = buffer.store_fetch_context(fetch_context)
-    # The token names Python-owned state and is never consumed by an accelerator
-    # kernel. Keep it on the host so backward does not introduce an NPU-to-host
-    # synchronization merely to recover a Python dictionary key.
-    return fetched.contiguous(), torch.tensor(token, dtype=torch.int64, device="cpu")
-
-
-@_fetch.register_fake
-def _fetch_fake(weight, indices, buffer):
-    return (
-        torch.empty(
-            indices.shape[0],
-            weight.shape[1],
-            dtype=weight.dtype,
-            device=indices.device,
-        ),
-        torch.empty((), dtype=torch.int64, device="cpu"),
-    )
-
-
-@torch.library.custom_op("fsdp_turbo_engram::fetch_grad", mutates_args=())
-def _fetch_grad(
-    grad_fetched: torch.Tensor,
-    fetch_token: torch.Tensor,
-    buffer: _BufferHandle,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    fetch_context = buffer.pop_fetch_context(int(fetch_token.item()))
-    return buffer.value.engram_fetch_grad(grad_fetched.contiguous(), fetch_context)
-
-
-@_fetch_grad.register_fake
-def _fetch_grad_fake(grad_fetched, fetch_token, buffer):
-    num_unique = torch.library.get_ctx().new_dynamic_size()
-    return (
-        grad_fetched.new_empty(num_unique, grad_fetched.shape[1]),
-        grad_fetched.new_empty(num_unique, dtype=torch.int32),
-    )
-
-
-@torch.library.custom_op("fsdp_turbo_engram::accumulate_sparse_grad", mutates_args="unknown")
-def _accumulate_sparse_grad(
-    grad_rows: torch.Tensor,
-    local_ids: torch.Tensor,
-    table: _TableHandle,
-) -> torch.Tensor:
-    table.value.accumulate_sparse_gradient(local_ids, grad_rows)
-    return grad_rows.new_zeros(())
-
-
-@_accumulate_sparse_grad.register_fake
-def _accumulate_sparse_grad_fake(grad_rows, local_ids, table):
-    return grad_rows.new_empty(())
-
-
 class _HostFetch(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, weight, row_ids, buffer, table, keepalive):
-        fetched, fetch_token = torch.ops.fsdp_turbo_engram.fetch(
-            weight,
-            row_ids.reshape(-1).to(torch.int32),
-            buffer,
-        )
-        ctx.buffer = buffer
+    def forward(ctx, weight, row_ids, table, keepalive):
+        indices = row_ids.reshape(-1).to(torch.int32)
+        local_count = indices.numel()
+        # CANN requires equal query lengths on every EP rank. Repeating an existing
+        # global query adds no new sparse optimizer rows when its gradient is zero.
+        request = indices.new_tensor([local_count, 0], dtype=torch.int64)
+        if local_count:
+            request[1] = indices[0]
+        dist.all_reduce(request, op=dist.ReduceOp.MAX, group=table.mesh.get_group())
+        request_count, padding_id = request.tolist()
+        if request_count > local_count:
+            padding = indices.new_full((request_count - local_count,), padding_id)
+            indices = torch.cat((indices, padding))
         ctx.table = table
-        ctx.row_dim = weight.shape[1]
-        ctx.save_for_backward(fetch_token)
-        return fetched
+        ctx.request_count = request_count
+        if request_count == 0:
+            return indices.new_empty((0, weight.shape[1]), dtype=weight.dtype)
+
+        elastic_buffer = table._get_elastic_buffer(request_count)
+        fetched, fetch_context = elastic_buffer.engram_fetch(indices.contiguous())()
+        ctx.elastic_buffer = elastic_buffer
+        ctx.fetch_context_type = type(fetch_context)
+        # Let activation checkpointing and offload hooks manage the routing tensors.
+        ctx.save_for_backward(
+            fetch_context.perm,
+            fetch_context.send_counts,
+            fetch_context.recv_counts,
+            fetch_context.recv_local_entry,
+            fetch_context.num_recv,
+        )
+        return fetched[:local_count].contiguous()
 
     @staticmethod
     def backward(ctx, grad_output):
-        (fetch_token,) = ctx.saved_tensors
-        grad_rows, local_ids = torch.ops.fsdp_turbo_engram.fetch_grad(
-            grad_output.reshape(-1, ctx.row_dim),
-            fetch_token,
-            ctx.buffer,
-        )
-        # AOTAutograd may eliminate a backward containing only an opaque side
-        # effect.  Returning this scalar as the keepalive gradient creates a
-        # real data dependency without checkpointing the anchor.
-        sink = torch.ops.fsdp_turbo_engram.accumulate_sparse_grad(grad_rows, local_ids, ctx.table)
-        return None, None, None, None, sink
+        table = ctx.table
+        grad_fetched = grad_output.reshape(-1, table.embedding_dim)
+        if ctx.request_count == 0:
+            grad_rows = grad_fetched.new_empty((0, table.embedding_dim))
+            local_ids = grad_fetched.new_empty((0,), dtype=torch.int32)
+        else:
+            elastic_buffer = ctx.elastic_buffer
+            fetch_context_type = ctx.fetch_context_type
+            perm, send_counts, recv_counts, recv_local_entry, num_recv = ctx.saved_tensors
+            fetch_context = fetch_context_type(
+                perm=perm,
+                send_counts=send_counts,
+                recv_counts=recv_counts,
+                recv_local_entry=recv_local_entry,
+                num_recv=num_recv,
+            )
+            if ctx.request_count > grad_fetched.shape[0]:
+                padding = grad_fetched.new_zeros((ctx.request_count - grad_fetched.shape[0], table.embedding_dim))
+                grad_fetched = torch.cat((grad_fetched, padding))
+            grad_rows, local_ids = elastic_buffer.engram_fetch_grad(grad_fetched.contiguous(), fetch_context)
+        table.accumulate_sparse_gradient(local_ids, grad_rows)
+        return None, None, None, grad_output.new_zeros(())
 
 
 class HostOffloadEngram(nn.Module):
-    """CPU BF16 Engram table sharded over EP and served by ElasticBuffer."""
+    """CPU BF16 table served by ElasticBuffer, with capacity inferred per EP lookup.
+
+    The lookup supports eager execution only, without graph capture.
+    """
 
     uses_host_offload = True
     requires_cann_alignment = True
@@ -212,12 +125,10 @@ class HostOffloadEngram(nn.Module):
         embedding_dim: int,
         *,
         layer_id: int,
-        num_max_tokens_per_rank: int,
         pin_memory: bool = True,
-    ):
+    ) -> None:
+        """Create a meta table; EP sharding materializes storage and the first lookup creates its buffer."""
         super().__init__()
-        if num_max_tokens_per_rank <= 0:
-            raise ValueError("Host-offload Engram requires a positive lookup capacity.")
         if self.requires_cann_alignment and embedding_dim % _ROW_ALIGNMENT:
             raise ValueError(
                 f"CANN EngramFetch requires embedding_dim to be a multiple of {_ROW_ALIGNMENT}, got {embedding_dim}."
@@ -231,7 +142,6 @@ class HostOffloadEngram(nn.Module):
         self.num_embeddings = physical_num_embeddings
         self.embedding_dim = embedding_dim
         self.layer_id = layer_id
-        self.num_max_tokens_per_rank = num_max_tokens_per_rank
         self.pin_memory = pin_memory
         self.init_std = 0.02
         # Ownership is unknown until FSDPTurbo has constructed its EP mesh.
@@ -246,29 +156,16 @@ class HostOffloadEngram(nn.Module):
         self.mesh = None
         self.row_start = 0
         self.local_rows = num_embeddings
-        self._buffer = None
-        self._buffer_handle = _BufferHandle()
-        self._table_handle = _TableHandle(self)
-        self._storage_registered = False
+        self._elastic_buffers = {}
         self._pending_sparse_grad: torch.Tensor | None = None
         self._deferred_sparse_parts: list[tuple[torch.Tensor, torch.Tensor]] = []
-        self._pinned_lookup_buffer: torch.Tensor | None = None
+        self._cpu_buffer: torch.Tensor | None = None
         self._replica_group = None
         self._replica_size = 1
         self._grad_keepalive = torch.zeros((), requires_grad=True)
 
-    @staticmethod
-    def _elastic_buffer_type():
-        try:
-            from cann_ops_transformer import ElasticBuffer
-        except ImportError as error:
-            raise RuntimeError(
-                "engram_storage_backend='elastic_buffer' requires a CANN operator package "
-                "providing cann_ops_transformer.ElasticBuffer."
-            ) from error
-        return ElasticBuffer
-
-    def shard_(self, mesh):
+    def shard_(self, mesh: dist.device_mesh.DeviceMesh) -> HostOffloadEngram:
+        """Materialize stable CPU storage on a one-dimensional EP mesh with at least two ranks."""
         if mesh is None or mesh.ndim != 1 or mesh.size() <= 1:
             raise ValueError("Host-offload Engram requires a one-dimensional EP mesh with EP > 1.")
         if self.mesh is not None:
@@ -301,7 +198,6 @@ class HostOffloadEngram(nn.Module):
         self.weight._engram_host_offload = True
         self.weight._engram_checkpoint_suffix = self._checkpoint_suffix()
         self._grad_keepalive = torch.zeros((), device=mesh.device_type, requires_grad=True)
-        self._init_buffer()
         return self
 
     def wire_replica_mesh(self, mesh):
@@ -362,58 +258,40 @@ class HostOffloadEngram(nn.Module):
             return ""
         return f".ep_shard_{self.mesh.get_local_rank():05d}_of_{self.mesh.size():05d}"
 
-    def _init_buffer(self):
-        buffer_type = self._elastic_buffer_type()
-        storage_bytes = buffer_type.get_engram_storage_size_hint(self.local_rows, self.embedding_dim, self.weight.dtype)
-        self._buffer = buffer_type(
+    def _get_elastic_buffer(self, request_count):
+        """Reuse a capacity bucket with CPU weights mapped directly for training."""
+        capacity = 1 << (request_count - 1).bit_length()
+        buffer = self._elastic_buffers.get(capacity)
+        if buffer is not None:
+            return buffer
+
+        import cann_ops_transformer
+
+        storage_bytes = cann_ops_transformer.ElasticBuffer.get_engram_storage_size_hint(
+            self.local_rows, self.embedding_dim, self.weight.dtype
+        )
+        buffer = cann_ops_transformer.ElasticBuffer(
             _dedicated_engram_group(self.mesh.get_group(), self.layer_id),
             num_cpu_bytes=storage_bytes,
-            num_max_tokens_per_rank=self.num_max_tokens_per_rank,
+            num_max_tokens_per_rank=capacity,
             with_grad=True,
         )
-        self._buffer_handle = _BufferHandle(self._buffer)
-        self._register_storage()
+        buffer.engram_write(self.weight.detach())
+        self._elastic_buffers[capacity] = buffer
+        return buffer
 
-    def _register_storage(self):
-        storage = self.weight.detach()
-        self._buffer.engram_write(storage)
-        self._storage_registered = getattr(self._buffer, "_engram_storage_ref", None) is storage
-
-    def _check_lookup_inputs(self, indices):
+    def _check_sharded(self):
         if self.mesh is None or self.weight.is_meta:
             raise RuntimeError("Host Engram must be EP-sharded by FSDPTurbo before forward.")
-        request_count = indices.numel()
-        if request_count > self.num_max_tokens_per_rank:
-            raise ValueError(f"Engram lookup has {request_count} rows but capacity is {self.num_max_tokens_per_rank}.")
 
-    def forward(self, indices):
-        self._check_lookup_inputs(indices)
-        if not self._storage_registered:
-            if torch.compiler.is_compiling():
-                raise RuntimeError(
-                    "Compiled Host Engram requires CANN direct storage registration; "
-                    "this operator package needs a per-forward engram_write."
-                )
-            self._register_storage()
+    def forward(self, indices: torch.Tensor) -> torch.Tensor:
+        """Fetch global row IDs collectively over EP, growing capacity from the actual query lengths."""
+        self._check_sharded()
         if not self.weight.requires_grad:
-            # Frozen table: fetch without autograd; the keepalive backward
-            # would otherwise buffer an unused sparse gradient and leak the
-            # fetch-context token.
             with torch.no_grad():
-                fetched, fetch_token = torch.ops.fsdp_turbo_engram.fetch(
-                    self.weight,
-                    indices.reshape(-1).to(torch.int32),
-                    self._buffer_handle,
-                )
-            self._buffer_handle.pop_fetch_context(int(fetch_token))
-            return fetched.reshape(*indices.shape, self.embedding_dim)
-        fetched = _HostFetch.apply(
-            self.weight,
-            indices.reshape(-1),
-            self._buffer_handle,
-            self._table_handle,
-            self._grad_keepalive,
-        )
+                fetched = _HostFetch.apply(self.weight, indices, self, self._grad_keepalive)
+        else:
+            fetched = _HostFetch.apply(self.weight, indices, self, self._grad_keepalive)
         return fetched.reshape(*indices.shape, self.embedding_dim)
 
     def accumulate_sparse_gradient(self, local_ids: torch.Tensor, grad_rows: torch.Tensor) -> None:
@@ -560,8 +438,8 @@ class HostOffloadEngram(nn.Module):
             unexpected_keys,
             error_msgs,
         )
-        if self._buffer is not None:
-            self._register_storage()
+        for buffer in self._elastic_buffers.values():
+            buffer.engram_write(self.weight.detach())
 
 
 class _TorchHostFetch(torch.autograd.Function):
@@ -601,25 +479,7 @@ class _TorchHostFetch(torch.autograd.Function):
 
         local_ids = (recv_ids - table.row_start).to(device="cpu", dtype=torch.long)
         if table.pin_memory and weight.is_pinned():
-            # Reuse the pinned staging from ``_init_buffer``: fresh per-step
-            # allocations make CachingHostAllocator cache one block per row
-            # count. Fall back on any excess over its bound.
-            staging = table._pinned_lookup_buffer
-            if staging is None or local_ids.numel() > staging.shape[0]:
-                print_rank(
-                    logger.warning,
-                    f"Engram lookup received {local_ids.numel()} rows, exceeding the pinned "
-                    f"staging capacity {0 if staging is None else staging.shape[0]}; "
-                    "falling back to a one-off pageable allocation.",
-                )
-                values_cpu = torch.empty(
-                    local_ids.numel(),
-                    table.embedding_dim,
-                    dtype=weight.dtype,
-                    device="cpu",
-                )
-            else:
-                values_cpu = staging[: local_ids.numel()]
+            values_cpu = table._get_cpu_buffer(local_ids.numel())
             torch.index_select(weight.detach(), 0, local_ids, out=values_cpu)
         else:
             values_cpu = weight.detach().index_select(0, local_ids)
@@ -667,46 +527,25 @@ class TorchHostOffloadEngram(HostOffloadEngram):
 
     requires_cann_alignment = False
 
-    def _init_buffer(self):
-        # One pinned lookup staging sized to the receive upper bound
-        # ``mesh.size() * num_max_tokens_per_rank``: duplicates across ranks
-        # survive all_to_all.
-        if not (self.pin_memory and self.weight.is_pinned()):
-            return
-        staging_rows = max(1, self.mesh.size() * self.num_max_tokens_per_rank)
+    def _get_cpu_buffer(self, rows):
+        """Return the requested rows as a view of reusable CPU lookup storage."""
+        buffer = self._cpu_buffer
+        if buffer is not None and rows <= buffer.shape[0]:
+            return buffer[:rows]
+        capacity = 1 << (max(1, rows) - 1).bit_length()
         try:
-            self._pinned_lookup_buffer = torch.empty(
-                staging_rows,
-                self.embedding_dim,
-                dtype=self.weight.dtype,
-                device="cpu",
-                pin_memory=True,
-            )
+            buffer = torch.empty(capacity, self.embedding_dim, dtype=self.weight.dtype, device="cpu", pin_memory=True)
         except RuntimeError:
             print_rank(
-                logger.warning,
-                "Pinned Host allocation is unavailable; allocating pageable Engram lookup staging.",
+                logger.warning, "Pinned Host allocation is unavailable; allocating pageable Engram lookup staging."
             )
-            try:
-                self._pinned_lookup_buffer = torch.empty(
-                    staging_rows,
-                    self.embedding_dim,
-                    dtype=self.weight.dtype,
-                    device="cpu",
-                )
-            except RuntimeError as error:
-                raise RuntimeError(
-                    f"Failed to allocate the Engram lookup staging ({staging_rows} x "
-                    f"{self.embedding_dim}); reduce the Engram lookup capacity or the "
-                    "number of Engram layers."
-                ) from error
-
-    def _register_storage(self):
-        return None
+            buffer = torch.empty(capacity, self.embedding_dim, dtype=self.weight.dtype, device="cpu")
+        self._cpu_buffer = buffer
+        return buffer[:rows]
 
     @torch.compiler.disable
     def forward(self, indices):
-        self._check_lookup_inputs(indices)
+        self._check_sharded()
         row_ids = indices.reshape(-1)
         if self.weight.requires_grad:
             fetched = _TorchHostFetch.apply(self.weight, row_ids, self, self._grad_keepalive)

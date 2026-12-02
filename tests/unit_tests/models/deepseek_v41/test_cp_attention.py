@@ -80,7 +80,6 @@ def _runtime(monkeypatch, rank=1, world_size=2, style="full_prefix"):
 
 def build_attention():
     args = ModelArgs(
-        max_batch_size=1,
         max_seq_len=64,
         dim=32,
         n_layers=5,

@@ -24,7 +24,7 @@ import math
 import re
 from collections import defaultdict
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch.distributed.tensor import DTensor, Replicate, Shard
@@ -37,6 +37,10 @@ except ImportError:
 from fsdp_turbo.utils.log import print_rank
 
 from .engram.host_offload_engram import HostOffloadEngram
+from .experts import _uses_mxfp8_layout
+
+if TYPE_CHECKING:
+    from .model_args import ModelArgs
 
 
 logger = logging.getLogger(__name__)
@@ -59,11 +63,17 @@ class DeepSeekV41StateDictAdapter:
     DCP, so loading does not all-gather a complete MoE layer.
     """
 
-    def __init__(self, model_args):
+    def __init__(self, model_args: ModelArgs, *, model: torch.nn.Module | None = None) -> None:
+        """Use the target model's converted experts to preserve per-layer storage layouts."""
         self.model_args = model_args
         self.num_experts = model_args.n_routed_experts
         self.intermediate_size = model_args.moe_inter_dim
-        self._expert_metadata: dict[str, tuple[Any, Any, Any, tuple[int, int]]] = {}
+        self._expert_metadata: dict[str, tuple[Any, Any, tuple[int, int]]] = {}
+        self._mxfp8_experts = (
+            {name for name, module in model.named_modules() if _uses_mxfp8_layout(module)}
+            if model is not None
+            else set()
+        )
 
     @staticmethod
     def _to_hf_key(key: str) -> str:
@@ -74,10 +84,6 @@ class DeepSeekV41StateDictAdapter:
     @staticmethod
     def _to_local_key(key: str) -> str:
         return f"model.{key}"
-
-    @staticmethod
-    def _abstract_expert_key(key: str) -> str:
-        return re.sub(r"^model\.layers\.\d+\.", "model.layers.{}.", key, count=1)
 
     @staticmethod
     def _expert_range(value: DTensor) -> tuple[int, int]:
@@ -157,7 +163,9 @@ class DeepSeekV41StateDictAdapter:
         if match is None:
             raise KeyError(key)
         layer_id, packed_name = match.groups()
-        abstract_key = self._abstract_expert_key(key)
+        native_value = value
+        if key.rsplit(".", 1)[0] in self._mxfp8_experts:
+            value = value.transpose(1, 2)
 
         if isinstance(value, DTensor):
             start, end = self._expert_range(value)
@@ -171,10 +179,9 @@ class DeepSeekV41StateDictAdapter:
                     "expert_fully_shard_parallel_size=1 for HF initial loading."
                 )
             submesh, subplacements = self._expert_submesh(value)
-            self._expert_metadata[abstract_key] = (
-                value.device_mesh,
-                value.placements,
-                value.shape,
+            self._expert_metadata[key] = (
+                native_value.device_mesh,
+                native_value.placements,
                 (start, end),
             )
         else:
@@ -225,16 +232,20 @@ class DeepSeekV41StateDictAdapter:
 
     def _pack_expert_parameter(
         self,
-        abstract_key: str,
+        key: str,
         projections: dict[str, dict[int, torch.Tensor]],
     ) -> torch.Tensor | None:
-        metadata = self._expert_metadata.get(abstract_key)
-        expected = self.num_experts if metadata is None else metadata[3][1] - metadata[3][0]
-        required = ("w1", "w3") if abstract_key.endswith(".gate_up_proj") else ("w2",)
+        metadata = self._expert_metadata.get(key)
+        if metadata is None:
+            expected = self.num_experts
+        else:
+            start, end = metadata[2]
+            expected = end - start
+        required = ("w1", "w3") if key.endswith(".gate_up_proj") else ("w2",)
         if any(len(projections.get(name, {})) < expected for name in required):
             return None
 
-        if abstract_key.endswith(".gate_up_proj"):
+        if key.endswith(".gate_up_proj"):
             local = torch.cat(
                 (
                     self._stack_loaded_experts(projections["w1"]),
@@ -244,16 +255,17 @@ class DeepSeekV41StateDictAdapter:
             )
         else:
             local = self._stack_loaded_experts(projections["w2"])
+        if key.rsplit(".", 1)[0] in self._mxfp8_experts:
+            local = local.transpose(1, 2).contiguous()
 
         if metadata is None:
             return local
-        mesh, placements, _, _ = metadata
+        mesh, placements, _ = metadata
         return DTensor.from_local(local, mesh, placements, run_check=False)
 
     def from_hf(self, state_dict: dict[str, Any]) -> dict[str, Any]:
         result = {}
         experts: dict[str, dict[str, dict[int, torch.Tensor]]] = defaultdict(lambda: defaultdict(dict))
-        local_keys: dict[str, str] = {}
 
         for key, value in state_dict.items():
             match = _HF_EXPERT_KEY.fullmatch(key)
@@ -267,15 +279,13 @@ class DeepSeekV41StateDictAdapter:
             layer_id, expert_id, projection = match.groups()
             packed_name = "gate_up_proj" if projection in ("w1", "w3") else "down_proj"
             local_key = f"model.layers.{layer_id}.ffn.experts.{packed_name}"
-            abstract_key = self._abstract_expert_key(local_key)
-            experts[abstract_key][projection][int(expert_id)] = value
-            local_keys[abstract_key] = local_key
+            experts[local_key][projection][int(expert_id)] = value
 
-        for abstract_key, projections in experts.items():
-            packed = self._pack_expert_parameter(abstract_key, projections)
+        for local_key, projections in experts.items():
+            packed = self._pack_expert_parameter(local_key, projections)
             if packed is None:
-                raise ValueError(f"Incomplete routed expert weights for {local_keys[abstract_key]}.")
-            result[local_keys[abstract_key]] = packed
+                raise ValueError(f"Incomplete routed expert weights for {local_key}.")
+            result[local_key] = packed
         return result
 
     def expected_hf_keys(self, state_dict: dict[str, Any]) -> set[str]:
@@ -419,7 +429,7 @@ def load_deepseek_v41_from_pretrained(
     weight_map: dict[str, str] = {}
     try:
         native_state = get_model_state_dict(model)
-        adapter = DeepSeekV41StateDictAdapter(model.model_args)
+        adapter = DeepSeekV41StateDictAdapter(model.model_args, model=model)
         expected = adapter.expected_hf_keys(native_state)
         weight_map, checkpoint_keys = _checkpoint_weight_map(path)
         expected.update(f"layers.{table.layer_id}.engram.embed.weight" for table in tables)

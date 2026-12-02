@@ -108,15 +108,6 @@ class Attention(nn.Module):
         if self.is_index_source:
             self.indexer = Indexer(args, layer_id)
 
-        self.window_kv_cache: torch.Tensor
-        self.register_buffer(
-            "window_kv_cache", torch.zeros(args.max_batch_size, args.window_size, self.head_dim), persistent=False
-        )
-        if self.is_kv_source:
-            # Full-sequence training uses differentiable KV tensors, not decode storage.
-            self._compress_cache_shape = (args.max_batch_size, args.max_seq_len // self.compress_ratio, self.head_dim)
-            self.compress_kv_cache: torch.Tensor | None
-            self.register_buffer("compress_kv_cache", None, persistent=False)
         if self.compress_ratio:
             original_seq_len, rope_theta = (args.original_seq_len, args.compress_rope_theta)
         else:
@@ -135,25 +126,12 @@ class Attention(nn.Module):
         self.register_buffer("freqs_cis", freqs_cis, persistent=False)
 
     def _window_kv(self, x, freqs_cis, start_pos):
-        """Build this layer's sliding-window K and its visible positions."""
+        """Build sliding-window K from the current complete sequence, starting at position zero."""
         bsz, seqlen, _ = x.size()
         win = self.window_size
         kv = self.kv_norm(self.wkv(x))
         kv = apply_rotary_emb(kv, freqs_cis)
-        if start_pos == 0:  # prefill: attend over this chunk, seeding the ring buffer for decode
-            if not self.training:
-                if seqlen <= win:
-                    self.window_kv_cache[:bsz, :seqlen] = kv
-                else:
-                    cutoff = seqlen % win
-                    (self.window_kv_cache[:bsz, cutoff:win], self.window_kv_cache[:bsz, :cutoff]) = kv[:, -win:].split(
-                        [win - cutoff, cutoff], dim=1
-                    )
-            window_kv = kv
-        else:  # decode: one token into the ring buffer, attend over the whole window
-            self.window_kv_cache[:bsz, start_pos % win] = kv.squeeze(1)
-            window_kv = self.window_kv_cache[:bsz]
-        return window_kv, get_window_topk_idxs(win, bsz, seqlen, start_pos, x.device)
+        return kv, get_window_topk_idxs(win, bsz, seqlen, start_pos, x.device)
 
     def _compress_topk_idxs(
         self, x, qr, latent, start_pos, offset, compress_len, *, attention_mask=None, cu_seqlens=None
@@ -178,6 +156,7 @@ class Attention(nn.Module):
     def _compress_kv(self, x, qr, start_pos, offset, *, attention_mask=None, cu_seqlens=None):
         """The shared compressed KV and the compressed positions every query may attend to. This
         layer compresses its own KV only when it is a source; otherwise it just reads the cache.
+        Inputs are complete sequences from position zero; no history is retained between forwards.
         """
         bsz, seqlen, _ = x.size()
         ratio = self.compress_ratio
@@ -187,7 +166,7 @@ class Attention(nn.Module):
             if packed_lengths is not None
             else (start_pos + seqlen) // ratio
         )
-        if compress_len == 0 and self.training and start_pos == 0:
+        if compress_len == 0:
             # No complete block exists yet, including very short training inputs.
             compress_kv = shared_attn.publish("compress_kv", x.new_empty(bsz, 0, self.head_dim))
             idxs = self._compress_topk_idxs(
@@ -197,10 +176,6 @@ class Attention(nn.Module):
         latent = None
         if self.is_kv_source:
             latent = self.compressor(x, start_pos, cu_seqlens=cu_seqlens)
-            if not (self.training and start_pos == 0):
-                if self.compress_kv_cache is None:
-                    self.compress_kv_cache = x.new_zeros(self._compress_cache_shape)
-                shared_attn.publish("compress_kv", self.compress_kv_cache)
         # the indexer needs the latent before RoPE, so it runs before the cache is written
         idxs = self._compress_topk_idxs(
             x, qr, latent, start_pos, offset, compress_len, attention_mask=attention_mask, cu_seqlens=cu_seqlens
@@ -218,13 +193,9 @@ class Attention(nn.Module):
             if self.indexer_loss_coeff and self.training:
                 latent = latent.clone()  # Index-key projection saved the unrotated input for backward.
             latent = apply_rotary_emb(latent, freqs)
-            if self.training and start_pos == 0:
-                # Use the write itself: during a replay the slot holds the captured state, so
-                # re-reading it would return a different (previous-group) tensor.
-                compress_kv = shared_attn.publish("compress_kv", latent)
-            else:
-                self.compress_kv_cache[:bsz, start_pos // ratio : start_pos // ratio + latent.size(1)] = latent
-                compress_kv = shared_attn.compress_kv
+            # Use the write itself: during a replay the slot holds the captured state, so
+            # re-reading it would return a different (previous-group) tensor.
+            compress_kv = shared_attn.publish("compress_kv", latent)
         else:
             compress_kv = shared_attn.compress_kv
         # pylint: disable-next=unsubscriptable-object

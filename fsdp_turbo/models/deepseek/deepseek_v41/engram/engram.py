@@ -168,8 +168,7 @@ class NgramHashState(nn.Module):
 
     Ids go through the compressed table, then each position is hashed with the `max_ngram_size - 1`
     tokens before it. Look-back stops at the start of the sequence and at any dead token (an image
-    span, cached as DEAD), so an n-gram never spans one. The cache carries all of this across the
-    prefill/decode split.
+    span, marked as DEAD), so an n-gram never spans one. Each call hashes a complete sequence.
     """
 
     DEAD = -1
@@ -201,11 +200,6 @@ class NgramHashState(nn.Module):
         self.register_buffer("offsets", torch.tensor(offsets), persistent=False)
         self.register_buffer("multipliers", multipliers, persistent=False)
         self.register_buffer("token_map", torch.tensor(token_map), persistent=False)
-        self.register_buffer(
-            "cache",
-            torch.empty(args.max_batch_size, args.max_seq_len, dtype=torch.int64),
-            persistent=False,
-        )
 
     @torch.no_grad()
     def forward(
@@ -216,17 +210,16 @@ class NgramHashState(nn.Module):
     ) -> torch.Tensor:
         """token_mask: [B, L], False for tokens that take no part in an n-gram (image spans).
         Returns the hash ids, shaped [B, L, n_engram_layers, n_hash_cols].
+        Inputs are complete sequences from position zero; no token history is retained between calls.
         """
         batch, seqlen = input_ids.shape
         compressed = self.token_map[input_ids]
         if token_mask is not None:
             compressed = torch.where(token_mask, compressed, self.DEAD)
-        self.cache[:batch, start_pos : start_pos + seqlen] = compressed
-
         positions = torch.arange(start_pos, start_pos + seqlen, device=input_ids.device).expand(batch, seqlen)
         tokens, blocked = [], torch.zeros_like(positions, dtype=torch.bool)
         for shift in range(self.layout.max_ngram_size):
-            source = self.cache[:batch].gather(1, (positions - shift).clamp_min(0))
+            source = compressed.gather(1, (positions - shift).clamp_min(0))
             blocked = blocked | (positions < shift) | (source == self.DEAD)
             tokens.append(torch.where(blocked, self.pad_id, source))
         return self._hash_tokens(torch.stack(tokens, dim=-1))
@@ -314,7 +307,6 @@ class Engram(nn.Module):
                 table_rows,
                 layout.head_dim,
                 layer_id=layer_id,
-                num_max_tokens_per_rank=(args.max_batch_size * args.max_seq_len * n_hash_cols),
                 pin_memory=True,
             )
         else:

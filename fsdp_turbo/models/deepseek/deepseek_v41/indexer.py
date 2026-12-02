@@ -81,9 +81,6 @@ class Indexer(torch.nn.Module):
         if self.owns_k:
             self.wk = Linear(args.head_dim, self.index_head_dim, dtype=torch.bfloat16)
             self.k_norm = RMSNorm(self.index_head_dim, args.norm_eps)
-            self._k_cache_shape = (args.max_batch_size, args.max_seq_len // self.compress_ratio, args.index_head_dim)
-            self.k_cache: torch.Tensor | None
-            self.register_buffer("k_cache", None, persistent=False)
 
     def forward(
         self,
@@ -100,6 +97,7 @@ class Indexer(torch.nn.Module):
         compress or when its current group is still incomplete. An index-key owner turns it into
         index keys here, which has to happen before Attention overwrites that same storage with
         the RoPE'd, quantized values.
+        Inputs are complete sequences from position zero; no key history is retained between forwards.
         """
         assert self.freqs_cis is not None
         bsz, seqlen, _ = x.size()
@@ -165,13 +163,7 @@ class Indexer(torch.nn.Module):
             )
             k = self.k_norm(self.wk(latent))
             k = apply_rotary_emb(k, freqs)
-            if self.training and start_pos == 0:
-                shared_attn.publish("index_k", k)
-            else:
-                if self.k_cache is None:
-                    self.k_cache = k.new_zeros(self._k_cache_shape)
-                self.k_cache[:bsz, start_pos // ratio : start_pos // ratio + k.size(1)] = k
-                shared_attn.publish("index_k", self.k_cache)
+            shared_attn.publish("index_k", k)
 
         q = self.wq_b(qr).unflatten(-1, (self.n_local_heads, self.index_head_dim))
         q = apply_rotary_emb(

@@ -54,8 +54,7 @@ class ModelArgs:
     implementation selections are preserved in a private copy of ops.
     """
 
-    # runtime limits rather than model shape: they size the KV caches
-    max_batch_size: int = 4
+    # Sequence capacity for positional embeddings and incremental decode.
     max_seq_len: int = 4096
     temperature: float = 1
     dtype: Literal["bf16"] = "bf16"

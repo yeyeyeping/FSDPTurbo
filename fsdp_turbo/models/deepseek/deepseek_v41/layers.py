@@ -330,7 +330,7 @@ class SharedExpertOverlapMoE(MoE):
     def forward(
         self, x: torch.Tensor, image_mask: torch.Tensor | None = None, *, shared_expert_chunk_size: int = 0
     ) -> torch.Tensor:
-        """Split shared computation across the first dispatch and last combine."""
+        """Merge routed and shared outputs without explicit dtype conversions."""
         shape = x.size()
         x = x.view(-1, self.dim)
         weights, indices = self.gate(x, None if image_mask is None else image_mask.flatten())
@@ -349,7 +349,7 @@ class SharedExpertOverlapMoE(MoE):
         routed_output = self.experts(
             x, indices, weights, dispatch_overlap=project_shared, combine_overlap=finish_shared
         )
-        return (routed_output.float() + shared_output.float()).to(x.dtype).view(shape)
+        return (routed_output + shared_output).view(shape)
 
 
 class Block(nn.Module):
