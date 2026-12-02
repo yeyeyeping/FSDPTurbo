@@ -697,7 +697,8 @@ class BaseTrainer:
             split_sequence_batch_balanced,
         )
 
-        if parallel_state.get_kvallgather_group_size() > 1:
+        cp_plan = self.config.distributed.cp_plan if self.config is not None else None
+        if parallel_state.get_kvallgather_group_size() > 1 and cp_plan is not None and cp_plan.kv_allgather_native:
             return split_sequence_batch_balanced(
                 batch,
                 group=parallel_state.get_cp_group(),
@@ -705,7 +706,6 @@ class BaseTrainer:
                 build_position_ids=True,
             )
 
-        cp_plan = self.config.distributed.cp_plan if self.config is not None else None
         return split_sequence_batch(
             batch,
             group=parallel_state.get_cp_group(),

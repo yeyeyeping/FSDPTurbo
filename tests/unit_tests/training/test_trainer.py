@@ -5,14 +5,18 @@ from unittest import mock
 
 import torch
 
-from fsdp_turbo.fsdp_turbo_config import FSDPTurboConfig
+from fsdp_turbo.distributed.context_parallel.kv_allgather.kv_allgather_context_parallel import (
+    kv_allgather_context_parallelize_modules,
+)
+from fsdp_turbo.fsdp_turbo_config import CPPlanConfig, FSDPTurboConfig
 from fsdp_turbo.training.trainer import BaseTrainer
 from tests.unit_tests.fake_parallel_state import FakeParallelState
 
 
 class TrainerContextParallelTests(unittest.TestCase):
-    def _trainer(self, cp_size=2, vision_config=None, wrap_model=False, kvallgather_size=1):
+    def _trainer(self, cp_size=2, vision_config=None, wrap_model=False, kvallgather_size=1, native=False):
         trainer = BaseTrainer()
+        trainer.config = SimpleNamespace(distributed=SimpleNamespace(cp_plan=CPPlanConfig(kv_allgather_native=native)))
         model = SimpleNamespace(config=SimpleNamespace(vision_config=vision_config))
         if wrap_model:
             model = SimpleNamespace(config=SimpleNamespace(), model=model)
@@ -27,7 +31,7 @@ class TrainerContextParallelTests(unittest.TestCase):
         return trainer
 
     def test_kvallgather_batch_uses_the_balanced_split(self):
-        trainer = self._trainer(cp_size=2, kvallgather_size=2)
+        trainer = self._trainer(cp_size=2, kvallgather_size=2, native=True)
         batch = {
             "input_ids": torch.arange(8).view(1, 8),
             "attention_mask": torch.ones(1, 8, dtype=torch.long),
@@ -45,6 +49,27 @@ class TrainerContextParallelTests(unittest.TestCase):
         torch.testing.assert_close(output["input_ids"], torch.tensor([[2, 3, 4, 5]]))
         torch.testing.assert_close(output["position_ids"], torch.tensor([[2, 3, 4, 5]]))
         torch.testing.assert_close(output["labels"], batch["labels"])
+
+    def test_model_hook_selects_native_but_keeps_contiguous_split(self):
+        trainer = self._trainer(cp_size=2, kvallgather_size=2)
+        group = object()
+        set_group = mock.Mock()
+        trainer.model.model = SimpleNamespace(set_context_parallel_group=set_group)
+        self.assertIs(
+            kv_allgather_context_parallelize_modules(trainer.model.model, group, trainer.config.distributed.cp_plan),
+            trainer.model.model,
+        )
+        set_group.assert_called_once_with(group)
+        batch = {"input_ids": torch.arange(8).view(1, 8)}
+
+        with (
+            mock.patch("fsdp_turbo.distributed.context_parallel.batch.dist.get_world_size", return_value=2),
+            mock.patch("fsdp_turbo.distributed.context_parallel.batch.dist.get_rank", return_value=1),
+        ):
+            output = trainer._split_batch_for_context_parallel(batch)
+
+        torch.testing.assert_close(output["input_ids"], torch.tensor([[4, 5, 6, 7]]))
+        torch.testing.assert_close(output["position_ids"], torch.tensor([[4, 5, 6, 7]]))
 
     def test_vlm_batch_is_deferred_to_post_fusion(self):
         with_video = {"input_ids": torch.arange(4).view(1, 4), "pixel_values": torch.ones(1, 3, 2, 2)}
