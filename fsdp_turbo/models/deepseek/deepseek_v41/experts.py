@@ -42,40 +42,6 @@ def _reorder_router_weights(weights, row_map):
     return torch.empty_like(weights).scatter(0, row_map.long(), weights)
 
 
-def _build_fixed_dispatch_metadata(
-    num_tokens: int,
-    topk: int,
-    num_global_experts: int,
-    ep_size: int,
-    ep_rank: int,
-    device: torch.device,
-):
-    """Build device-independent routing metadata for the debug fixed router.
-
-    Every EP rank receives the same round-robin route in fixed-router mode, so
-    its split sizes can be computed on the host without a histogram, all-gather,
-    D2H copy, or Tensor.tolist() in the training step.
-    """
-    counts = [0] * num_global_experts
-    for token in range(num_tokens):
-        for choice in range(topk):
-            counts[(token + choice) % num_global_experts] += 1
-
-    num_local_experts = num_global_experts // ep_size
-    send_splits = [sum(counts[rank * num_local_experts : (rank + 1) * num_local_experts]) for rank in range(ep_size)]
-    recv_splits = [send_splits[ep_rank]] * ep_size
-    local_start = ep_rank * num_local_experts
-    local_counts_list = [counts[local_start + index] * ep_size for index in range(num_local_experts)]
-    global_indices_list = []
-    for _ in range(ep_size):
-        for local_index in range(num_local_experts):
-            global_indices_list.extend([local_index] * counts[local_start + local_index])
-
-    local_counts = torch.tensor(local_counts_list, dtype=torch.int64, device=device)
-    global_indices = torch.tensor(global_indices_list, dtype=torch.int32, device=device)
-    return (local_counts, global_indices), (send_splits, recv_splits)
-
-
 def dispatch_preprocess(ep_group, top_k_index, num_global_experts, expert_ids_per_ep_rank):
     from fsdp_turbo.distributed.dist_ops import gather_along_first_dim_expert_parallel
 
@@ -355,39 +321,17 @@ class DeepSeekV41Experts(nn.Module):
         hidden_states = hidden_states.reshape(-1, self.hidden_dim)
         topk_indices, topk_weights = normalize_expert_args(topk_indices, topk_weights)
         if fixed_router:
-            topk = 1 if topk_indices.dim() == 1 else topk_indices.shape[1]
-            cache_key = (
-                topk_indices.shape[0],
-                topk,
-                topk_indices.device,
-                topk_indices.dtype,
-                topk_weights.dtype,
-            )
-            cached = getattr(self, "_fixed_router_cache", None)
-            if cached is None or cached[0] != cache_key:
-                fixed_indices, fixed_weights = fixed_router_for_debug(
-                    topk_indices,
-                    topk_weights,
-                    self.num_global_experts,
-                )
-                metadata = _build_fixed_dispatch_metadata(
-                    fixed_indices.shape[0],
-                    topk,
-                    self.num_global_experts,
-                    torch.distributed.get_world_size(ep_group),
-                    torch.distributed.get_rank(ep_group),
-                    fixed_indices.device,
-                )
-                cached = (cache_key, fixed_indices, fixed_weights, metadata)
-                self._fixed_router_cache = cached
-            _, topk_indices, topk_weights, (indices, split_sizes) = cached
-        else:
-            indices, split_sizes = dispatch_preprocess(
-                ep_group,
+            topk_indices, topk_weights = fixed_router_for_debug(
                 topk_indices,
+                topk_weights,
                 self.num_global_experts,
-                self.expert_ids_per_ep_rank,
             )
+        indices, split_sizes = dispatch_preprocess(
+            ep_group,
+            topk_indices,
+            self.num_global_experts,
+            self.expert_ids_per_ep_rank,
+        )
         local_counts, global_indices = indices
         input_split, output_splits = split_sizes
         fused_permute = _use_fused_permute(hidden_states, global_indices)
