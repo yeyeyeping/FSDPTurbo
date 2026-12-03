@@ -16,13 +16,15 @@
 """Framework quantization entry points.
 
 This package owns framework-level quantization conversion and activates
-torchao-ascend (Python package: torchao_npu) for public quantization APIs. Operator wrappers
+torchao-ascend (Python package: torchao_ascend) for public quantization APIs. Operator wrappers
 import their quantization dependencies lazily so unrelated operations stay
 importable when the optional quantization stack is absent.
 
 Importing this package activates torchao-ascend (idempotent) and mounts the
-framework-owned feature packages (w8a16/w4a16/w4a8/mxfp8) into torchao
-before their config classes are imported. torchao-ascend owns quantize_
+framework-owned feature packages (mxfp8/mxfp8_qat/w4a16/w4a8) into torchao
+before their config classes are imported. W8A16 QAT is served by the
+mxfp8_qat feature (``MXFP8LinearQATConfig`` / ``MXFP8GMMQATConfig`` with
+``weight_only=True``). torchao-ascend owns quantize_
 handlers and numerical kernels; converted experts provide experts_forward
 and the distributed package wraps them with EP transport.
 
@@ -38,7 +40,7 @@ from torch import nn
 
 
 try:
-    import torchao_npu  # noqa: F401  activates NPU patches + feature mounts
+    import torchao_ascend as _torchao_backend  # noqa: F401  activates NPU patches + feature mounts
 
     from torchao.quantization import quantize_
 
@@ -48,13 +50,13 @@ try:
         moe_filter_fn as mxfp8_moe_filter_fn,
         module_filter_fn as mxfp8_module_filter_fn,
     )
-    from torchao.w8a16 import (
-        W8A16LinearConfig,
-        W8A16GMMConfig,
-        w8a16_moe_filter_fn,
-        w8a16_module_filter_fn,
+
+    from torchao.mxfp8_qat import (
+        MXFP8GMMQATConfig,
+        MXFP8LinearQATConfig,
+        mxfp8_gmm_qat_filter_fn,
+        mxfp8_linear_qat_filter_fn,
     )
-    from torchao.w4a8 import W4A8QATConfig, w4a8_moe_filter
 
     from torchao.w4a16 import (
         W4A16LinearConfig,
@@ -62,6 +64,8 @@ try:
         w4a16_module_filter_fn,
         w4a16_moe_filter_fn,
     )
+
+    from torchao.w4a8 import W4A8QATConfig, w4a8_moe_filter
 
     from torchao.core.config import AOBaseConfig
 
@@ -73,10 +77,10 @@ except ImportError:  # pragma: no cover - exercised only without torchao
     MXFP8LinearConfig = None
     mxfp8_moe_filter_fn = None
     mxfp8_module_filter_fn = None
-    W8A16LinearConfig = None
-    W8A16GMMConfig = None
-    w8a16_moe_filter_fn = None
-    w8a16_module_filter_fn = None
+    MXFP8LinearQATConfig = None
+    MXFP8GMMQATConfig = None
+    mxfp8_linear_qat_filter_fn = None
+    mxfp8_gmm_qat_filter_fn = None
     W4A8QATConfig = None
     w4a8_moe_filter = None
     W4A16LinearConfig = None
@@ -300,16 +304,20 @@ def get_mxfp8linear_config(plan: QuantizeConfig) -> MXFP8LinearConfig:
     return config
 
 
-def apply_quantization_plan(model: nn.Module, plan: QuantizeConfig) -> None:
-    """Apply the YAML quantization plan: converter name -> torchao quantize_."""
+def apply_quantization_plan(model: nn.Module, plan: QuantizeConfig, *, efsdp_size: int = 1) -> None:
+    """Apply the YAML quantization plan: converter name -> torchao quantize_.
+
+    ``efsdp_size`` is the expert-FSDP parallel size; MoE LP-AG falls back to
+    jit_quant when it is <= 1 because the LP-AG weight pair stays empty.
+    """
     # A present-but-null recipe means training stays bf16; honor the legacy
     # contract where converters are ignored in that case.
     if plan.quant_recipe is None:
         return
     if not _TORCHAO_AVAILABLE:
         raise RuntimeError(
-            "Quantized training requires the optional torchao/torchao_npu packages. "
-            "Install torchao (PyPI) and torchao_npu (from the Ascend/torchao-ascend "
+            "Quantized training requires the optional torchao/torchao-ascend packages. "
+            "Install torchao (PyPI) and torchao-ascend (from the Ascend/torchao-ascend "
             "repository), or remove `quantization.quantization_plan` from the "
             "config for bf16 training."
         )
@@ -319,19 +327,29 @@ def apply_quantization_plan(model: nn.Module, plan: QuantizeConfig) -> None:
             quantize_(model, config, filter_fn=mxfp8_module_filter_fn(config))
         elif name == "quantize.moe.mx":
             config = MXFP8GMMConfig.from_linear(get_mxfp8linear_config(plan))
+            # GMM LP-AG needs the weight pair from expert FSDP hooks; with
+            # EFSDP=1 it stays empty, so fall back to jit_quant. The nightly
+            # also drives GMM weight wrapping from the flag — clear it too.
+            if config.quant_mode == "lp_ag" and efsdp_size <= 1:
+                config.quant_mode = "jit_quant"
+                config.enable_fsdp_low_precision_all_gather = False
             quantize_(model, config, filter_fn=mxfp8_moe_filter_fn(config))
         elif name == "quantize.linear.w8a16":
-            config = W8A16LinearConfig(
-                w8a16_apply_modules=plan.quant_apply_modules or [],
-                w8a16_ignored_modules=plan.quant_ignored_modules or [],
+            config = MXFP8LinearQATConfig(
+                block_size=plan.block_size,
+                apply_modules=plan.quant_apply_modules or [],
+                ignored_modules=plan.quant_ignored_modules or [],
+                weight_only=True,
             )
-            quantize_(model, config, filter_fn=w8a16_module_filter_fn(config))
+            quantize_(model, config, filter_fn=mxfp8_linear_qat_filter_fn(config))
         elif name == "quantize.moe.w8a16":
-            config = W8A16GMMConfig(
-                w8a16_apply_modules=plan.quant_apply_modules or [],
-                w8a16_ignored_modules=plan.quant_ignored_modules or [],
+            config = MXFP8GMMQATConfig(
+                block_size=plan.block_size,
+                apply_modules=plan.quant_apply_modules or [],
+                ignored_modules=plan.quant_ignored_modules or [],
+                weight_only=True,
             )
-            quantize_(model, config, filter_fn=w8a16_moe_filter_fn(config))
+            quantize_(model, config, filter_fn=mxfp8_gmm_qat_filter_fn(config))
         elif name in ("quantize.linear.w4a16", "quantize.moe.w4a16"):
             is_moe = name == "quantize.moe.w4a16"
             config_type = W4A16GMMConfig if is_moe else W4A16LinearConfig

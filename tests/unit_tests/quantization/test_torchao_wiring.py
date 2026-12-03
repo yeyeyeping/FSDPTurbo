@@ -1,7 +1,7 @@
 # Copyright (c) 2026, Huawei Technologies Co., Ltd. All rights reserved.
 """FSDPTurbo quantization wiring tests: import only library config classes
 and verify conversion through the framework entry point. Internal compute
-functions, operator arguments, and numerics are covered by torchao_npu tests.
+functions, operator arguments, and numerics are covered by torchao-ascend tests.
 """
 
 import torch
@@ -10,10 +10,11 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+pytest.importorskip("torchao_ascend")
 pytest.importorskip("torchao.mxfp8")
 
-from torchao.mxfp8 import MXFP8GMMConfig  # noqa: E402
-from torchao.w8a16 import W8A16GMMConfig  # noqa: E402
+from torchao_ascend.features.training.mxfp8 import MXFP8GMMConfig  # noqa: E402
+from torchao.mxfp8_qat import MXFP8GMMQATConfig, MXFP8LinearQAT  # noqa: E402
 from torchao.w4a8 import W4A8QATConfig  # noqa: E402
 
 from fsdp_turbo.fsdp_turbo_config import EPPlanConfig, QuantizeConfig  # noqa: E402
@@ -126,7 +127,7 @@ def test_unknown_converter_rejected():
 
 
 def test_quantize_installs_w8a16_expert_compute():
-    """Initial quantization installs full and compute-only forwards without replacing master weights."""
+    """W8A16 QAT installs full and compute-only forwards without replacing master weights."""
     experts = _FusedExperts()
     # Current W8A16 kernels use out-first weights.
     experts.gate_up_proj = nn.Parameter(experts.gate_up_proj.transpose(1, 2).contiguous())
@@ -139,7 +140,8 @@ def test_quantize_installs_w8a16_expert_compute():
             quant_apply_modules=["layers.*"],
         ),
     )
-    assert isinstance(experts._quant_config, W8A16GMMConfig)
+    assert isinstance(experts._quant_config, MXFP8GMMQATConfig)
+    assert experts._quant_config.weight_only is True
     assert experts._quant_config.block_size == 32
     assert callable(experts.experts_forward)
     assert experts.experts_forward.__self__ is experts
@@ -147,6 +149,25 @@ def test_quantize_installs_w8a16_expert_compute():
     assert experts.experts_forward != experts.forward
     assert experts.gate_up_proj is gate_up
     assert experts.down_proj is down
+
+
+def test_quantize_prepares_w8a16_linear():
+    """Dense W8A16 converter class-swaps ``nn.Linear`` into ``MXFP8LinearQAT``."""
+    linear = nn.Linear(32, 32)
+    holder = nn.Module()
+    holder.layers = nn.ModuleDict({"0": nn.ModuleDict({"mlp": nn.ModuleDict({"linear": linear})})})
+    apply_quantization_plan(
+        holder,
+        _quantize_config(
+            converters=["quantize.linear.w8a16"],
+            quant_apply_modules=["layers.{*}"],
+        ),
+    )
+    assert isinstance(linear, MXFP8LinearQAT)
+    assert linear.config.weight_only is True
+    assert linear.config.block_size == 32
+    output = linear(torch.randn(4, 32))
+    assert output.shape == (4, 32)
 
 
 def test_quantize_installs_mx_expert_compute():

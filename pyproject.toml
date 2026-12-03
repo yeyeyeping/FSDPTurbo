@@ -40,7 +40,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-npu = ["torch_npu", "torchao_npu"]
+npu = ["torch_npu", "torchao-ascend"]
 gpu = ["transformer-engine"]
 
 [project.urls]

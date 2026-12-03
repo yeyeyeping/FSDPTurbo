@@ -45,7 +45,7 @@ setup(
     extras_require={
         "npu": [
             "torch_npu",
-            "torchao_npu",
+            "torchao-ascend",
         ],
     },
     classifiers=[

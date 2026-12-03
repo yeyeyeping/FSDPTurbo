@@ -370,7 +370,11 @@ class FSDPTurbo(torch.nn.Module):
         try:
             from fsdp_turbo.quantization import apply_quantization_plan
 
-            apply_quantization_plan(self.model, self.config.quantization.quantization_plan)
+            apply_quantization_plan(
+                self.model,
+                self.config.quantization.quantization_plan,
+                efsdp_size=self.config.distributed.expert_fully_shard_parallel_size,
+            )
         except Exception as e:
             raise RuntimeError("Failed to convert quantization plan") from e
 

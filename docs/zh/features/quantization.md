@@ -3,12 +3,12 @@
 FSDPTurbo的`fsdp_turbo/quantization/__init__.py::apply_quantization_plan`
 读取配置，调用torchao的`quantize_`。量化配置、模块转换和计算实现在
 [torchao-ascend](https://gitcode.com/Ascend/torchao-ascend)中；FSDPTurbo负责并行通信和权重缓存。
-torchao-ascend是仓库名，其Python包名仍为`torchao_npu`，下文的导入语句、源码路径和内部标记保留该名称。
+torchao-ascend是仓库名，Python包名为`torchao_ascend`。
 
 ## 初始化与导入顺序
 
-`fsdp_turbo/quantization/__init__.py`先导入torch，再尝试通过`import torchao_npu`激活torchao-ascend。
-后者调用`torchao_npu/__init__.py::activate()`，注册量化转换器，并通过
+`fsdp_turbo/quantization/__init__.py`先导入torch，再尝试通过`import torchao_ascend`激活torchao-ascend。
+后者调用`torchao_ascend/__init__.py::activate()`，注册量化转换器，并通过
 `_mount_into_torchao()`将`mxfp8`、`distributed`等特性挂到torchao命名空间。
 上层调用方统一从`fsdp_turbo.quantization`导入公共API。权重类型与重计算API通过
 `from torchao.distributed import ...`直接导出原始对象；导入失败时不暴露这些后端API，
@@ -16,7 +16,7 @@ torchao-ascend是仓库名，其Python包名仍为`torchao_npu`，下文的导�
 
 单独`import fsdp_turbo`不会显式激活量化扩展。未安装量化依赖时，
 非量化训练仍可导入；实际使用量化或兼容API时需要安装torchao、torchao-ascend及其运行依赖。
-`fsdp_turbo/quantization/mx_group_gemm.py::mx_quant_group_gemm()`在调用时延迟导入`torchao_npu`，
+`fsdp_turbo/quantization/mx_group_gemm.py::mx_quant_group_gemm()`在调用时延迟导入`torchao_ascend`，
 保证独立调用该入口时也会激活扩展；已经激活时不会重复注册。
 
 外部脚本若要使用同样的初始化入口，可以按以下顺序导入：
@@ -130,11 +130,15 @@ W4A8 的 `w4a8_moe_filter` 按完整专家模块名匹配，
 | converters配置 | torchao-ascend配置类 | 文件 |
 |---|---|---|
 | `quantize.linear.mx` / `quantize.moe.mx` | `MXFP8LinearConfig` / `MXFP8GMMConfig` | `features/training/mxfp8/config.py` |
-| `quantize.linear.w8a16` / `quantize.moe.w8a16` | `W8A16LinearConfig` / `W8A16GMMConfig` | `features/qat/w8a16/config.py` |
+| `quantize.linear.w8a16` / `quantize.moe.w8a16` | `MXFP8LinearQATConfig` / `MXFP8GMMQATConfig`（`weight_only=True`） | `features/qat/mxfp8_qat/config.py` |
 | `quantize.linear.w4a16` / `quantize.moe.w4a16` | `W4A16LinearConfig` / `W4A16GMMConfig` | `features/qat/w4a16/config.py` |
 | `quantize.moe.w4a8` | `W4A8QATConfig` | `features/qat/w4a8/config.py` |
 
 W4A16 目前只支持 `block_size=32`，且保留“不支持无梯度 forward”的限制。
+W8A16的`block_size`取32/64/128。W8A16的MoE转换要求out_first融合权重
+布局（`gate_up_proj [E, 2N, K]`、`down_proj [E, N, K]`），只执行prepare；
+dense的prepare把`nn.Linear`类交换为`MXFP8LinearQAT`，convert将权重
+固化到MXFP8网格。
 W4A8 默认执行 prepare；`extra_args.w4a8_step: convert` 恢复原 forward，
 `extra_args.quantize_weights` 控制是否固化并冻结权重。这里的 convert 指
 W4A8 导出步骤，与其他配置通过 `quantize_` 转换模块不是同一个含义。
@@ -142,6 +146,8 @@ W4A8 导出步骤，与其他配置通过 `quantize_` 转换模块不是同一�
 `fsdp_turbo_config.py::validate_quantization_config` 在配置初始化时计算
 `_recompute_aware` 并校验 W4A16 块大小、布局和 EP 组合。
 低精度 all-gather 仅用于 MX 计算路径，不用于纯 W4A16/W8A16/W4A8 QAT。
+专家FSDP分片数不大于1时，MoE的LP-AG权重对无法经钩子填充，MoE转换在
+运行期回退jit量化；普通Linear的LP-AG不受影响。
 
 ## 与专家并行的调用顺序
 
@@ -233,5 +239,6 @@ ChunkMoE缓存作用域内，非LP-AG的MX系列专家统一进入框架GMM封�
 ## 验证范围
 
 NPU算子和多卡EP/FSDP仍需在对应硬件上验证。CPU/mock测试不能证明训练Loss
-严格一致。本次W8A16只接入当前torchao-ascend实现和独立计算入口，
-未恢复历史FSDPTurbo的数值及算子行为；历史Loss等价性仍待单独处理。
+严格一致。本次W8A16接入torchao-ascend的mxfp8_qat实现（MXFP8 QAT的
+`weight_only=True`模式，MXFP8假量化网格 + STE），未恢复历史FSDPTurbo
+独立W8A16算子的数值行为；历史Loss等价性仍待单独处理。

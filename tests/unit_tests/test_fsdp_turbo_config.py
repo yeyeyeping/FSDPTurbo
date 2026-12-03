@@ -96,6 +96,16 @@ def test_non_expert_quantization_is_allowed():
     assert build(quantization_plan=QuantizeConfig(quant_recipe="mxfp8", converters=["quantize.linear.mx"])) is not None
 
 
+def test_dense_lp_ag_survives_validation_with_default_efsdp():
+    """EFSDP=1 must not silently strip LP-AG from a dense-only plan; only the
+    MoE GMM converter falls back to jit_quant at apply time.
+    """
+    config = build(quantization_plan=QuantizeConfig(quant_recipe="mxfp8", converters=["quantize.linear.mx"]))
+    plan = config.quantization.quantization_plan
+    assert config.distributed.expert_fully_shard_parallel_size == 1
+    assert plan.enable_fsdp_low_precision_all_gather is True
+
+
 def test_a_recipe_without_converters_is_allowed():
     assert build(quantization_plan=QuantizeConfig(quant_recipe="mxfp8")) is not None
 

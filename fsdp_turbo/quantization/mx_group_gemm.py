@@ -93,7 +93,7 @@ def mx_quant_group_gemm(
     ``weight_owner`` and ``weight_attr`` identify the live weight for backward
     after recomputation replaces an all-gathered weight.
     """
-    from torchao_npu import distributed, mxfp8
+    from torchao_ascend import distributed, mxfp8
 
     from fsdp_turbo.ops.quantize import (
         dynamic_mx_quant,

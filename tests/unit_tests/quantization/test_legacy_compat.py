@@ -31,7 +31,7 @@ def test_converter_null_recipe_does_not_require_torchao(monkeypatch):
 def test_converter_reports_missing_backend(monkeypatch):
     monkeypatch.setattr(quantization, "_TORCHAO_AVAILABLE", False)
     converter = build_model_converter(QuantizeConfig(quant_recipe="mxfp8", converters=["quantize.linear.mx"]))
-    with pytest.raises(RuntimeError, match="torchao/torchao_npu"):
+    with pytest.raises(RuntimeError, match="torchao/torchao-ascend"):
         converter.convert(torch.nn.Linear(4, 4))
 
 
@@ -56,13 +56,18 @@ def test_converter_preserves_order_filters_and_recompute_config(monkeypatch):
     model = torch.nn.Linear(64, 64)
     build_model_converter(plan).convert(model)
     assert [call.kwargs["filter_fn"] for call in quantize.call_args_list] == ["moe-filter", "linear-filter"]
-    for call in quantize.call_args_list:
+    # The MoE converter falls back to jit_quant when EFSDP=1 (default in tests)
+    # and also clears the LP-AG flag (the pinned nightly drives GMM weight
+    # wrapping from it), while the dense converter keeps lp_ag untouched.
+    expected_quant_modes = ["jit_quant", "lp_ag"]  # [moe.mx, linear.mx]
+    for call, expected_qm in zip(quantize.call_args_list, expected_quant_modes):
         converted_model, config = call.args
         assert converted_model is model
         assert config.mxfp8_apply_modules == plan.quant_apply_modules
         assert config.mxfp8_ignored_modules == plan.quant_ignored_modules
         assert config._recompute_aware is True
-        assert config.quant_mode == "lp_ag"
+        assert config.quant_mode == expected_qm
+        assert config.enable_fsdp_low_precision_all_gather is (expected_qm == "lp_ag")
         assert config.fsdp_world_size == 8
         assert config.fsdp_low_precision_all_gather_mode == "on-demand"
         assert config.weight_quant_fn is quantization.cached_weight_quant
@@ -92,10 +97,28 @@ def _quant_backend_fixture(monkeypatch):
         "select_recompute_aware_phase",
     ):
         setattr(distributed, name, object())
-    backend = ModuleType("torchao_npu")
+    backend = ModuleType("torchao_ascend")
     backend.distributed = distributed
     backend.mxfp8 = SimpleNamespace(view_as_n_dim=lambda tensor, ndim: tensor, float4_dtype=lambda: 296)
-    monkeypatch.setitem(sys.modules, "torchao_npu", backend)
+    training_mxfp8 = SimpleNamespace(
+        MXFP8LinearConfig=SimpleNamespace,
+        MXFP8GMMConfig=SimpleNamespace(from_linear=lambda config: config),
+        moe_filter_fn=lambda config: "moe-filter",
+        module_filter_fn=lambda config: "linear-filter",
+        view_as_n_dim=lambda tensor, ndim: tensor,
+        float4_dtype=lambda: 296,
+    )
+    mxfp8_qat = SimpleNamespace(
+        MXFP8LinearQATConfig=SimpleNamespace,
+        MXFP8GMMQATConfig=SimpleNamespace,
+        mxfp8_linear_qat_filter_fn=lambda config: "w8a16-linear-filter",
+        mxfp8_gmm_qat_filter_fn=lambda config: "w8a16-moe-filter",
+    )
+    # The bridge imports the training mxfp8 feature by feature path from
+    # torchao_ascend.
+    monkeypatch.setitem(sys.modules, "torchao_ascend", backend)
+    monkeypatch.setitem(sys.modules, "torchao.mxfp8", training_mxfp8)
+    monkeypatch.setitem(sys.modules, "torchao.mxfp8_qat", mxfp8_qat)
     monkeypatch.setitem(sys.modules, "torchao.distributed", distributed)
     return backend
 
