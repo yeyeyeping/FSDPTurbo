@@ -53,6 +53,7 @@ MoE模型（Mixture of Experts Model）通过门控网络将输入路由到部�
 
 | 模型 | 下载链接 | 示例目录 | 序列长度 | 集群规模 | 关键特性 |
 |---|---|---|---|---|---|
+| MiniMax-H3-Image（图像生成） | [MiniMaxAI/MiniMax-H3-Image](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image) | FSDPTraining仓库的`examples/minimax_h3_image` | 16384（packed） | 1x8 | FSDP2 + 融合注意力 + 激活卸载 + 重计算；CP=1 |
 | FLUX.3 Image Klein（T2I） | [black-forest-labs/flux-3-image-klein](https://huggingface.co/black-forest-labs) | FSDPTraining仓库的`examples/flux3_image_klein` | 不涉及 | 1x8 | FSDP2 + 自定义modeling |
 
 FLUX.3 Image Klein的结构与Flow Matching训练目标由本仓库提供，训练示例、模型注册和权重加载在FSDPTraining仓库中完成，两者需安装在同一个Python环境中。Text encoder与VAE只在离线预计算阶段使用，不参与在线训练，接入方式见[模型适配指南](../develop/model_adaptation.md)。
