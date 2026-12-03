@@ -67,15 +67,15 @@ def accelerator_getattr(module, fallback_module):
     return __getattr__
 
 
-def set_accelerator_compatible() -> str:
-    """Set up ``torch.accelerator`` to delegate to the detected device backend.
+# Backend installed by the last call; later calls without one reuse it.
+_installed: tuple[types.ModuleType, str] | None = None
 
-    Automatically detects the available accelerator in the following order:
-    1. NPU (Huawei Ascend) — if ``torch_npu`` is importable and reports a device
-    2. CUDA (NVIDIA GPU) — if ``torch.cuda.is_available()``
+
+def _detect_backend() -> tuple[types.ModuleType, str]:
+    """Detect the backend automatically, keeping the legacy NPU CUDA migration.
 
     Returns:
-        str: The distributed backend name (``"hccl"`` for NPU, ``"nccl"`` for CUDA).
+        tuple[types.ModuleType, str]: device module and process group backend.
 
     Raises:
         RuntimeError: If no supported accelerator is found.
@@ -83,8 +83,7 @@ def set_accelerator_compatible() -> str:
     try:
         import torch_npu  # noqa: F401
 
-        # Bootstrap exception: torch.accelerator is installed by this function,
-        # so the backend availability must be probed directly here.
+        # Bootstrap probes the backend before installing the accelerator proxy.
         npu_available = torch.npu.is_available()
     except ImportError:
         npu_available = False
@@ -92,23 +91,68 @@ def set_accelerator_compatible() -> str:
     if npu_available:
         from torch_npu.contrib import transfer_to_npu  # noqa: F401
 
-        fallback_module = torch.npu
-        backend = "hccl"
-    elif torch.cuda.is_available():
-        fallback_module = torch.cuda
-        backend = "nccl"
+        return torch.npu, "hccl"
+    if torch.cuda.is_available():
+        return torch.cuda, "nccl"
+    raise RuntimeError("No available accelerator (NPU/CUDA).")
+
+
+def _explicit_backend(module: types.ModuleType) -> str:
+    """Return the process group backend for an explicitly supplied device module.
+
+    Args:
+        module: torch.npu or torch.cuda.
+
+    Returns:
+        str: "hccl" for torch.npu, "nccl" for torch.cuda.
+
+    Raises:
+        ValueError: If the module is neither torch.npu nor torch.cuda.
+    """
+    if module is getattr(torch, "npu", None):
+        return "hccl"
+    if module is torch.cuda:
+        return "nccl"
+    raise ValueError("fallback_module must be torch.npu or torch.cuda")
+
+
+def set_accelerator_compatible(fallback_module: types.ModuleType | None = None) -> str:
+    """Set up ``torch.accelerator`` to delegate to the detected device backend.
+
+    The first call without a backend detects NPU/CUDA and keeps the NPU
+    CUDA-migration setup. Later bare calls reuse the installed backend.
+    Passing an existing backend installs only the accelerator proxy and does
+    not import transfer_to_npu.
+
+    Args:
+        fallback_module: torch.npu or torch.cuda for native backend
+            integration; None reuses the installed backend or detects one
+            for the first setup.
+
+    This replaces torch.accelerator process-wide, does not update earlier
+    imported aliases, and does not undo migration installed elsewhere.
+    Call before the first component consumes the accelerator proxy. The backend
+    installed by one call is reused by later calls without a backend argument,
+    so Turbo's own Trainer and ParallelState keep an explicit choice instead of
+    re-running automatic detection.
+
+    Returns:
+        str: The distributed backend name ("hccl" for NPU, "nccl" for CUDA).
+
+    Raises:
+        ValueError: If the explicit backend is not torch.npu or torch.cuda.
+        RuntimeError: If automatic detection finds no supported accelerator.
+    """
+    global _installed
+    if fallback_module is None:
+        fallback_module, backend = _installed or _detect_backend()
     else:
-        raise RuntimeError("No available accelerator (NPU/CUDA).")
+        backend = _explicit_backend(fallback_module)
 
     accelerator_module = types.ModuleType('torch.accelerator')
     accelerator_module.__doc__ = f'Fallback accelerator module that delegates to {fallback_module}'
-    # Bind fallback (torch.npu / torch.cuda) implementations first; torch.accelerator
-    # attributes are only used when the fallback lacks them (e.g. current_accelerator).
-    # Why: torch 2.9+ native torch.accelerator goes through torch._C._accelerator_*
-    # C bindings that transfer_to_npu cannot patch; under torch_npu those paths
-    # crash Event.record, silently no-op wait_event (unread data -> NaN) and trip
-    # memory_allocated(). Pre-binding the fallback makes every call a direct
-    # torch.npu call with zero overhead.
+    # Keep stream/event operations on one backend and use its allocator APIs.
+    # Generic accelerator C bindings can bypass torch_npu implementations.
     for attr in dir(torch.accelerator):
         if attr.startswith('__'):
             continue
@@ -136,20 +180,24 @@ def set_accelerator_compatible() -> str:
     accelerator_module.__getattr__ = accelerator_getattr(accelerator_module, fallback_module)
     torch.accelerator = accelerator_module
     sys.modules['torch.accelerator'] = accelerator_module
+    _installed = (fallback_module, backend)
 
     return backend
 
 
-def get_accelerator_name():
-    """Return the name of the detected accelerator backend.
+def get_accelerator_name() -> str:
+    """Return the installed accelerator name, or detect one before setup.
 
-    Detects the available accelerator by attempting to import ``torch_npu``:
+    After setup, keep the selected backend without probing availability again.
+    Before setup, detect an accelerator by attempting to import ``torch_npu``:
     - If ``torch_npu`` is importable and ``torch.npu.is_available()``, returns ``"npu"``.
     - Otherwise, returns ``"cuda"`` when CUDA is available.
 
     Returns:
         str: ``"npu"`` for Huawei Ascend (via torch_npu), or ``"cuda"`` for NVIDIA GPU.
     """
+    if _installed is not None:
+        return "npu" if _installed[1] == "hccl" else "cuda"
     try:
         import torch_npu  # noqa: F401
 
