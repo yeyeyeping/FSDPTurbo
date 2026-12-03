@@ -7,6 +7,9 @@ misconfiguration is cheap to diagnose. The device paths themselves are covered
 by ``tests/system_tests/model/moonep/test_moonep.py``.
 """
 
+from types import SimpleNamespace
+from unittest.mock import Mock
+
 import pytest
 import torch
 
@@ -16,6 +19,43 @@ from fsdp_turbo.distributed.expert_parallel.moonep.backend import (
 )
 
 GRANULARITY = 2 * 1024 * 1024
+
+
+_UDMA_OPTIONS = (
+    "dispatch_use_udma",
+    "combine_use_udma",
+    "prefetch_use_udma",
+    "grad_reduce_use_udma",
+)
+
+
+@pytest.mark.parametrize("enabled_option", [None, *_UDMA_OPTIONS])
+def test_npu_buffer_receives_per_op_udma_config(enabled_option, tmp_path, monkeypatch):
+    from fsdp_turbo.distributed.expert_parallel.moonep.backend_npu import NpuMoonEPBackend
+    from fsdp_turbo.distributed.expert_parallel.moonep.settings import MoonEPSettings
+    from fsdp_turbo.fsdp_turbo_config import load_config_from_yaml
+
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        "distributed:\n"
+        "  expert_parallel_size: 2\n"
+        "  ep_plan:\n"
+        "    dispatcher: moonep\n" + (f"    moonep_config:\n      {enabled_option}: true\n" if enabled_option else ""),
+        encoding="utf-8",
+    )
+    config = load_config_from_yaml(config_path)
+    settings = MoonEPSettings.from_config(config.distributed.ep_plan.moonep_config)
+    runtime = SimpleNamespace(config=settings, num_experts=8, size=2, prefetch_slots=4, group=object())
+    buffer = Mock()
+    backend = NpuMoonEPBackend.__new__(NpuMoonEPBackend)
+    backend.imports = SimpleNamespace(Buffer=buffer)
+
+    assert backend.create_buffer(runtime, tokens_per_rank=16, hidden=128, top_k=2) is buffer.return_value
+    buffer.assert_called_once()
+    assert {option for option in buffer.call_args.kwargs if option.endswith("_use_udma")} == set(_UDMA_OPTIONS)
+    for option in _UDMA_OPTIONS:
+        assert buffer.call_args.kwargs[option] is (option == enabled_option)
 
 
 def test_aligned_block_is_accepted():
@@ -60,8 +100,6 @@ def test_unknown_device_type_is_rejected():
 
 def ep_group_host_count(ranks, local_world_size, monkeypatch):
     """Drive the locality probe's environment path with a stubbed process group."""
-    from types import SimpleNamespace
-
     module = pytest.importorskip("fsdp_turbo.distributed.expert_parallel.moonep.backend_npu")
     monkeypatch.setattr(module.dist, "get_process_group_ranks", lambda group: ranks, raising=False)
     if local_world_size is None:
@@ -100,8 +138,6 @@ def test_host_count_comes_from_the_launcher_environment(ranks, local_world_size,
 @pytest.mark.parametrize("value", ["", "0", "not-a-number"])
 def test_unusable_local_world_size_falls_back_to_the_collective(value, monkeypatch):
     """A malformed environment must not be silently believed."""
-    from types import SimpleNamespace
-
     module = pytest.importorskip("fsdp_turbo.distributed.expert_parallel.moonep.backend_npu")
     monkeypatch.setattr(module.dist, "get_process_group_ranks", lambda group: [0, 1], raising=False)
     monkeypatch.setenv("LOCAL_WORLD_SIZE", value)

@@ -508,6 +508,10 @@ class NpuMoonEPBackend(MoonEPBackend):
             token_padding=config.token_padding,
             group=runtime.group,
             comm_stream_priority=config.comm_stream_priority,
+            dispatch_use_udma=config.dispatch_use_udma,
+            combine_use_udma=config.combine_use_udma,
+            prefetch_use_udma=config.prefetch_use_udma,
+            grad_reduce_use_udma=config.grad_reduce_use_udma,
             # Accepted for API compatibility; npu_patch stores it and
             # never reads it, since Ascend has no equivalent of PDL.
             enable_pdl=True,

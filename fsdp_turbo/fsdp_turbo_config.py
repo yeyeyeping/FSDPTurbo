@@ -459,6 +459,10 @@ class MoonEPConfig:
     trace_sync_enabled: bool = False
     vmm_probe_enabled: bool = False
     npu_async_comm: bool = False
+    dispatch_use_udma: bool = False
+    combine_use_udma: bool = False
+    prefetch_use_udma: bool = False
+    grad_reduce_use_udma: bool = False
 
 
 @dataclass
@@ -1456,6 +1460,10 @@ class FSDPTurboConfig:
             raise ValueError("MoonEP tokens_per_rank must be positive when set.")
         if moon_cfg.top_k is not None and moon_cfg.top_k <= 0:
             raise ValueError("MoonEP top_k must be positive when set.")
+        for op in ("dispatch", "combine", "prefetch", "grad_reduce"):
+            name = f"{op}_use_udma"
+            if not isinstance(getattr(moon_cfg, name, False), bool):
+                raise ValueError(f"distributed.ep_plan.moonep_config.{name} must be a boolean.")
 
         quant_plan = self.quantization.quantization_plan
         if quant_plan is not None and quant_plan.quant_recipe:

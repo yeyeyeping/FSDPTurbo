@@ -101,6 +101,7 @@ def ep_forward_fused(self, hidden_states, top_k_index, top_k_weights, *, ep_grou
 | `trace_sync_enabled` | `false` | 每个标记处同步设备；会串行化流水线，仅调试用 |
 | `vmm_probe_enabled` | `false` | 昇腾 VMM 分配失败时在当前进程内按尺寸扫描，区分单映射上限与进程总上限 |
 | `npu_async_comm` | `false` | 昇腾才读取。为 true 时后端报告支持异步通信，`async_finish` 才会在侧流上跑。该路径尚未在真机验证，失步表现为挂死；步进停住就改回 false |
+| `dispatch_use_udma` / `combine_use_udma` / `prefetch_use_udma` / `grad_reduce_use_udma` | `false` | 昇腾后端将四个布尔值分别传入`npu_patch.Buffer`的同名参数 |
 
 Kimi 路由诊断在 `ep_plan.router_debug`，服务所有 EP dispatcher，默认不设置即关闭：
 

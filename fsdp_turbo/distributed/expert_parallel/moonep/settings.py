@@ -51,6 +51,10 @@ class MoonEPSettings:
     trace_sync_enabled: bool = False
     vmm_probe_enabled: bool = False
     npu_async_comm: bool = False
+    dispatch_use_udma: bool = False
+    combine_use_udma: bool = False
+    prefetch_use_udma: bool = False
+    grad_reduce_use_udma: bool = False
 
     # Knobs that do nothing on one accelerator. Setting one is not an error, but
     # "I turned it on and saw no change" is expensive to work out from outside.

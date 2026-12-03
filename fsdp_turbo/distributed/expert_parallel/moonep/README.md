@@ -97,6 +97,7 @@ SiTU 一类吃完整 `gate_up` 的激活走模块自己的 `_apply_activation` /
 |---|---|---|
 | `shmem_stream_barrier` | `True` | 用 CANN SHMEM 的流序全局栅栏替代主机 `synchronize` + `dist.barrier`，省掉反向里每个 MoE 层一次的流水线排空。实测快 2.3–3.8%、loss 逐位不变，且在 3 步与 20 步的逐张量正确性验证下都通过。保留为开关是因为它动的正是历史上出现过数据竞态的那处同步，而 20 步不构成证明 |
 | `shmem_ip_port` | `None` | 跨节点 EP 组的符号堆 bootstrap 端点，见上文 |
+| `dispatch_use_udma` / `combine_use_udma` / `prefetch_use_udma` / `grad_reduce_use_udma` | `False` | 分别传入`npu_patch.Buffer`的同名参数。 |
 
 设了但在昇腾上**默认无效**的旋钮（运行时会 warning）：
 
