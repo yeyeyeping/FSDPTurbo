@@ -69,6 +69,14 @@ files:
     type: upstream
   - path: "./fsdp_turbo/models/minimax/minimax_h3/modeling_minimax_h3.py"
     type: upstream
+  - path: "./fsdp_turbo/models/minimax/minimax_h3_image/__init__.py"
+    type: upstream
+  - path: "./fsdp_turbo/models/minimax/minimax_h3_image/constants.py"
+    type: upstream
+  - path: "./fsdp_turbo/models/minimax/minimax_h3_image/flow_match.py"
+    type: upstream
+  - path: "./fsdp_turbo/models/minimax/minimax_h3_image/modeling_minimax_h3_image.py"
+    type: upstream
   - path: "./fsdp_turbo/models/minimax/minimax_m3_1_flash/attention.py"
     type: upstream
   - path: "./fsdp_turbo/models/minimax/minimax_m3_1_flash/base.py"
@@ -122,6 +130,8 @@ files:
   - path: "./fsdp_turbo/ops/cuda/permute.py"
     type: upstream
   - path: "./fsdp_turbo/ops/mhc/mhc_eager.py"
+    type: upstream
+  - path: "./fsdp_turbo/ops/mx_to_block_mx_quant/mx_to_block_mx_quant_eager.py"
     type: upstream
   - path: "./fsdp_turbo/ops/npu/chunk_gdn_ascendc.py"
     type: upstream

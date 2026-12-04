@@ -908,9 +908,9 @@ docs/en/features/new_feature.md     # English counterpart
 
 ### 规则 27：新增文件的版权与许可证审视
 
-每次提交前，逐一检查本次新增文件的开头。以 [fsdp_turbo/__init__.py](../../../fsdp_turbo/__init__.py) 为模板，使用相应格式的注释语法写明 `Copyright <YYYY> Huawei Technologies Co., Ltd.` 和完整的Apache 2.0许可声明。已有华为署名时，取原有华为版权声明中的最早年份（如 `2025-2026` 取 `2025`），按模板合并为一行。脚本的shebang等必须置顶的声明保留在文件头之前。
+支持注释的新增文件按其注释格式照抄[fsdp_turbo/__init__.py](../../../fsdp_turbo/__init__.py)中的华为版权和完整许可证声明。华为版权正文仅年份可变，其余字符须逐字一致。已有华为署名时沿用最早年份。
 
-原创文件只需以上两项。复制或改编上游内容时，保留已有的第三方声明，并按实际来源补充必要署名。凡含有其他开源仓库版权声明的文件，须在 [.gitcode/opensource-repo-layout.yaml](../../../.gitcode/opensource-repo-layout.yaml) 的 `files` 列表中按仓库相对路径（`./` 开头）登记为 `type: upstream`，每个路径只登记一次。严格JSON、二进制等无法添加注释的文件在自检中注明。
+含第三方署名的文件须保留原署名和许可，并在[来源清单](../../../.gitcode/opensource-repo-layout.yaml)中登记为 `type: upstream`。例如，[MiniMax-H3-Image的constants.py](../../../fsdp_turbo/models/minimax/minimax_h3_image/constants.py#L2)保留了MiniMax和HuggingFace团队的署名及Apache 2.0许可，对应的[清单条目](../../../.gitcode/opensource-repo-layout.yaml#L74)为 `type: upstream`。
 
 ---
 
@@ -987,7 +987,7 @@ os.system(f"cp {src} {dst}")                                  # forbidden: comma
 ### 协作与提交
 
 - [ ] 规则 26：已在新会话中用 AI 按本守则检视本轮改动，结论已附在 PR 描述中；
-- [ ] 规则 27：已核对新增文件的华为版权行、完整Apache 2.0许可声明及适用的上游署名，并确认含其他开源仓库版权声明的文件已登记为 `type: upstream`。
+- [ ] 规则 27：已对照[fsdp_turbo/__init__.py](../../../fsdp_turbo/__init__.py)核对文件头，许可证声明完整，华为版权正文仅年份可变。
 
 ### 安全
 
