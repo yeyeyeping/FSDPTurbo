@@ -33,6 +33,7 @@ _MODEL_CLASSES: dict[str, type] = {}
 _BUILTIN_MODELS: dict[str, tuple[str, str]] = {
     "KimiK3ForConditionalGeneration": (".kimi.kimi_k3.modeling_kimi_k3", "kimi_k3"),
     "Qwen4ExpForConditionalGeneration": (".qwen.modeling_qwen4_exp", "qwen4_exp"),
+    "Qwen4MoeForConditionalGeneration": (".qwen.qwen4_moe", "qwen4_moe"),
     "Qwen3_5ForConditionalGeneration": (".qwen.qwen3_5", "qwen3_5"),
     "Qwen3_5MoeForConditionalGeneration": (".qwen.qwen3_5_moe", "qwen3_5_moe"),
 }
