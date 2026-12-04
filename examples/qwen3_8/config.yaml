@@ -96,8 +96,8 @@ distributed:
   # VP/VFSDP for the huge PLE n-gram embedding (~51B params bf16).
   # VP shards the table's vocab dim across ranks and routes lookups with an
   # all-to-all dispatcher, keeping the table ON DEVICE and TRAINABLE
-  # Remove this whole section (vocab_* sizes and vp_plan) to fall back
-  # to the frozen CPU-offload path (vp_plan requires vocab_parallel_size > 1).
+  # Set vocab_parallel_size to 1 or omit vp_plan to use the model's
+  # frozen CPU-offload path when ple_embedding_on_cpu is enabled.
   # Full-size table: ~12.8GB param + optimizer states per rank at vp=8
   # shrink with NGRAM_VOCAB_SIZE_BASE for functional tests (see run.sh).
   vocab_parallel_size: 8

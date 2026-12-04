@@ -25,6 +25,7 @@ import yaml
 
 from fsdp_turbo.memory.memfabric_adapter.config import DramPoolConfig, DramRegionConfig
 from fsdp_turbo.utils.dtype import get_dtype
+from fsdp_turbo.utils.env import get_world_size
 from fsdp_turbo.utils.log import print_rank
 from fsdp_turbo.utils.str_match import module_name_match
 
@@ -1471,51 +1472,50 @@ class FSDPTurboConfig:
                     f"quantization. Remove {offending} or use another dispatcher."
                 )
 
-    def validate_vp_config(self):
-        """vocab parallelize plan
-
-        config = FSDPTurboConfig(
-            distributed=DistributedConfig(
-                vp_plan=VPPlanConfig(
-                    apply_modules: ['model.language_model.layers.{*}.ple.ple_embedding.ngram_embedding']
-                )
-            )
-        )
-        """
+    def validate_vp_config(self) -> None:
+        """Validate the vocabulary plan and reserve FSDP modules only for an active plan."""
         vp_plan = self.distributed.vp_plan
-        if vp_plan is None:
+        vp_size = self.distributed.vocab_parallel_size
+        world_size = get_world_size()
+        if vp_size < 1 or world_size % vp_size:
+            raise ValueError(f"vocab_parallel_size ({vp_size}) must be positive and divide WORLD_SIZE ({world_size}).")
+        has_targets = bool(vp_plan and vp_plan.apply_modules)
+        if vp_size == 1 or not has_targets:
+            if vp_size > 1 or has_targets:
+                print_rank(
+                    logger.warning,
+                    "Skipping vocabulary parallelism. Set vocab_parallel_size > 1 and specify vp_plan.apply_modules.",
+                )
+            self.distributed.vp_plan = None
             return
-        if self.distributed.vocab_parallel_size <= 1:
-            raise ValueError(
-                "distributed.vp_plan requires distributed.vocab_parallel_size > 1; "
-                "remove vp_plan to use the frozen CPU-offload path."
-            )
         if not isinstance(vp_plan.host_by_cpu, bool):
             raise ValueError("distributed.vp_plan.host_by_cpu must be a boolean.")
         for name in ("dedup", "prefetch", "prefetch_split", "async_offload", "device_merge", "device_sort"):
             if not isinstance(getattr(vp_plan, name), bool):
                 raise ValueError(f"distributed.vp_plan.{name} must be a boolean.")
-        if vp_plan.prefetch and not vp_plan.host_by_cpu:
-            raise ValueError("VP prefetch requires host_by_cpu.")
-        if vp_plan.prefetch_split and not vp_plan.prefetch:
-            raise ValueError("prefetch_split requires prefetch.")
-        if not vp_plan.apply_modules:
-            raise ValueError("distributed.vp_plan.apply_modules must not be empty when vp_plan is set.")
+        if not vp_plan.host_by_cpu and (vp_plan.prefetch or vp_plan.prefetch_split):
+            raise ValueError("VP prefetch and prefetch_split require host_by_cpu.")
         if vp_plan.apply_vfsdp_modules is None:
             vp_plan.apply_vfsdp_modules = vp_plan.apply_modules
         if vp_plan.gradient_divide_factor is None:
-            # Match the FSDP gradient averaging applied to dense parameters:
-            # the raw VP table gradient is a sum over all vp ranks' tokens.
-            # torchrun sets WORLD_SIZE; fall back to 1 for non-distributed runs.
-            vp_plan.gradient_divide_factor = float(int(os.environ.get("WORLD_SIZE", "1")))
+            # Match FSDP's averaging of the dense parameter gradients.
+            vp_plan.gradient_divide_factor = float(world_size)
         if vp_plan.gradient_divide_factor <= 0:
             raise ValueError("distributed.vp_plan.gradient_divide_factor must be positive.")
-        if self.distributed.vocab_fully_shard_parallel_size is None:
-            # torchrun sets WORLD_SIZE; fall back to 1 for non-distributed runs.
-            world_size = int(os.environ.get("WORLD_SIZE", "1"))
-            self.distributed.vocab_fully_shard_parallel_size = world_size // (
-                self.distributed.vocab_data_parallel_size * self.distributed.vocab_parallel_size
+        # The native mesh derives V-FSDP from VDP, or VDP if V-FSDP was specified.
+        vfsdp_size = self.distributed.vocab_fully_shard_parallel_size
+        group_count = world_size // vp_size
+        known_size = self.distributed.vocab_data_parallel_size if vfsdp_size is None else vfsdp_size
+        if known_size <= 0 or group_count % known_size:
+            raise ValueError(
+                f"VP times the configured VDP or V-FSDP size ({vp_size} * {known_size}) "
+                f"must be positive and divide WORLD_SIZE ({world_size})."
             )
+        inferred_size = group_count // known_size
+        if vfsdp_size is None:
+            self.distributed.vocab_fully_shard_parallel_size = inferred_size
+        else:
+            self.distributed.vocab_data_parallel_size = inferred_size
 
         if vp_plan.host_by_cpu and self.distributed.vocab_fully_shard_parallel_size != 1:
             raise ValueError("host_by_cpu requires singleton V-FSDP.")

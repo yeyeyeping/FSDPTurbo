@@ -317,9 +317,11 @@ def main():
     torch.testing.assert_close(output, reference)
     output.sum().backward()
     shard = odd.table.weight.grad.to_local()
-    valid = max(0, min(shard.size(0), reference.size(0) - rank * shard.size(0)))
-    torch.testing.assert_close(shard[:valid], torch.full_like(shard[:valid], float(world)))
-    torch.testing.assert_close(shard[valid:], torch.zeros_like(shard[valid:]))
+    _check(odd.table.weight.shape == reference.shape, "global vocabulary shape changed", rank)
+    chunk_rows = (reference.size(0) + world - 1) // world
+    expected_rows = max(0, min(chunk_rows, reference.size(0) - rank * chunk_rows))
+    _check(shard.shape == (expected_rows, DIM), "non-divisible vocabulary shard has incorrect shape", rank)
+    torch.testing.assert_close(shard, torch.full_like(shard, float(world)))
 
     # ---- aggregate verdict so no rank hangs on a peer's failure ----------
     failure_count = torch.tensor([len(_FAILURES)], dtype=torch.int64)

@@ -132,10 +132,10 @@ MiniMax-M3.1-Flash的稀疏注意力与Lightning Indexer调优项通过`model.mi
 标准 EP 无需二次量化。配置示例和限制见 [量化训练](../features/quantization.md)。
 设置`memory.swap_activation: true`并选择`memory.swap_activation_plan.impl: stash`，可通过`apply_modules`选择激活交换范围。所有可交换张量均进入共享缓存；设置`memory.swap_plan.eviction_policy: size_order`可在容量压力下优先换出大payload，小张量同样受容量管理。该策略与`fifo`（默认）、`belady`并列，需配合大于0的`keep_rate`保留候选张量以体现选择差异。该模式仅支持`memory.swap_backend: local`，与输入交换、算子重放共享`memory.swap_plan`配置的缓存，并由`FSDPTurbo.on_step_end()`统一结束迭代。详见[激活值交换](../features/swap_activation.md)。
 
-VP自动按行补齐，每个rank持有相同数量的物理行。输入ID范围为[0, num_embeddings)，DCP分片包含尾部填充行。
+设置`distributed.vocab_parallel_size > 1`并在`distributed.vp_plan.apply_modules`中指定嵌入层后，VP按DTensor的`Shard(0)`切分词表。只满足其中一项时会给出警告并跳过VP。末尾分片可能较短或为空，权重与断点均使用原始词表行数，输入ID范围为`[0, num_embeddings)`。
 
-设置`distributed.vp_plan.host_by_cpu: true`可将不使用`padding_idx`的可训练词表及Adam状态保留在主机。V-FSDP大小为1，VP切行，VDP复制相同的窗口，VP与VDP大小的乘积等于进程总数。副本在裁剪或更新前按行汇总梯度。各rank应从相同权重分片或恢复DCP；meta表按嵌入层的标准正态分布初始化。查表仍使用all-to-all，Trainer自动对命中行应用SparseAdam，并将稀疏梯度计入全局裁剪。未命中行的权重及状态保持原值，该更新不对词表应用AdamW权重衰减。
+设置`distributed.vp_plan.host_by_cpu: true`可将不使用`padding_idx`的可训练词表及Adam状态保留在主机。V-FSDP大小为1，VP切行，VDP复制相同的窗口，VP与VDP大小的乘积等于进程总数。副本在裁剪或更新前按行汇总梯度。`meta`主机词表需在查表前由模型初始化或从断点加载。查表仍使用all-to-all，Trainer自动对命中行应用SparseAdam，并将稀疏梯度计入全局裁剪。未命中行的权重及状态保持原值，该更新不对词表应用AdamW权重衰减。
 
-CPU词表默认启用请求端去重（`dedup`）、设备端跨microbatch合并梯度（`device_merge`）和侧流异步回传梯度（`async_offload`），可分别关闭。`device_merge: true`时保留各microbatch的设备梯度，在裁剪或更新前统一排序合并，再回传唯一行；关闭时可设置`device_sort: true`，对每次回传的行排序，跨microbatch合并仍在CPU执行。`device_sort`默认关闭，与MM一致。启用`prefetch: true`后，各rank可提前调用`finish = embedding.vp_prefetch(ids)`，消费时调用一次`finish()`。启用`prefetch_split: true`时，第二次all-to-all在消费时执行。各rank必须以相同顺序发起并完成集合通信。
+CPU词表默认启用请求端去重（`dedup`）、设备端跨microbatch合并梯度（`device_merge`）和侧流异步回传梯度（`async_offload`），可分别关闭。`device_merge: true`时保留各microbatch的设备梯度，在裁剪或更新前统一排序合并，再回传唯一行；关闭时可设置`device_sort: true`，对每次回传的行排序，跨microbatch合并仍在CPU执行。`device_sort`默认关闭，与MM一致。启用`prefetch: true`后，各rank可提前调用`finish = embedding.vp_prefetch(ids)`，消费时调用一次`finish()`。此时开启`prefetch_split`会将第二次all-to-all推迟到消费时执行。主机词表关闭预取时，`prefetch_split`不起作用。设备词表要求`prefetch`和`prefetch_split`均关闭。各rank必须以相同顺序发起并完成集合通信。
 
 SparseAdam复用PyTorch稀疏更新公式，动量通过`zeros_like(param)`创建，dtype与词表参数一致，与MM保持一致。

@@ -15,6 +15,8 @@
 
 import os
 
+import torch.distributed as dist
+
 _TRUE = frozenset({"1", "true", "yes", "on"})
 
 SKIP_MOE_PAD_TOKENS = os.environ.get("SKIP_MOE_PAD_TOKENS", "0") == "1"
@@ -23,6 +25,13 @@ SKIP_MOE_PAD_TOKENS = os.environ.get("SKIP_MOE_PAD_TOKENS", "0") == "1"
 def get_local_rank() -> int:
     """Return torchrun's local rank, or -1 outside a distributed launcher."""
     return int(os.environ.get("LOCAL_RANK", "-1"))
+
+
+def get_world_size() -> int:
+    """Return the default group's size or the launcher's WORLD_SIZE (default one) before initialization."""
+    if dist.is_available() and dist.is_initialized():
+        return dist.get_world_size()
+    return int(os.environ.get("WORLD_SIZE", "1"))
 
 
 def sparse_flash_mla_validation_enabled() -> bool:
@@ -42,4 +51,4 @@ def env_flag(name: str, default: bool = False) -> bool:
     return raw.strip().lower() in _TRUE
 
 
-__all__ = ["env_flag", "get_local_rank", "sparse_flash_mla_validation_enabled"]
+__all__ = ["env_flag", "get_local_rank", "get_world_size", "sparse_flash_mla_validation_enabled"]

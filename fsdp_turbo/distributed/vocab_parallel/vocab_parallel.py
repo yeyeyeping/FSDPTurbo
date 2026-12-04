@@ -74,7 +74,11 @@ def vocab_parallelize_modules(
     vp_mesh: DeviceMesh,
     plan: VPPlanConfig,
 ) -> torch.nn.Module:
-    """Shard matched embedding weights along the vocabulary dimension."""
+    """Shard matched embedding weights along the vocabulary dimension.
+
+    Meta host shards are allocated without values. The caller must initialize
+    or load their weights before the first lookup.
+    """
     vp_group = vp_mesh.get_group()
     vp_rank = torch.distributed.get_rank(vp_group)
     vp_size = torch.distributed.get_world_size(vp_group)
@@ -97,8 +101,9 @@ def vocab_parallelize_modules(
             raise ValueError("[Vocabulary Parallel] nn.Embedding.scale_grad_by_freq is not supported.")
         if module.sparse:
             raise ValueError("[Vocabulary Parallel] Sparse embedding gradients are not supported.")
-        local_rows = (module.num_embeddings + vp_size - 1) // vp_size
-        start = vp_rank * local_rows
+        chunk_rows = (module.num_embeddings + vp_size - 1) // vp_size
+        start = min(vp_rank * chunk_rows, module.num_embeddings)
+        local_rows = min(chunk_rows, module.num_embeddings - start)
         weight = module.weight.detach()
         if host_mesh is not None:
             if module.padding_idx is not None or not module.weight.requires_grad:
@@ -109,50 +114,38 @@ def vocab_parallelize_modules(
                 dtype=weight.dtype,
                 pin_memory=vp_mesh.device_type != "cpu",
             )
-            valid = max(0, min(local_rows, module.num_embeddings - start))
-            if weight.is_meta:
-                seed = torch.empty((), dtype=torch.int64).random_().item()
-                generator = torch.Generator().manual_seed(seed ^ vp_rank)
-                torch.nn.init.normal_(local_weight[:valid], generator=generator)
-            else:
-                local_weight[:valid].copy_(weight.narrow(0, min(start, module.num_embeddings), valid))
-            local_weight[valid:].zero_()
-            if replicas > 1:
-                source = torch.distributed.get_global_rank(replica_group, 0)
-                torch.distributed.broadcast(local_weight, src=source, group=replica_group)
+            if not weight.is_meta:
+                local_weight.copy_(weight.narrow(0, start, local_rows))
+                if replicas > 1:
+                    source = torch.distributed.get_global_rank(replica_group, 0)
+                    torch.distributed.broadcast(local_weight, src=source, group=replica_group)
             distributed_weight = DTensor.from_local(
                 local_weight,
                 host_mesh,
                 [Replicate(), Replicate(), Shard(0)],
                 run_check=False,
-                shape=torch.Size((local_rows * vp_size, module.embedding_dim)),
+                shape=weight.shape,
                 stride=(module.embedding_dim, 1),
             )
         elif weight.device.type != vp_mesh.device_type and not weight.is_meta:
-            # Transfer only rows owned by this rank, including any physical tail padding.
-            valid = max(0, min(local_rows, module.num_embeddings - start))
-            local_weight = weight.narrow(0, min(start, module.num_embeddings), valid)
-            if valid != local_rows:
-                local_weight = torch.nn.functional.pad(local_weight, (0, 0, 0, local_rows - valid))
+            local_weight = weight.narrow(0, start, local_rows)
             local_weight = local_weight.to(vp_mesh.device_type)
             distributed_weight = DTensor.from_local(
                 local_weight,
                 vp_mesh,
                 [Shard(0)],
                 run_check=False,
-                shape=torch.Size((local_rows * vp_size, module.embedding_dim)),
+                shape=weight.shape,
                 stride=(module.embedding_dim, 1),
             )
         else:
-            if local_rows * vp_size != module.num_embeddings:
-                weight = torch.nn.functional.pad(weight, (0, 0, 0, local_rows * vp_size - module.num_embeddings))
             distributed_weight = distribute_tensor(weight, vp_mesh, [Shard(0)])
         module.register_parameter(
             "weight",
             torch.nn.Parameter(distributed_weight, requires_grad=module.weight.requires_grad),
         )
         if host_mesh is not None:
-            module.weight._vp_row_grad = VocabRowGrad(
+            module._vp_row_grad = VocabRowGrad(
                 local_weight.shape,
                 vp_group,
                 plan.device_merge,
@@ -163,6 +156,9 @@ def vocab_parallelize_modules(
             module._vp_plan = plan
             if plan.prefetch:
                 module.vp_prefetch = partial(_prepare_lookup, module, vp_group=vp_group)
+        if host_mesh is not None:
+            module.custom_clip_grad_norm = _host_vocab_clip_grad_norm
+        module._vp_weight_placement = "host" if host_mesh is not None else "device"
         module._vp_vocab_start_index = start
         module._vp_vocab_end_index = start + local_rows
         # V-FSDP normally applies the global gradient divisor during its
@@ -179,3 +175,55 @@ def vocab_parallelize_modules(
             f"vocab range=[{module._vp_vocab_start_index}, {module._vp_vocab_end_index})",
         )
     return model
+
+
+@torch.no_grad()
+def _host_vocab_clip_grad_norm(model, modules, max_norm, norm_type, group, *, keep_on_device=False):
+    """Clip dense and host vocabulary row gradients by one global norm."""
+    from fsdp_turbo.training.clip_grads import _reduction_device, clip_grad_by_norm, compute_grad_norm
+
+    row_grads = {module.weight: module._vp_row_grad for module in modules}
+    dense_parameters = [parameter for parameter in model.parameters() if parameter not in row_grads]
+    dense_norm = compute_grad_norm(dense_parameters, norm_type, group=group)
+
+    device = _reduction_device()
+    norm_type = float(norm_type)
+    sparse_sum = torch.zeros((), dtype=torch.float32, device=device)
+    reduce_op = torch.distributed.ReduceOp.MAX if norm_type == float("inf") else torch.distributed.ReduceOp.SUM
+    for module in modules:
+        local = torch.zeros((), dtype=torch.float32, device=device)
+        gradient = module._vp_row_grad.pending()
+        if gradient is not None and gradient._nnz():
+            values = gradient.values().float()
+            local = values.abs().max() if norm_type == float("inf") else values.norm(norm_type) ** norm_type
+            local = local.to(device)
+        # Empty owners must participate in the same collective as active owners.
+        torch.distributed.all_reduce(local, op=reduce_op, group=module._vp_row_grad.group)
+        if norm_type == float("inf"):
+            sparse_sum = torch.maximum(sparse_sum, local)
+        else:
+            sparse_sum += local
+
+    dense_tensor = torch.tensor(dense_norm, dtype=torch.float32, device=device)
+    if norm_type == float("inf"):
+        total_norm = torch.maximum(dense_tensor, sparse_sum)
+    elif norm_type == 2.0:
+        total_norm = torch.sqrt(dense_tensor.square() + sparse_sum)
+    else:
+        total_norm = (dense_tensor.pow(norm_type) + sparse_sum).pow(1.0 / norm_type)
+
+    if float(total_norm) == 0.0 or max_norm <= 0.0:
+        return float(total_norm)
+    clip_coefficient = min(float(max_norm / (float(total_norm) + 1e-6)), 1.0)
+    if clip_coefficient < 1.0:
+        clip_grad_by_norm(dense_parameters, max_norm, float(total_norm), keep_on_device=keep_on_device)
+        for module in modules:
+            gradient = module._vp_row_grad.pending()
+            if gradient is not None:
+                gradient.values().mul_(clip_coefficient)
+    return float(total_norm)
+
+
+def host_vocab_row_grads(model: torch.nn.Module) -> dict[torch.nn.Parameter, VocabRowGrad]:
+    """Pair the current host vocabulary weights with their embedding-owned row accumulators."""
+    return {module.weight: module._vp_row_grad for module in model.modules() if hasattr(module, "_vp_row_grad")}

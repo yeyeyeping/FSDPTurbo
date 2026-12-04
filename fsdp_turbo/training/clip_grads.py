@@ -31,6 +31,7 @@ single gradient copy is resident at any moment.
 """
 
 from collections import defaultdict
+from inspect import signature
 from typing import Optional, Union
 
 import torch
@@ -160,16 +161,6 @@ def compute_grad_norm(
     grouped_host_grads = defaultdict(list)  # host local shards (cpu_offload)
     grouped_groups = {}
     for p in parameters:
-        ledger = getattr(p, "_vp_row_grad", None)
-        if ledger is not None:
-            gradient = ledger.pending()
-            value = torch.zeros((), device=dev)
-            if gradient is not None and gradient._nnz():
-                value = torch.linalg.vector_norm(gradient.values(), ord=norm_type).to(dev)
-            signature = (id(ledger.group),)
-            grouped_grads[signature].append(value)
-            grouped_groups[signature] = (ledger.group,)
-            continue
         grad = p.grad
         if grad is None:
             continue
@@ -277,12 +268,6 @@ def clip_grad_by_norm(
     host_grads = []  # (local_host_g, grad) for offloaded grads
 
     for p in parameters:
-        ledger = getattr(p, "_vp_row_grad", None)
-        if ledger is not None:
-            gradient = ledger.pending()
-            if gradient is not None:
-                gradient.values().mul_(clip_coeff)
-            continue
         if p.grad is None:
             continue
         grad = p.grad
@@ -326,7 +311,8 @@ def clip_grad_norm(
 
     Modules may provide a ``custom_clip_grad_norm`` capability for gradient
     storage that is not represented by ``parameter.grad``. All providers for a
-    model must use the same handler.
+    model must use the same handler. Handlers may declare ``keep_on_device``
+    as an optional keyword to support retaining clipped gradients on device.
 
     For other FSDP-wrapped models (that expose ``model.clip_grad_norm_``), this
     delegates to the FSDP-native implementation, which handles sharded
@@ -345,9 +331,9 @@ def clip_grad_norm(
             across sharding ranks.  If ``None`` and DTensor gradients
             are present, the group is inferred automatically.
         keep_on_device: Re-point host gradients at their clipped device copies
-            so AdamWSwap consumes them without a host round-trip. Only honored
-            on the fallback compute/clip path (custom handlers and FSDP-native
-            ``clip_grad_norm_`` ignore it).
+            so AdamWSwap consumes them without a host round-trip. Supported by
+            the fallback path and custom handlers declaring this option;
+            FSDP-native ``clip_grad_norm_`` ignores it.
 
     Returns:
         The total gradient norm **before** clipping (as a float),
@@ -355,18 +341,20 @@ def clip_grad_norm(
     """
     custom_handlers = {}
     for module in model.modules():
-        handler = getattr(type(module), "custom_clip_grad_norm", None)
+        handler = getattr(module, "custom_clip_grad_norm", None)
         if callable(handler):
             custom_handlers.setdefault(handler, []).append(module)
     if len(custom_handlers) > 1:
         raise RuntimeError("A model cannot use multiple custom gradient clipping handlers.")
     if custom_handlers:
         handler, modules = next(iter(custom_handlers.items()))
+        if keep_on_device and "keep_on_device" in signature(handler).parameters:
+            return handler(model, modules, max_norm, norm_type, group, keep_on_device=True)
         return handler(model, modules, max_norm, norm_type, group)
 
     # FSDP models provide their own clip_grad_norm_ which correctly handles
     # sharded parameters and avoids unnecessary all-gathers.
-    if hasattr(model, "clip_grad_norm_") and not any(hasattr(p, "_vp_row_grad") for p in model.parameters()):
+    if hasattr(model, "clip_grad_norm_"):
         total_norm = model.clip_grad_norm_(max_norm, norm_type)
         return total_norm.item() if isinstance(total_norm, torch.Tensor) else float(total_norm)
 

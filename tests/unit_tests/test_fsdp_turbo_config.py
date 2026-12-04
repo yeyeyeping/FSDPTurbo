@@ -19,11 +19,88 @@ from fsdp_turbo.fsdp_turbo_config import (  # noqa: E402
     DistributedConfig,
     EPPlanConfig,
     FSDPTurboConfig,
+    FSDPPlanConfig,
     MoonEPConfig,
     QuantizationConfig,
     QuantizeConfig,
+    VPPlanConfig,
     load_config_from_yaml,
 )
+
+
+@pytest.mark.parametrize(
+    ("vp_size", "plan"),
+    [(1, VPPlanConfig(apply_modules=["table"])), (2, None), (2, VPPlanConfig(apply_modules=[]))],
+)
+def test_inactive_vp_leaves_fsdp_ownership_intact(vp_size, plan, caplog, monkeypatch):
+    """A partial VP config must not exclude an ordinary embedding from FSDP."""
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    config = FSDPTurboConfig(
+        distributed=DistributedConfig(
+            vocab_parallel_size=vp_size,
+            vp_plan=plan,
+            fsdp_plan=FSDPPlanConfig(apply_modules={"table": {}}, ignored_modules=["other"]),
+        )
+    )
+    assert config.distributed.vp_plan is None
+    assert "table" in config.distributed.fsdp_plan.apply_modules
+    assert config.distributed.fsdp_plan.ignored_modules == ["other"]
+    assert "Skipping vocabulary parallelism" in caplog.text
+
+
+@pytest.mark.parametrize("prefetch,split", [(True, False), (False, True), (True, True)])
+def test_device_vp_rejects_host_prefetch_options(prefetch, split, monkeypatch):
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    plan = VPPlanConfig(apply_modules=["table"], prefetch=prefetch, prefetch_split=split)
+    with pytest.raises(ValueError, match="require host_by_cpu"):
+        FSDPTurboConfig(distributed=DistributedConfig(vocab_parallel_size=2, vp_plan=plan))
+
+
+def test_host_vp_accepts_split_without_prefetch(monkeypatch):
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    plan = VPPlanConfig(apply_modules=["table"], host_by_cpu=True, prefetch_split=True)
+    config = FSDPTurboConfig(distributed=DistributedConfig(vocab_parallel_size=2, vp_plan=plan))
+    assert not config.distributed.vp_plan.prefetch
+    assert "table" in config.distributed.fsdp_plan.ignored_modules
+
+
+@pytest.mark.parametrize(
+    "vp_size,replicas,vfsdp", [(4, 2, None), (16, 1, None), (4, 0, None), (4, -1, None), (4, 1, 0), (4, 1, 2)]
+)
+def test_vp_rejects_impossible_layouts(monkeypatch, vp_size, replicas, vfsdp):
+    monkeypatch.setenv("WORLD_SIZE", "12")
+    plan = VPPlanConfig(apply_modules=["table"])
+    with pytest.raises(ValueError, match="divide WORLD_SIZE"):
+        FSDPTurboConfig(
+            distributed=DistributedConfig(
+                vocab_parallel_size=vp_size,
+                vocab_data_parallel_size=replicas,
+                vocab_fully_shard_parallel_size=vfsdp,
+                vp_plan=plan,
+            )
+        )
+
+
+@pytest.mark.parametrize("vp_size", [0, -1, 3])
+def test_mesh_needs_a_valid_vp_size_even_without_targets(monkeypatch, vp_size):
+    monkeypatch.setenv("WORLD_SIZE", "8")
+    with pytest.raises(ValueError, match="vocab_parallel_size"):
+        FSDPTurboConfig(distributed=DistributedConfig(vocab_parallel_size=vp_size))
+
+
+@pytest.mark.parametrize("world_size,vp_size,replicas", [(4, 4, 2), (64, 8, None)])
+def test_explicit_vfsdp_uses_mesh_replica_count_for_fsdp_ownership(monkeypatch, world_size, vp_size, replicas):
+    monkeypatch.setenv("WORLD_SIZE", str(world_size))
+    config = DistributedConfig(
+        vocab_parallel_size=vp_size,
+        vocab_fully_shard_parallel_size=1,
+        vp_plan=VPPlanConfig(apply_modules=["table"]),
+    )
+    if replicas is not None:
+        config.vocab_data_parallel_size = replicas
+    distributed = FSDPTurboConfig(distributed=config).distributed
+    assert distributed.vocab_data_parallel_size == world_size // vp_size
+    assert ("table" in distributed.fsdp_plan.ignored_modules) == (world_size == vp_size)
 
 
 def build(ep_kwargs=None, quantization_plan=None, dispatcher="moonep", memory=None, **distributed_kwargs):

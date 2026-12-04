@@ -33,6 +33,11 @@ class VocabOptimizer(torch.optim.Optimizer):
         self.dense, self.sparse = dense, sparse
         super().__init__(dense.param_groups + sparse.param_groups, {})
 
+    @property
+    def dense_optimizer(self) -> torch.optim.Optimizer:
+        """Return the optimizer consuming ordinary dense gradients."""
+        return self.dense
+
     def step(self, closure: Callable | None = None) -> torch.Tensor | None:
         """Run the dense update followed by the active vocabulary rows."""
         loss = self.dense.step(closure) if closure is not None else self.dense.step()

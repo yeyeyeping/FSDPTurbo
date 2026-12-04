@@ -9,7 +9,11 @@ import torch.distributed.checkpoint as dcp
 from torch import nn
 from torch.distributed.device_mesh import init_device_mesh
 
-from fsdp_turbo.distributed.vocab_parallel import vocab_parallelize_modules, vocab_fully_shard_modules
+from fsdp_turbo.distributed.vocab_parallel import (
+    host_vocab_row_grads,
+    vocab_parallelize_modules,
+    vocab_fully_shard_modules,
+)
 from fsdp_turbo.optimizer.cpu_sparse_optimizer import VocabSparseAdam
 from fsdp_turbo.fsdp_turbo_config import DistributedConfig, FSDPTurboConfig, OptimizerConfig, VPPlanConfig
 from fsdp_turbo.training.clip_grads import clip_grad_norm
@@ -76,7 +80,13 @@ def main() -> None:
         vocab_parallelize_modules(model, mesh, plan)
         vocab_fully_shard_modules(model, topology["vdp"], plan, config.distributed.fsdp_plan)
         assert model.table._vp_gradient_divide_factor == world
-        sparse = VocabSparseAdam([model.table.weight], lr=0.01, betas=(0.9, 0.999), eps=1e-8)
+        sparse = VocabSparseAdam(
+            [model.table.weight],
+            row_grads=host_vocab_row_grads(model),
+            lr=0.01,
+            betas=(0.9, 0.999),
+            eps=1e-8,
+        )
         if args.sparse_only:
             return model, sparse
         return model, VocabOptimizer(torch.optim.AdamW([model.bias], lr=0.01), sparse)
@@ -101,9 +111,11 @@ def main() -> None:
             with torch.no_grad():
                 reference.weight.copy_(reference.weight.bfloat16().float())
         local = model.table.weight.to_local()
-        start = mesh.get_local_rank() * local.shape[0]
-        expected = reference.weight[start : start + local.shape[0]]
-        torch.testing.assert_close(local[: len(expected)].float(), expected, atol=1e-6, rtol=0)
+        assert model.table.weight.size(0) == size
+        chunk_rows = (size + mesh.size() - 1) // mesh.size()
+        start = mesh.get_local_rank() * chunk_rows
+        expected = reference.weight[start : start + chunk_rows]
+        torch.testing.assert_close(local.float(), expected, atol=1e-6, rtol=0)
         optimizer.zero_grad()
         oracle.zero_grad()
         if step == 0:

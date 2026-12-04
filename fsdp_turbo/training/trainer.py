@@ -520,24 +520,21 @@ class BaseTrainer:
             print_rank(logger.warning, "Model is None, skipping optimizer build.")
             return None
         print_rank(logger.info, "> Building Optimizer...")
-        from fsdp_turbo.quantization.cache import hook_optimizer_step
         from fsdp_turbo.training.factories.optimizer_factory import create_optimizer
 
-        optimizer = create_optimizer(
+        return create_optimizer(
             self.model,
             config=self.config.optimizer,
             ep_size=self.config.distributed.expert_parallel_size,
             dram_pool=self.config.dram_pool,
+            configure_legacy_optimizer=self._attach_optimizer_hooks,
         )
-        # Training hooks are for the legacy optimizer_type path only: named optimizers
-        # and a vocabulary-only model's bare sparse optimizer are returned unhooked.
-        if self.config.optimizer.optimizers or all(hasattr(param, "_vp_row_grad") for param in self.model.parameters()):
-            return optimizer
-        # Training hooks belong to the dense optimizer behind VocabOptimizer.
-        dense = getattr(optimizer, "dense", optimizer)
-        hook_optimizer_step(self.model, dense)
-        self._register_optimizer_states_prefetch(dense)
-        return optimizer
+
+    def _attach_optimizer_hooks(self, optimizer: torch.optim.Optimizer) -> None:
+        from fsdp_turbo.quantization.cache import hook_optimizer_step
+
+        hook_optimizer_step(self.model, optimizer)
+        self._register_optimizer_states_prefetch(optimizer)
 
     def _register_optimizer_states_prefetch(self, optimizer):
         """Trigger optimizer states prefetch on the backward pre-hook of a configured layer."""
@@ -730,12 +727,14 @@ class BaseTrainer:
             # Only AdamWSwap handles device-resident grads with host params
             # (it uploads both); any other optimizer would fail with params on
             # host and grads on device.
-            if isinstance(self.optimizer, AdamWSwap):
+            dense_optimizer = getattr(self.optimizer, "dense_optimizer", self.optimizer)
+            if isinstance(dense_optimizer, AdamWSwap):
                 keep_on_device = True
             else:
-                logger.warning(
+                print_rank(
+                    logger.warning,
                     "optimizer.clip_grad_keep_on_device=True is ignored because the "
-                    "optimizer is not AdamWSwap; falling back to host gradient write-back."
+                    "optimizer is not AdamWSwap; falling back to host gradient write-back.",
                 )
 
         return clip_grad_norm(

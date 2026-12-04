@@ -64,10 +64,9 @@ def _prepare_lookup(
         return rows.view(*shape, module.embedding_dim)
 
     vp_size = 1 if vp_group is None else dist.get_world_size(vp_group)
-    vp_rank = 0 if vp_group is None else dist.get_rank(vp_group)
-    local_vocab_size = module._vp_vocab_end_index - module._vp_vocab_start_index
+    chunk_rows = (module.num_embeddings + vp_size - 1) // vp_size
     flat_ids = input_ids.reshape(-1).long()
-    owners = torch.div(flat_ids, local_vocab_size, rounding_mode="floor")
+    owners = torch.div(flat_ids, chunk_rows, rounding_mode="floor")
 
     # NPU integer argsort falls back to AI CPU. Owner ranks are exactly
     # representable in float32 within this bound; vocabulary IDs stay int64.
@@ -77,7 +76,7 @@ def _prepare_lookup(
         sort_keys = owners.to(torch.float32)
     permutation = torch.argsort(sort_keys)
     sorted_owners = owners[permutation]
-    sorted_local_ids = flat_ids[permutation] - sorted_owners * local_vocab_size
+    sorted_local_ids = flat_ids[permutation] - sorted_owners * chunk_rows
 
     # NPU-safe owner histogram: bincount/histc/scatter_add_ fall back to AI
     # CPU for integer inputs (and the AICPU ScatterElements kernel fails);
@@ -93,15 +92,15 @@ def _prepare_lookup(
 
     local_padding_idx = None
     if module.padding_idx is not None:
-        vocab_start = vp_rank * local_vocab_size
-        if vocab_start <= module.padding_idx < vocab_start + local_vocab_size:
+        vocab_start = module._vp_vocab_start_index
+        if vocab_start <= module.padding_idx < module._vp_vocab_end_index:
             local_padding_idx = module.padding_idx - vocab_start
 
     if plan is not None:
         local_embeddings = host_row_lookup(
             local_weight,
             received_ids,
-            module.weight._vp_row_grad,
+            module._vp_row_grad,
         )
     else:
         local_embeddings = F.embedding(

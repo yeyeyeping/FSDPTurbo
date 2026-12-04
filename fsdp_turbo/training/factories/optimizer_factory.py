@@ -243,9 +243,9 @@ def is_ep_enabled(model: nn.Module) -> bool:
 
 
 def _create_legacy_optimizer(
-    model: nn.Module,
+    parameters: Sequence[nn.Parameter],
     config: OptimizerConfig,
-    exclude_param_ids: Sequence[int] = (),
+    *,
     bigmemory: bool = False,
 ) -> Optimizer:
     kwargs = {
@@ -270,11 +270,8 @@ def _create_legacy_optimizer(
             kwargs["_bigmemory"] = True
 
     # Keep foreach buckets homogeneous without changing legacy group hyperparameters.
-    excluded = set(exclude_param_ids)
     dtensor_params, plain_params = [], []
-    for param in model.parameters():
-        if id(param) in excluded:
-            continue
+    for param in parameters:
         # pylint: disable-next=unidiomatic-typecheck
         (dtensor_params if type(param) is DTensor else plain_params).append(param)
     groups = [{"params": params} for params in (dtensor_params, plain_params) if params]
@@ -295,39 +292,48 @@ def _create_from_config(
     config: OptimizerConfig,
     ep_size: int | None,
     dram_pool: DramPoolConfig | None,
+    configure_legacy_optimizer: Callable[[Optimizer], None] | None,
 ) -> Optimizer:
-    """Trainer semantics: vocabulary-parallel rows get a sparse Adam beside the configured optimizer."""
+    """Compose the configured optimizers and attach hooks to the legacy optimizer."""
+    from fsdp_turbo.distributed.vocab_parallel import host_vocab_row_grads
+
     bigmemory = _uses_bigmemory(config, dram_pool)
-    vocab_params = [param for param in model.parameters() if hasattr(param, "_vp_row_grad")]
+    # Host vocabulary rows keep their ledger on the embedding module, not the parameter.
+    row_grads = host_vocab_row_grads(model)
     if config.optimizers:
         if bigmemory:
             raise ValueError("The bigmemory optimizer backend supports only the legacy AdamWSwap optimizer_type")
-        if vocab_params:
+        if row_grads:
             # VocabOptimizer would hide the named optimizers' checkpoint hooks
             # (routing manifest, state materialization) from Checkpointer.
             raise NotImplementedError("Vocabulary-parallel parameters do not support named optimizers yet")
         return create_optimizer(
             model, config.optimizers, config.routes, lr=config.lr, weight_decay=config.weight_decay, ep_size=ep_size
         )
-    if not vocab_params:
-        return _create_legacy_optimizer(model, config, bigmemory=bigmemory)
+    dense_parameters = [parameter for parameter in model.parameters() if parameter not in row_grads]
+    sparse = None
+    if row_grads:
+        from fsdp_turbo.optimizer.cpu_sparse_optimizer import VocabSparseAdam
 
-    from fsdp_turbo.distributed.vocab_parallel.vocab_sparse_optimizer import VocabSparseAdam
+        sparse = VocabSparseAdam(
+            row_grads,
+            row_grads=row_grads,
+            lr=config.lr,
+            betas=(config.adam_beta1, config.adam_beta2),
+            eps=config.adam_epsilon,
+        )
+        if not dense_parameters:
+            return sparse
 
-    sparse = VocabSparseAdam(
-        vocab_params, lr=config.lr, betas=(config.adam_beta1, config.adam_beta2), eps=config.adam_epsilon
-    )
-    if len(vocab_params) == sum(1 for _ in model.parameters()):
-        return sparse
-    dense = _create_legacy_optimizer(
-        model,
-        config,
-        exclude_param_ids=[id(param) for param in vocab_params],
-        bigmemory=bigmemory,
-    )
-    from fsdp_turbo.distributed.vocab_parallel.vocab_optimizer import VocabOptimizer
+    dense = _create_legacy_optimizer(dense_parameters, config, bigmemory=bigmemory)
+    optimizer = dense
+    if sparse is not None:
+        from fsdp_turbo.distributed.vocab_parallel.vocab_optimizer import VocabOptimizer
 
-    return VocabOptimizer(dense, sparse)
+        optimizer = VocabOptimizer(dense, sparse)
+    if configure_legacy_optimizer is not None and dense_parameters:
+        configure_legacy_optimizer(dense)
+    return optimizer
 
 
 def create_optimizer(
@@ -341,6 +347,7 @@ def create_optimizer(
     exclude_param_ids: Sequence[int] = (),
     config: OptimizerConfig | None = None,
     dram_pool: DramPoolConfig | None = None,
+    configure_legacy_optimizer: Callable[[Optimizer], None] | None = None,
 ) -> Optimizer:
     """Build the trainer's optimizer from ``config`` or compose explicit named optimizers.
 
@@ -351,11 +358,17 @@ def create_optimizer(
     ``VocabOptimizer``. Otherwise pass ``optimizers`` with the defaults ``lr`` and
     ``weight_decay``: one child without routes is returned directly, and several
     children are composed into a ``MultiOptimizer`` with a checkpoint routing manifest.
+
+    With ``config``, ``configure_legacy_optimizer`` runs once on the legacy optimizer
+    when it owns parameters, including the dense member of a ``VocabOptimizer``.
+    Named optimizers and vocabulary-only optimizers do not call it.
     """
     if config is not None:
         if optimizers is not None or routes or lr is not None or weight_decay is not None or exclude_param_ids:
             raise TypeError("create_optimizer accepts either config or explicit named optimizer options")
-        return _create_from_config(model, config, ep_size, dram_pool)
+        return _create_from_config(model, config, ep_size, dram_pool, configure_legacy_optimizer)
+    if configure_legacy_optimizer is not None:
+        raise TypeError("configure_legacy_optimizer requires config")
     if dram_pool is not None:
         raise TypeError("dram_pool requires config")
     if not isinstance(model, nn.Module):
