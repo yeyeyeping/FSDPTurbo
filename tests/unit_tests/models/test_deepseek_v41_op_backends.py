@@ -43,10 +43,6 @@ def fixture_layers_module(monkeypatch):
         def __init__(self, *_args):
             super().__init__()
 
-    class TileKernelsEngram(nn.Module):
-        def __init__(self, *_args):
-            super().__init__()
-
     class FusedEngram(nn.Module):
         def __init__(self, *_args):
             super().__init__()
@@ -87,10 +83,6 @@ def fixture_layers_module(monkeypatch):
             f"{package_name}.utils",
             set_dtype=lambda _dtype: nullcontext(),
         ),
-        f"{package_name}.tilekernels_engram": _module(
-            f"{package_name}.tilekernels_engram",
-            TileKernelsEngram=TileKernelsEngram,
-        ),
         f"{package_name}.fused_engram": _module(
             f"{package_name}.fused_engram",
             FusedEngram=FusedEngram,
@@ -104,11 +96,11 @@ def fixture_layers_module(monkeypatch):
     assert spec is not None and spec.loader is not None
     layers = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(layers)
-    return layers, {"eager": Engram, "pypto": FusedEngram, "tilekernels": TileKernelsEngram}
+    return layers, {"eager": FusedEngram, "pypto": FusedEngram, "tilekernels": FusedEngram}
 
 
 @pytest.mark.parametrize("implementation", ["eager", "pypto", "tilekernels"])
-def test_block_selects_engram_implementation(layers_module, monkeypatch, implementation):
+def test_block_uses_unified_engram_entry(layers_module, monkeypatch, implementation):
     layers, backends = layers_module
 
     class PlaceholderModule(nn.Module):
@@ -118,21 +110,14 @@ def test_block_selects_engram_implementation(layers_module, monkeypatch, impleme
     monkeypatch.setattr(layers.Block, "attention_cls", PlaceholderModule)
     monkeypatch.setattr(layers, "MoE", PlaceholderModule)
     layout = SimpleNamespace(layer_ids=[3], max_ngram_size=2, n_heads=1, head_dim=128)
-    args = ModelArgs(dim=1024, engram_gate_impl=implementation)
-    assert isinstance(layers.Block(3, args, layout).engram, backends[implementation])
+    args = ModelArgs(dim=1024, hc_mult=4, ops={"engram_gate": implementation})
+    assert isinstance(layers.Block(3, args, layout).engram, backends["pypto"])
     assert layers.Block(2, args, layout).engram is None
     assert layers.Block(3, args).engram is None
 
 
-@pytest.mark.parametrize(
-    ("hc_mult", "dim", "message"),
-    [
-        (2, 256, "requires hc_mult=4"),
-        (4, 384, "dim to be divisible by 256"),
-    ],
-)
-def test_block_validates_tilekernels_engram_shape(layers_module, monkeypatch, hc_mult, dim, message):
-    layers, _ = layers_module
+def test_block_accepts_explicit_eager_backend(layers_module, monkeypatch):
+    layers, backends = layers_module
 
     class PlaceholderModule(nn.Module):
         def __init__(self, *_args):
@@ -140,10 +125,9 @@ def test_block_validates_tilekernels_engram_shape(layers_module, monkeypatch, hc
 
     monkeypatch.setattr(layers.Block, "attention_cls", PlaceholderModule)
     monkeypatch.setattr(layers, "MoE", PlaceholderModule)
-    args = ModelArgs(dim=dim, hc_mult=hc_mult, engram_gate_impl="tilekernels")
-
-    with pytest.raises(ValueError, match=message):
-        layers.Block(3, args, SimpleNamespace(layer_ids=[3]))
+    layout = SimpleNamespace(layer_ids=[3])
+    args = ModelArgs(dim=384, ops={"engram_gate": "eager"})
+    assert isinstance(layers.Block(3, args, layout).engram, backends["pypto"])
 
 
 def test_block_mhc_post_preserves_arguments_and_parameter_ownership(layers_module, monkeypatch):

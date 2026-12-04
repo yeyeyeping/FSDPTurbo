@@ -139,7 +139,6 @@ class DeepseekV41Trainer(BaseTrainer):
             indexer_loss_coeff=self.config.model.indexer_loss_coeff,
             ops=self.config.ops,
             use_fused_clipped_swiglu=self.config.model.use_fused_clipped_swiglu,
-            engram_gate_impl=self.config.model.engram_gate_impl,
             head_compute_dtype=self.config.model.head_compute_dtype,
             chunk_loss=self.config.memory.chunk_loss,
             chunk_loss_size=self.config.memory.chunk_loss_size,

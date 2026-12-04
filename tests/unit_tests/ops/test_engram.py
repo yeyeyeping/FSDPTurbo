@@ -1,32 +1,28 @@
+# Copyright 2026 Huawei Technologies Co., Ltd.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Engram eager forward and backward mathematical correctness tests."""
+
 import torch
 
-from fsdp_turbo.ops import registry
-from fsdp_turbo.ops.engram import engram_backward, engram_forward
-from fsdp_turbo.ops.registry import get_op
+from fsdp_turbo.ops.engram_gate.engram_gate_eager import (
+    engram_backward_eager as engram_backward,
+    engram_forward_eager as engram_forward,
+)
 
 CLAMP_VALUE = 1e-6
 EPS = 1e-6
-
-
-def test_engram_forward_dispatches_to_registered_cpu_op(monkeypatch):
-    calls = []
-
-    def fake_engram_forward(*args, **kwargs):
-        calls.append((args, kwargs))
-        return ("value_out", "scores", "keys", "value", "gates")
-
-    monkeypatch.setattr(torch.accelerator, "current_accelerator", lambda: torch.device("cpu"))
-    monkeypatch.setitem(registry._OPERATOR_REGISTRY["engram_forward"], "cpu", fake_engram_forward)
-
-    result = engram_forward("h", "e", "wk", "wv", "kg", "qg", clamp_value=2.0, eps=3.0)
-
-    assert result == ("value_out", "scores", "keys", "value", "gates")
-    assert calls == [(("h", "e", "wk", "wv", "kg", "qg"), {"clamp_value": 2.0, "eps": 3.0})]
-
-
-def test_engram_has_cpu_fallback():
-    assert get_op("engram_forward", "cpu").__name__ == "engram_forward_cpu"
-    assert get_op("engram_backward", "cpu").__name__ == "engram_backward_cpu"
 
 
 def _reference_engram(

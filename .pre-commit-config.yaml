@@ -13,7 +13,7 @@ repos:
     hooks:
       # vendored PyPTO-Pro DSL kernels stay byte-identical to upstream (MR !819)
       - id: trailing-whitespace
-        exclude: ^fsdp_turbo/ops/npu/engram_pypto/
+        exclude: ^fsdp_turbo/ops/(npu/engram_pypto|engram_gate/_pypto)/
       - id: end-of-file-fixer
       - id: check-yaml
         args: ["--allow-multiple-documents"]
@@ -30,9 +30,11 @@ repos:
     hooks:
       # ruff-pre-commit 的 entry 已内置 --force-exclude（显式再传会导致参数重复报错）
       - id: ruff-check
+        exclude: ^fsdp_turbo/ops/engram_gate/_pypto/
         args: ["--config", "pre-commit/pyproject.toml", "--output-format", "github", "--fix"]
         types: [python]
       - id: ruff-format
+        exclude: ^fsdp_turbo/ops/engram_gate/_pypto/
         args: ["--config", "pre-commit/pyproject.toml"]
         types: [python]
 
@@ -55,6 +57,7 @@ repos:
       - id: pylint
         name: pylint (Python code quality check)
         types: [python]
+        exclude: ^fsdp_turbo/ops/engram_gate/(_pypto/|engram_gate_pypto\.py$)
         args: ["--rcfile=pre-commit/pyproject.toml"]
         verbose: false
 

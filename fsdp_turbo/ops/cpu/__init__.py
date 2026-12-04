@@ -22,7 +22,6 @@ from fsdp_turbo.ops.cpu.payload_quant import (
 from fsdp_turbo.ops.cpu.attn_res import attn_res_cpu
 from fsdp_turbo.ops.cpu.causal_conv1d import causal_conv1d_cpu, causal_conv1d_update_cpu
 from fsdp_turbo.ops.cpu.gdn import chunk_gdn_cpu, recurrent_gdn_cpu
-from fsdp_turbo.ops.cpu.engram import engram_backward_cpu, engram_forward_cpu, engram_wkv_cpu
 from fsdp_turbo.ops.cpu.fused_attention import npu_fusion_attention_cpu
 from fsdp_turbo.ops.cpu.glm_indexer import lightning_indexer_cpu, indexer_kl_loss_cpu
 from fsdp_turbo.ops.cpu.selected_attention import selected_attention_cpu
@@ -47,7 +46,6 @@ from fsdp_turbo.ops.cpu.qsa import qsa_compress_block_keys_cpu, qsa_reference_ma
 from fsdp_turbo.ops.cpu.sinkhorn import hc_split_sinkhorn_cpu
 from fsdp_turbo.ops.cpu.situ_glu import situ_glu_cpu
 from fsdp_turbo.ops.cpu.flash_attn import flash_attention_cpu
-from fsdp_turbo.ops.cpu.tilekernels_engram import tilekernels_engram_gate_cpu
 
 from fsdp_turbo.ops.cpu.sparse_indexer_loss import sparse_indexer_gradient_torch
 
@@ -68,9 +66,6 @@ __all__ = [
     'causal_conv1d_update_cpu',
     'chunk_gdn_cpu',
     'recurrent_gdn_cpu',
-    'engram_forward_cpu',
-    'engram_backward_cpu',
-    'engram_wkv_cpu',
     'npu_fusion_attention_cpu',
     'grouped_matmul_cpu',
     'w4a16_grouped_matmul_cpu',
@@ -95,5 +90,4 @@ __all__ = [
     'hc_split_sinkhorn_cpu',
     'situ_glu_cpu',
     'flash_attention_cpu',
-    'tilekernels_engram_gate_cpu',
 ]

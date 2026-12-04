@@ -1,25 +1,62 @@
-"""CPU parity for the fused-Engram autograd glue (residual, mask, packed wkv).
-
-The fused kernels themselves are validated on NPU against the golden small
-operators; here the pure-torch CPU engram op stands in for them, so the test
-only exercises the assembly logic in ``EngramWkvFunction`` (the device-
-neutral glue registered as the ``engram_wkv`` op) against the eager
-formulation used by the reference ``Engram`` module.
-"""
+"""Packed Engram dispatch and PyPTO autograd glue tests using Torch stubs."""
 
 import pytest
 import torch
 import torch.nn.functional as F
 
-from fsdp_turbo.ops.engram import EngramWkvFunction, add_engram_residual, engram_backward, engram_forward
+from fsdp_turbo.ops import registry
+from fsdp_turbo.ops.engram_gate.engram_gate import engram_gate
+from fsdp_turbo.ops.engram_gate import engram_gate_eager as engram_eager
+from fsdp_turbo.ops.engram_gate import engram_gate_pypto as engram_pypto
+from fsdp_turbo.ops.engram_gate.engram_gate_eager import (
+    add_engram_residual,
+    engram_backward_eager as engram_backward,
+    engram_forward_eager as engram_forward,
+)
 from fsdp_turbo.ops.registry import get_op
 
 EPS = 1e-6
 CLAMP_VALUE = 1e-6
 
 
+@pytest.fixture(autouse=True)
+def _stub_pypto_kernels(monkeypatch):
+    monkeypatch.setattr(
+        engram_pypto,
+        "_load_kernels",
+        lambda: (engram_eager.engram_forward_eager, engram_eager.engram_backward_eager),
+    )
+
+
+@pytest.mark.parametrize("backend", ["eager", "tilekernels", "pypto"])
+def test_packed_gate_dispatch_falls_back_on_cpu(monkeypatch, backend):
+    monkeypatch.setattr(registry, "_OPS_BACKEND_CONFIG", {"engram_gate": backend})
+    monkeypatch.setattr(registry, "_CALLABLE_CACHE", {})
+    hidden, memory, weight, key_gamma, query_gamma, mask, _ = _make_case(5, True)
+    actual = engram_gate(hidden, memory, weight, key_gamma, query_gamma, token_mask=mask)
+    torch.testing.assert_close(actual, _reference_engram(hidden, memory, weight, key_gamma, query_gamma, mask))
+
+
+def test_input_specific_fallback_does_not_hide_accelerated_gate(monkeypatch):
+    def accelerated(hidden, *_args, **_kwargs):
+        if hidden.dtype != torch.float32:
+            raise ValueError("Unsupported input dtype")
+        return hidden
+
+    monkeypatch.setattr(registry, "_OPS_BACKEND_CONFIG", {"engram_gate": "tilekernels"})
+    monkeypatch.setattr(registry, "_CALLABLE_CACHE", {})
+    monkeypatch.setitem(registry._BACKEND_REGISTRY["engram_gate"], "tilekernels", {"cpu": accelerated})
+    hidden, memory, weight, key_gamma, query_gamma, _, _ = _make_case(5, False)
+    inputs = (hidden, memory, weight, key_gamma, query_gamma)
+    ineligible = tuple(tensor.bfloat16() for tensor in inputs)
+    assert engram_gate(*ineligible) is not ineligible[0]
+    assert engram_gate(*inputs) is hidden
+    assert engram_gate(*ineligible) is not ineligible[0]
+    assert engram_gate(*inputs) is hidden
+
+
 def test_engram_wkv_has_cpu_registration():
-    assert get_op("engram_wkv", "cpu").__name__ == "engram_wkv_cpu"
+    assert get_op("engram_gate").args == ("engram_gate",)
 
 
 def _reference_engram(x, memory, wkv_weight, k_weight, q_weight, token_mask):
@@ -60,7 +97,7 @@ def _run_case(seed, with_mask):
     ref_grads = torch.autograd.grad((ref_out * grad_output).sum(), ref_inputs)
 
     fused_inputs = [tensor.clone().requires_grad_(True) for tensor in (x, memory, wkv_weight, k_weight, q_weight)]
-    fused_out = EngramWkvFunction.apply(*fused_inputs, EPS, CLAMP_VALUE, token_mask)
+    fused_out = engram_pypto._PyPTOEngramWkv.apply(*fused_inputs, EPS, CLAMP_VALUE, token_mask)
     fused_grads = torch.autograd.grad((fused_out * grad_output).sum(), fused_inputs)
 
     torch.testing.assert_close(fused_out, ref_out, rtol=1e-4, atol=1e-5)
@@ -156,7 +193,7 @@ def test_optimized_glue_matches_legacy_output_and_all_gradients(dtype, mask_mode
         )
         expected_gradients = [*expected_gradients[:2], expected_weight_gradient, *expected_gradients[4:]]
 
-    output = EngramWkvFunction.apply(*inputs, EPS, CLAMP_VALUE, mask)
+    output = engram_pypto._PyPTOEngramWkv.apply(*inputs, EPS, CLAMP_VALUE, mask)
     gradients = torch.autograd.grad(output, inputs, grad_output)
     torch.testing.assert_close(output, expected_output, rtol=0, atol=0)
     for actual, expected in zip(gradients, expected_gradients):
@@ -171,12 +208,12 @@ def test_fused_engram_uses_current_weight_after_optimizer_update():
     hidden, memory, weight, key_gamma, query_gamma, _, grad_output = _make_case(4, False)
     inputs = [tensor.requires_grad_() for tensor in (hidden, memory, weight, key_gamma, query_gamma)]
     optimizer = torch.optim.SGD([weight], lr=0.05)
-    output_before = EngramWkvFunction.apply(*inputs, EPS, CLAMP_VALUE, None)
+    output_before = engram_pypto._PyPTOEngramWkv.apply(*inputs, EPS, CLAMP_VALUE, None)
     weight_before = weight.detach().clone()
     output_before.backward(grad_output)
     optimizer.step()
     assert torch.count_nonzero(weight.detach() - weight_before) > 0
-    output_after = EngramWkvFunction.apply(*inputs, EPS, CLAMP_VALUE, None)
+    output_after = engram_pypto._PyPTOEngramWkv.apply(*inputs, EPS, CLAMP_VALUE, None)
     reference = _reference_engram(*inputs, None)
     torch.testing.assert_close(output_after, reference, rtol=1e-4, atol=1e-5)
     assert not torch.equal(output_before, output_after)

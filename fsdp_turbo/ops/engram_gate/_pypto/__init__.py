@@ -28,7 +28,7 @@ Same-cache kernel parity is covered by the CPU unit tests under
 ``pypto_pro`` DSL shipped with CANN 9.3.0 (B140 and later).
 """
 
-from fsdp_turbo.ops.npu.engram_pypto.engram_forward_impl import engram_forward_wrapper
-from fsdp_turbo.ops.npu.engram_pypto.engram_backward_impl import engram_backward_wrapper
+from .engram_forward_impl import engram_forward_wrapper
+from .engram_backward_impl import engram_backward_wrapper
 
 __all__ = ["engram_forward_wrapper", "engram_backward_wrapper"]

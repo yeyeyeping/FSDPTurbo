@@ -6,7 +6,7 @@ format.quote-style = "preserve"
 # docstring): kept byte-identical to upstream. The DSL injects names (vf,
 # HMode, ...) into decorated functions (F821 false positives) and the files
 # follow upstream formatting, so the whole package is excluded from ruff.
-extend-exclude = ["fsdp_turbo/ops/npu/engram_pypto"]
+extend-exclude = ["fsdp_turbo/ops/npu/engram_pypto","fsdp_turbo/ops/engram/_pypto",]
 
 [tool.ruff.lint]
 # 追加 D209，不会覆盖、不会屏蔽任何现有规则
@@ -114,8 +114,7 @@ disable = [
 [tool.pylint.main]
 # 与 ruff 的 extend-exclude 同理：vendored PyPTO-Pro DSL 算子目录整体跳过
 # （DSL 装饰器注入的 vf/HMode 等名字对静态分析不可见）
-ignore-paths = [".*engram_pypto.*"]
-
+ignore-paths = [".*engram_pypto.*",".*engram[/\\\\]_pypto[/\\\\].*",]
 # ==============================================
 # Bandit 安全门禁专用配置
 # 功能：仅检测用户指定的安全规则，已跳过 B101

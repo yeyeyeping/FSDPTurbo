@@ -26,8 +26,8 @@ model:
   use_fused_lightning_indexer: true
   # Select reference, PyPTO-Pro or TileKernels Engram gating.
   # The pypto backend retains its eager fallback when pypto_pro is unavailable.
-  engram_gate_impl: eager  # eager, pypto, tilekernels
 ops:
+  engram_gate: eager
   compressor: ascendc
   sparse_flash_mla: ascendc
   hf32_linear: ascendc

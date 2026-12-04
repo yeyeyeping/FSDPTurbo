@@ -212,7 +212,7 @@ SparseFlashMla路径时，设置`FSDP_TURBO_CMP_MASK_MODE_WITHOUT_KV=3`；<term>
 | MhcPreSinkhornPremix/MhcPost融合算子 | 顶层`ops.mhc_pre_sinkhorn_premix`和`ops.mhc_post`设为`ascendc`；设为`eager`使用PyTorch实现 |
 | TileKernels sqrtsoftplus router | 设置顶层`ops.sqrtsoftplus_router: tilekernels`，支持归一化sqrtsoftplus路由且topk>1；显式`eager`保留PyTorch路径，省略配置自动选择。详见[TileKernels](../../docs/zh/features/tilekernels.md#sqrtsoftplus-router) |
 | TileKernels MhcPost | Ascend 950PR&950DT系列产品可选；设置顶层`ops.mhc_post: tilekernels`，仅替换post |
-| Engram Gate后端 | `model.engram_gate_impl`取`eager`（默认）、`pypto`或`tilekernels`；TileKernels在Ascend 950PR&950DT系列产品上保留查表与WKV、仅替换gate |
+| Engram Gate后端 | `ops.engram_gate`取`eager`（默认）、`pypto`或`tilekernels`；TileKernels在Ascend 950PR&950DT系列产品上保留查表与WKV、仅替换gate |
 | Clipped SwiGLU 前反向融合 | 可选；设置 `model.use_fused_clipped_swiglu: true`，模型的 `swiglu_limit` 必须大于 0 |
 | Inplace-RoPE Triton算子 | 可选；设置 `ops.inplace_rope: triton` |
 | DeepGEMM attention输出投影 | 可选；设置顶层`ops.einsum: deepgemm`，仅优化BF16 NPU的`wo_a` |

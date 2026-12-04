@@ -12,21 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Pure-torch CPU implementation of the Engram gated-memory operator.
-
-Semantics match the NPU PyPTO-Pro fused kernels (``engram_forward`` /
-``engram_backward``): raw key/value projections are cached in the operand
-dtype, scores/gates stay FP32, and all RMSNorm/gate/dot math runs in FP32.
-
-The packed-wkv block glue (``EngramWkvFunction``) is device-neutral and lives
-in the semantic layer :mod:`fsdp_turbo.ops.engram`; this backend only
-registers it for CPU alongside the eager kernels.
-"""
+"""Portable Torch implementations for Engram."""
 
 import torch
 import torch.nn.functional as F
 
-from fsdp_turbo.ops.engram import EngramWkvFunction
 from fsdp_turbo.ops.registry import register_op
 
 
@@ -45,17 +35,17 @@ def _rms_norm_backward(grad_output, gamma, rms, normed_without_gamma):
     return grad_x, grad_gamma
 
 
-@register_op("engram_forward", "cpu")
-def engram_forward_cpu(
-    hidden_states,
-    embeddings,
-    key_proj_weights,
-    value_proj_weights,
-    key_gamma,
-    query_gamma,
+def engram_forward_eager(
+    hidden_states: torch.Tensor,
+    embeddings: torch.Tensor,
+    key_proj_weights: torch.Tensor,
+    value_proj_weights: torch.Tensor,
+    key_gamma: torch.Tensor,
+    query_gamma: torch.Tensor,
     clamp_value: float = 1e-6,
     eps: float = 1e-6,
-):
+) -> tuple[torch.Tensor, ...]:
+    """Compute the gated memory branch and save its Torch statistics."""
     head_count = key_proj_weights.shape[0]
     scale = hidden_states.shape[-1] ** -0.5
 
@@ -85,23 +75,23 @@ def engram_forward_cpu(
     )
 
 
-@register_op("engram_backward", "cpu")
-def engram_backward_cpu(
-    grad_output,
-    hidden_states,
-    embeddings,
-    key_proj_weights,
-    value_proj_weights,
-    key_gamma,
-    query_gamma,
-    scores,
-    gates,
-    keys,
-    value,
+def engram_backward_eager(
+    grad_output: torch.Tensor,
+    hidden_states: torch.Tensor,
+    embeddings: torch.Tensor,
+    key_proj_weights: torch.Tensor,
+    value_proj_weights: torch.Tensor,
+    key_gamma: torch.Tensor,
+    query_gamma: torch.Tensor,
+    scores: torch.Tensor,
+    gates: torch.Tensor,
+    keys: torch.Tensor,
+    value: torch.Tensor,
     clamp_value: float = 1e-6,
     eps: float = 1e-6,
     pretransposed_weights: bool = False,
-):
+) -> tuple[torch.Tensor, ...]:
+    """Compute Torch gradients for the gated memory branch."""
     _, _, head_count, dim = hidden_states.shape
     scale = dim**-0.5
     output_dtype = hidden_states.dtype
@@ -149,24 +139,49 @@ def engram_backward_cpu(
     )
 
 
-@register_op("engram_wkv", "cpu")
-def engram_wkv_cpu(
-    hidden_states,
-    memory,
-    wkv_weight,
-    key_gamma,
-    query_gamma,
+def engram_post(
+    hidden: torch.Tensor,
+    kv: torch.Tensor,
+    query_weight: torch.Tensor,
+    key_weight: torch.Tensor,
+    eps: float,
+    clamp_value: float,
+    token_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Apply per-copy normalized gating and the shared value residual."""
+    copies, hidden_size = hidden.shape[-2:]
+    key, value = kv.split([copies * hidden_size, hidden_size], dim=-1)
+    key = key.float().unflatten(-1, (copies, hidden_size))
+    weight = query_weight.float() * key_weight.float()
+    states = hidden.float()
+    reciprocal = torch.rsqrt(states.square().mean(-1) + eps) * torch.rsqrt(key.square().mean(-1) + eps)
+    dot = (states * weight * key).sum(-1) * reciprocal * hidden_size**-0.5
+    magnitude = dot.abs().clamp_min(clamp_value).sqrt()
+    gate = torch.sigmoid(torch.where(dot < 0, -magnitude, magnitude))
+    if token_mask is not None:
+        gate = gate.masked_fill(~token_mask.unsqueeze(-1), 0)
+    return (states + gate.unsqueeze(-1) * value.float().unsqueeze(-2)).to(hidden.dtype)
+
+
+def add_engram_residual(residual: torch.Tensor, branch: torch.Tensor) -> torch.Tensor:
+    """Add the gated branch with a single output rounding."""
+    # Low-precision add already accumulates in FP32 and rounds once on output.
+    if residual.dtype == branch.dtype and residual.dtype in (torch.bfloat16, torch.float16, torch.float32):
+        return residual + branch
+    return (residual.float() + branch.float()).to(residual.dtype)
+
+
+@register_op("engram_gate", "eager")
+def engram_gate_eager(
+    hidden: torch.Tensor,
+    memory: torch.Tensor,
+    wkv_weight: torch.Tensor,
+    key_gamma: torch.Tensor,
+    query_gamma: torch.Tensor,
     clamp_value: float = 1e-6,
     eps: float = 1e-6,
-    token_mask=None,
-):
-    return EngramWkvFunction.apply(
-        hidden_states,
-        memory,
-        wkv_weight,
-        key_gamma,
-        query_gamma,
-        eps,
-        clamp_value,
-        token_mask,
-    )
+    token_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Project packed KV with Torch and apply residual gating."""
+    kv = torch.nn.functional.linear(memory, wkv_weight)
+    return engram_post(hidden, kv, query_gamma, key_gamma, eps, clamp_value, token_mask)

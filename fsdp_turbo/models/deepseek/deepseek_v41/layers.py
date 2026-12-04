@@ -27,7 +27,7 @@ from fsdp_turbo.ops.rope import inplace_rope
 from fsdp_turbo.ops.sqrtsoftplus_router import sqrtsoftplus_router
 
 from .activation import limited_swiglu, silu_mul
-from .engram import Engram, EngramLayout
+from .engram import EngramLayout
 from .experts import DeepSeekV41Experts
 from .model_args import ModelArgs
 from .runtime import ContextParallelAttentionState, shared_attn
@@ -388,29 +388,9 @@ class Block(nn.Module):
         self.ffn = moe_cls(layer_id, args)
         self.engram = None
         if engram_layout is not None and layer_id in engram_layout.layer_ids:
-            if args.engram_gate_impl == "tilekernels":
-                if args.hc_mult != 4:
-                    raise ValueError("TileKernels Engram requires hc_mult=4.")
-                if args.dim % 256 != 0:
-                    raise ValueError("TileKernels Engram requires dim to be divisible by 256.")
-                from .tilekernels_engram import TileKernelsEngram
+            from .fused_engram import FusedEngram
 
-                self.engram = TileKernelsEngram(args, layer_id, engram_layout)
-            elif args.engram_gate_impl == "pypto":
-                embedding_dim = (engram_layout.max_ngram_size - 1) * engram_layout.n_heads * engram_layout.head_dim
-                if args.hc_mult != 4:
-                    raise ValueError("Fused Engram requires hc_mult=4.")
-                if args.dim not in (1024, 1280, 1536, 2048, 2560, 5120):
-                    raise ValueError(f"Fused Engram has no TilingKey specialization for dim={args.dim}.")
-                if embedding_dim % 128 != 0:
-                    raise ValueError(
-                        f"Fused Engram requires the flattened memory dim to be a multiple of 128, got {embedding_dim}."
-                    )
-                from .fused_engram import FusedEngram
-
-                self.engram = FusedEngram(args, layer_id, engram_layout)
-            else:
-                self.engram = Engram(args, layer_id, engram_layout)
+            self.engram = FusedEngram(args, layer_id, engram_layout)
         self.attn_norm = RMSNorm(args.dim, self.norm_eps)
         self.ffn_norm = RMSNorm(args.dim, self.norm_eps)
         self.hc_mult = hc_mult = args.hc_mult

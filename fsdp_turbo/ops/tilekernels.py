@@ -38,5 +38,4 @@ def tilekernels_engram_gate(
         eps,
         clamp_value,
         token_mask,
-        device_type=hidden.device.type,
     )

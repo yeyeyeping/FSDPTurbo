@@ -68,8 +68,6 @@ class ModelConfig:
     # npu_fusion_attention; 0 keeps the bit-exact eager path.
     npu_fused_attention: bool = True
     use_fused_clipped_swiglu: bool = False
-    # Select the Engram gate backend; eager keeps the reference implementation.
-    engram_gate_impl: Literal["eager", "pypto", "tilekernels"] = "eager"
     # DeepSeek-V4.1 head projection precision; cross entropy remains FP32.
     head_compute_dtype: Literal["fp32", "bf16"] = "fp32"
     attn_implementation: str = 'eager'
@@ -828,8 +826,6 @@ class FSDPTurboConfig:
             raise ValueError("model.skip_weight_load must be a boolean.")
         if not isinstance(self.model.use_fused_clipped_swiglu, bool):
             raise ValueError("model.use_fused_clipped_swiglu must be a boolean.")
-        if self.model.engram_gate_impl not in ("eager", "pypto", "tilekernels"):
-            raise ValueError("model.engram_gate_impl must be 'eager', 'pypto' or 'tilekernels'.")
         if self.model.head_compute_dtype not in ("fp32", "bf16"):
             raise ValueError("model.head_compute_dtype must be 'fp32' or 'bf16'.")
         if not isinstance(self.model.attn_implementation, str) or not self.model.attn_implementation:
@@ -1226,7 +1222,7 @@ class FSDPTurboConfig:
             and not qwen_embedded_cp
             and not self.distributed.cp_plan.tnd_enabled
         ):
-            if self.model.engram_gate_impl != "eager":
+            if self.ops.get("engram_gate") != "eager":
                 raise ValueError("Native KV-AllGather CP requires eager Engram gating.")
             if any(
                 (
@@ -2028,6 +2024,8 @@ def load_config_from_yaml(
 
     # Extract top-level sub-configs (promoted from old TrainConfig)
     model_raw = raw.pop("model", None)
+    if isinstance(model_raw, dict) and "engram_gate_impl" in model_raw:
+        raise ValueError("model.engram_gate_impl has been removed; configure engram_gate in top-level ops.")
     if isinstance(model_raw, dict) and "ops" in model_raw:
         raise ValueError("ops must be a top-level YAML mapping alongside model, not model.ops.")
     if isinstance(model_raw, dict) and {"use_fused_mhc", "tilekernels"} & model_raw.keys():

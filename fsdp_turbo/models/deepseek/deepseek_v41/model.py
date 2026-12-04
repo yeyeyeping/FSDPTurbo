@@ -101,7 +101,8 @@ class Transformer(nn.Module):
         if args.dtype != "bf16" or args.expert_dtype is not None:
             raise ValueError("DeepSeek-V4.1 training requires dtype='bf16' and expert_dtype=None.")
         super().__init__()
-        set_ops_backend_config(args.ops)
+        ops = dict(args.ops)
+        set_ops_backend_config(ops)
         self.max_seq_len = args.max_seq_len
         self.temperature = args.temperature
         self.norm_eps = args.norm_eps

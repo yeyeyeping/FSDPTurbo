@@ -518,7 +518,6 @@ def build_deepseek_v41_model(
     ops: dict[str, Backend | None] | None = None,
     use_fused_clipped_swiglu: bool = False,
     use_tnd_vision_flash_attn: bool = False,
-    engram_gate_impl: Literal["eager", "pypto", "tilekernels"] = "eager",
     head_compute_dtype: Literal["fp32", "bf16"] = "fp32",
     chunk_loss: bool = False,
     chunk_loss_size: int = 512,
@@ -532,7 +531,7 @@ def build_deepseek_v41_model(
     ``ops.einsum`` selects the optional BF16 DeepGEMM
     backend; its dependency is loaded on the first projection call.
     ``use_tnd_vision_flash_attn`` packs isolated images into one fused call.
-    ``engram_gate_impl`` selects reference, PyPTO-Pro or TileKernels gating.
+    The top-level ``ops.engram_gate`` setting selects reference, PyPTO-Pro or TileKernels gating.
     ``offload_gradients()`` synchronously offloads all Host Engram gradients
     after each microbatch backward when called by the training loop.
     ``ops`` selects implementation backends per operator. None preserves
@@ -558,7 +557,6 @@ def build_deepseek_v41_model(
         ops=dict(selected_ops),
         use_fused_clipped_swiglu=use_fused_clipped_swiglu,
         use_tnd_vision_flash_attn=use_tnd_vision_flash_attn,
-        engram_gate_impl=engram_gate_impl,
     )
     return _build_deepseek_v41_model(
         model_args,

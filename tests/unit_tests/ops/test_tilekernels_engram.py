@@ -16,7 +16,7 @@ from fsdp_turbo.fsdp_turbo_config import (
     load_config_from_yaml,
 )
 from fsdp_turbo.ops import registry
-from fsdp_turbo.ops.cpu.tilekernels_engram import tilekernels_engram_gate_cpu
+from fsdp_turbo.ops.engram_gate.engram_gate_eager import engram_gate_eager
 from fsdp_turbo.ops.tilekernels import tilekernels_engram_gate
 
 
@@ -63,9 +63,10 @@ def _assert_forward_and_gradients(operator, inputs):
 
 def test_tilekernels_engram_gate_dispatches_using_input_device(monkeypatch):
     inputs = _make_inputs()
+    monkeypatch.setattr(registry, "_CALLABLE_CACHE", {})
     expected = object()
     backend = Mock(return_value=expected)
-    monkeypatch.setitem(registry._OPERATOR_REGISTRY["tilekernels_engram_gate"], "cpu", backend)
+    monkeypatch.setitem(registry._BACKEND_REGISTRY["tilekernels_engram_gate"]["eager"], "*", backend)
     monkeypatch.setattr(torch.accelerator, "current_accelerator", lambda: torch.device("meta"))
 
     assert tilekernels_engram_gate(*inputs[:4], 1e-6, 1e-6, inputs[4]) is expected
@@ -73,46 +74,61 @@ def test_tilekernels_engram_gate_dispatches_using_input_device(monkeypatch):
 
 
 def test_tilekernels_engram_gate_cpu_forward_and_all_gradients():
-    _assert_forward_and_gradients(tilekernels_engram_gate_cpu, _make_inputs())
+    _assert_forward_and_gradients(engram_gate_eager, _make_inputs())
 
 
-def test_engram_config_defaults_to_eager():
+def test_engram_config_uses_default_backend_selection():
     config = FSDPTurboConfig()
-    assert config.model.engram_gate_impl == "eager"
+    assert config.ops.get("engram_gate") is None
 
 
 @pytest.mark.parametrize("implementation", ["eager", "pypto", "tilekernels"])
 def test_engram_config_accepts_backends_from_yaml(tmp_path, implementation):
     path = tmp_path / "config.yaml"
-    path.write_text(f"model:\n  engram_gate_impl: {implementation}\n", encoding="utf-8")
-    assert load_config_from_yaml(path).model.engram_gate_impl == implementation
+    path.write_text(f"ops:\n  engram_gate: {implementation}\n", encoding="utf-8")
+    assert load_config_from_yaml(path).ops["engram_gate"] == implementation
 
 
-@pytest.mark.parametrize("implementation", ["unknown", "", None, True, 1, [], {}])
+@pytest.mark.parametrize("implementation", ["unknown", "", True, 1, [], {}])
 def test_engram_config_rejects_invalid_backends(implementation):
-    with pytest.raises(ValueError, match="model.engram_gate_impl"):
-        FSDPTurboConfig(model=ModelConfig(engram_gate_impl=implementation))
+    with pytest.raises(ValueError, match="engram_gate"):
+        FSDPTurboConfig(ops={"engram_gate": implementation})
+
+
+def test_engram_config_accepts_null_backend():
+    config = FSDPTurboConfig(ops={"engram_gate": None})
+    assert config.ops.get("engram_gate") is None
+
+
+@pytest.mark.parametrize("implementation", ["eager", "pypto", "tilekernels"])
+def test_legacy_engram_gate_impl_rejected(tmp_path, implementation):
+    path = tmp_path / "config.yaml"
+    path.write_text(f"model:\n  engram_gate_impl: {implementation}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=r"model\.engram_gate_impl has been removed"):
+        load_config_from_yaml(path)
 
 
 @pytest.mark.parametrize("implementation", ["eager", "pypto", "tilekernels"])
 def test_native_cp_requires_eager_engram(implementation):
-    model = ModelConfig(engram_gate_impl=implementation)
+    model = ModelConfig()
     distributed = DistributedConfig(kv_allgather_parallel_size=2)
+    ops = {"inplace_rope": "eager", "einsum": "eager", "partial_rope": "eager", "engram_gate": implementation}
     if implementation == "eager":
-        assert FSDPTurboConfig(model=model, distributed=distributed).model.engram_gate_impl == "eager"
+        FSDPTurboConfig(model=model, distributed=distributed, ops=ops)
     else:
         with pytest.raises(ValueError, match="CP requires eager Engram gating"):
-            FSDPTurboConfig(model=model, distributed=distributed)
+            FSDPTurboConfig(model=model, distributed=distributed, ops=ops)
 
 
 @pytest.fixture(name="npu_adapter")
 def fixture_npu_adapter(monkeypatch):
     monkeypatch.setitem(
-        registry._OPERATOR_REGISTRY,
+        registry._BACKEND_REGISTRY,
         "tilekernels_engram_gate",
-        dict(registry._OPERATOR_REGISTRY["tilekernels_engram_gate"]),
+        {"eager": {"*": engram_gate_eager}},
     )
-    path = Path(__file__).parents[3] / "fsdp_turbo/ops/npu/tilekernels_engram.py"
+    monkeypatch.setitem(registry._BACKEND_REGISTRY, "engram_gate", {})
+    path = Path(__file__).parents[3] / "fsdp_turbo/ops/engram/engram_tilekernels.py"
     spec = importlib.util.spec_from_file_location("test_tilekernels_engram_adapter", path)
     assert spec is not None and spec.loader is not None
     adapter = importlib.util.module_from_spec(spec)
@@ -160,7 +176,7 @@ def fixture_npu_adapter(monkeypatch):
 def test_tilekernels_engram_adapter_forward_and_all_gradients(npu_adapter):
     adapter, forward_module, backward_module = npu_adapter
     _assert_forward_and_gradients(
-        adapter.tilekernels_engram_gate_npu,
+        adapter.engram_gate_tilekernels,
         _make_inputs(hidden_size=256, dtype=torch.bfloat16),
     )
     forward_module.engram_gate_fwd.assert_called_once()
@@ -170,6 +186,6 @@ def test_tilekernels_engram_adapter_forward_and_all_gradients(npu_adapter):
 def test_tilekernels_engram_rejects_non_950_device(npu_adapter, monkeypatch):
     adapter, forward_module, _ = npu_adapter
     monkeypatch.setattr(torch.accelerator, "get_device_name", lambda device: "Ascend910B")
-    with pytest.raises(ValueError, match="requires Ascend 950"):
-        adapter.tilekernels_engram_gate_npu(*_make_inputs(hidden_size=256, dtype=torch.bfloat16)[:4], 1e-6, 1e-6)
+    with pytest.raises(ModuleNotFoundError, match="requires Ascend 950"):
+        adapter.engram_gate_tilekernels(*_make_inputs(hidden_size=256, dtype=torch.bfloat16)[:4], 1e-6, 1e-6)
     forward_module.engram_gate_fwd.assert_not_called()

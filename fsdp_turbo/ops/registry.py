@@ -26,11 +26,12 @@ from fsdp_turbo.ops import legacy_registry
 from fsdp_turbo.ops.legacy_registry import _OPERATOR_REGISTRY, get_device_ops_module
 from fsdp_turbo.utils.log import log_warning_once, print_rank
 
-Backend = Literal["ascendc", "tilelang", "tilekernels", "triton", "deepgemm", "transformer_engine", "eager"]
+Backend = Literal["ascendc", "tilelang", "tilekernels", "pypto", "triton", "deepgemm", "transformer_engine", "eager"]
 BACKEND_PRIORITY: tuple[Backend, ...] = (
     "ascendc",
     "tilelang",
     "tilekernels",
+    "pypto",
     "triton",
     "deepgemm",
     "transformer_engine",
@@ -55,7 +56,8 @@ def register_op(
     Args:
         op_name: Name of the operator (e.g., 'my_op').
         backend: Implementation backend: 'ascendc', 'tilelang', 'tilekernels',
-            'triton', 'deepgemm', 'transformer_engine' or 'eager'. Legacy 'cpu', 'npu' and 'cuda' registrations
+            'pypto', 'triton', 'deepgemm', 'transformer_engine' or 'eager'.
+            Legacy 'cpu', 'npu' and 'cuda' registrations
             are forwarded to the separate device registry.
         devices: Supported device types (e.g., ('npu',) or ('cuda',)).
             If None, the implementation is device-independent. Device types
@@ -223,8 +225,8 @@ def dispatch_op(op_name: str, *args: object, device_type: str | None = None, **k
     Migrated operators try the configured backend first, then BACKEND_PRIORITY.
     Successful implementations are cached per operator and input device.
     ModuleNotFoundError invalidates a cached choice and triggers fallback;
-    other implementation errors propagate. Only unavailable configured backends
-    warn. Configuration and registration changes clear the cache.
+    input-specific rejection leaves fallback choices uncached. Other errors propagate.
+    Only unavailable configured backends warn. Configuration and registration changes clear the cache.
 
     Args:
         op_name: Name of the registered operator (e.g., 'my_op').

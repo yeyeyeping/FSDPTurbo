@@ -14,7 +14,6 @@
 import logging
 
 # Register the lazy adapter before imports of optional native libraries.
-from fsdp_turbo.ops.npu.tilekernels_engram import tilekernels_engram_gate_npu
 from fsdp_turbo.ops.npu.cce_loss import cce_loss_npu
 from fsdp_turbo.ops.npu.payload_quant import (
     dequant_fp8_blockwise_npu,
@@ -26,7 +25,6 @@ from fsdp_turbo.ops.npu.payload_quant import (
 from fsdp_turbo.ops.npu.attn_res import attn_res_npu
 from fsdp_turbo.utils.log import log_warning_once
 
-from fsdp_turbo.ops.npu.engram import engram_backward_npu, engram_forward_npu, engram_wkv_npu
 from fsdp_turbo.ops.npu.grouped_matmul import grouped_matmul_npu, w4a16_grouped_matmul_npu
 from fsdp_turbo.ops.npu.grouped_matmul_mc2 import all2all_grouped_matmul_npu, grouped_matmul_all2all_npu
 from fsdp_turbo.ops.npu.moonep_grouped_matmul import (
@@ -96,9 +94,6 @@ __all__ = [
     'causal_conv1d_update_npu',
     'chunk_gdn_npu',
     'fused_recurrent_gdn_npu',
-    'engram_forward_npu',
-    'engram_backward_npu',
-    'engram_wkv_npu',
     'grouped_matmul_npu',
     'w4a16_grouped_matmul_npu',
     'all2all_grouped_matmul_npu',
@@ -126,5 +121,4 @@ __all__ = [
     'situ_glu_npu',
     'fused_lightning_indexer',
     'flash_attention_npu',
-    'tilekernels_engram_gate_npu',
 ]

@@ -113,8 +113,6 @@ class ModelArgs:
     use_fused_clipped_swiglu: bool = False
     # Pack images into one TND FlashAttentionScore call per vision block.
     use_tnd_vision_flash_attn: bool = False
-    # Select reference, PyPTO-Pro or TileKernels Engram gating.
-    engram_gate_impl: Literal["eager", "pypto", "tilekernels"] = "eager"
     lightning_indexer_page_size: int = 128
     # candidate pre-filtering: candidate_source_layer < 0 turns it off and the other two are unused
     candidate_source_layer: int = -1

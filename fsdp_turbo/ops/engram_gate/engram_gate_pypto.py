@@ -12,81 +12,91 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Semantic entry points for the Engram gated-memory operator.
+"""PyPTO-Pro backend for packed Engram WKV."""
 
-``engram_forward`` computes the per-head key/value projections, dual RMSNorm
-scaled-dot score, signed-sqrt sigmoid gate and the gated value (without the
-residual); ``engram_backward`` returns its six gradients. ``fused_engram_wkv``
-is the full packed-wkv block (weight split, token mask and residual add) used
-by the model. Dispatch follows :mod:`fsdp_turbo.ops.registry` (NPU fused
-kernel with CPU fallback).
-
-``EngramWkvFunction`` is the device-neutral autograd glue assembling the full
-block over the two dispatched kernels. It lives in this backend-free module
-because its body is pure torch (packed wkv split, mask and residual) and the
-same class serves every backend; the per-backend packages only register it.
-"""
+from functools import lru_cache
 
 import torch
 
-from fsdp_turbo.ops.registry import dispatch_op
+from fsdp_turbo.ops.registry import register_op
+from .engram_gate_eager import add_engram_residual
 
 
-def add_engram_residual(residual, branch):
-    # Low-precision add already accumulates in FP32 and rounds once on output.
-    if residual.dtype == branch.dtype and residual.dtype in (torch.bfloat16, torch.float16, torch.float32):
-        return residual + branch
-    return (residual.float() + branch.float()).to(residual.dtype)
+@lru_cache(maxsize=1)
+def _load_kernels():
+    try:
+        from ._pypto import engram_backward_wrapper, engram_forward_wrapper
+    except ImportError as error:
+        raise ModuleNotFoundError("PyPTO Engram requires pypto_pro.") from error
+    return engram_forward_wrapper, engram_backward_wrapper
 
 
-def engram_forward(
-    hidden_states,
-    embeddings,
-    key_proj_weights,
-    value_proj_weights,
-    key_gamma,
-    query_gamma,
+def _validate_inputs(hidden, memory, key_gamma, query_gamma, *weights):
+    if (
+        hidden.ndim != 4
+        or hidden.numel() == 0
+        or hidden.shape[-2] != 4
+        or hidden.shape[-1] not in (1024, 1280, 1536, 2048, 2560, 5120)
+        or memory.shape[-1] == 0
+        or memory.shape[-1] % 128
+        or (memory.shape[-1] > 1280 and memory.shape[-1] != 6144)
+        or any(tensor.dtype != torch.bfloat16 for tensor in (hidden, memory, key_gamma, query_gamma, *weights))
+    ):
+        raise ValueError("PyPTO Engram requires supported BF16 WKV dimensions.")
+
+
+def engram_forward_pypto(
+    hidden_states: torch.Tensor,
+    embeddings: torch.Tensor,
+    key_proj_weights: torch.Tensor,
+    value_proj_weights: torch.Tensor,
+    key_gamma: torch.Tensor,
+    query_gamma: torch.Tensor,
     clamp_value: float = 1e-6,
     eps: float = 1e-6,
-):
-    return dispatch_op(
-        "engram_forward",
-        hidden_states,
-        embeddings,
-        key_proj_weights,
-        value_proj_weights,
-        key_gamma,
-        query_gamma,
+) -> tuple[torch.Tensor, ...]:
+    """Run the PyPTO forward kernel and return its backward statistics."""
+    _validate_inputs(hidden_states, embeddings, key_gamma, query_gamma, key_proj_weights, value_proj_weights)
+    forward, _ = _load_kernels()
+    return forward(
+        hidden_states.contiguous(),
+        embeddings.contiguous(),
+        key_proj_weights.contiguous(),
+        value_proj_weights.contiguous(),
+        key_gamma.contiguous(),
+        query_gamma.contiguous(),
         clamp_value=clamp_value,
         eps=eps,
     )
 
 
-def engram_backward(
-    grad_output,
-    hidden_states,
-    embeddings,
-    key_proj_weights,
-    value_proj_weights,
-    key_gamma,
-    query_gamma,
-    scores,
-    gates,
-    keys,
-    value,
+def engram_backward_pypto(
+    grad_output: torch.Tensor,
+    hidden_states: torch.Tensor,
+    embeddings: torch.Tensor,
+    key_proj_weights: torch.Tensor,
+    value_proj_weights: torch.Tensor,
+    key_gamma: torch.Tensor,
+    query_gamma: torch.Tensor,
+    scores: torch.Tensor,
+    gates: torch.Tensor,
+    keys: torch.Tensor,
+    value: torch.Tensor,
     clamp_value: float = 1e-6,
     eps: float = 1e-6,
     pretransposed_weights: bool = False,
-):
-    return dispatch_op(
-        "engram_backward",
-        grad_output,
-        hidden_states,
-        embeddings,
-        key_proj_weights,
-        value_proj_weights,
-        key_gamma,
-        query_gamma,
+) -> tuple[torch.Tensor, ...]:
+    """Run the PyPTO backward kernel against the saved forward statistics."""
+    _validate_inputs(hidden_states, embeddings, key_gamma, query_gamma, key_proj_weights, value_proj_weights)
+    _, backward = _load_kernels()
+    return backward(
+        grad_output.contiguous(),
+        hidden_states.contiguous(),
+        embeddings.contiguous(),
+        key_proj_weights.contiguous(),
+        value_proj_weights.contiguous(),
+        key_gamma.contiguous(),
+        query_gamma.contiguous(),
         scores,
         gates,
         keys,
@@ -97,8 +107,8 @@ def engram_backward(
     )
 
 
-class EngramWkvFunction(torch.autograd.Function):
-    """Packed-wkv Engram block assembled over the dispatched fwd/bwd kernels.
+class _PyPTOEngramWkv(torch.autograd.Function):
+    """Packed-wkv Engram block assembled over paired PyPTO kernels.
 
     The fused kernels cover the projection/RMSNorm/gating math; the DS4.1
     packed ``wkv`` Linear (key/value split and gradient repack), the
@@ -130,13 +140,14 @@ class EngramWkvFunction(torch.autograd.Function):
         key_proj_weight = key_weight.reshape(head_count, dim, -1).transpose(1, 2).contiguous()
         value_proj_weight = value_weight.t().contiguous()
 
-        value_out, scores, keys, value, gates = engram_forward(
+        forward, _ = _load_kernels()
+        value_out, scores, keys, value, gates = forward(
             hidden_states.contiguous(),
             memory.contiguous(),
             key_proj_weight,
             value_proj_weight,
-            key_gamma,
-            query_gamma,
+            key_gamma.contiguous(),
+            query_gamma.contiguous(),
             clamp_value=clamp_value,
             eps=eps,
         )
@@ -150,8 +161,8 @@ class EngramWkvFunction(torch.autograd.Function):
             hidden_states,
             memory,
             wkv_weight,
-            key_gamma,
-            query_gamma,
+            key_gamma.contiguous(),
+            query_gamma.contiguous(),
             scores,
             gates,
             keys,
@@ -191,6 +202,7 @@ class EngramWkvFunction(torch.autograd.Function):
         if token_mask is not None:
             gate_grad_output = grad_output * token_mask[:, :, None, None]
 
+        _, backward = _load_kernels()
         (
             grad_hidden,
             grad_memory,
@@ -198,14 +210,14 @@ class EngramWkvFunction(torch.autograd.Function):
             grad_value_proj,
             grad_key_gamma,
             grad_query_gamma,
-        ) = engram_backward(
+        ) = backward(
             gate_grad_output.contiguous(),
             hidden_states.contiguous(),
             memory.contiguous(),
             key_weight_transposed,
             value_weight,
-            key_gamma,
-            query_gamma,
+            key_gamma.contiguous(),
+            query_gamma.contiguous(),
             scores,
             gates,
             keys,
@@ -240,39 +252,18 @@ class EngramWkvFunction(torch.autograd.Function):
         )
 
 
-def fused_engram_wkv(
-    hidden_states,
-    memory,
-    wkv_weight,
-    key_gamma,
-    query_gamma,
+@register_op("engram_gate", "pypto", devices=("npu",))
+def engram_gate_pypto(
+    hidden: torch.Tensor,
+    memory: torch.Tensor,
+    wkv_weight: torch.Tensor,
+    key_gamma: torch.Tensor,
+    query_gamma: torch.Tensor,
     clamp_value: float = 1e-6,
     eps: float = 1e-6,
-    token_mask=None,
-):
-    """Run the packed wkv Engram block and add its gated output to the residual.
-
-    ``wkv_weight`` packs ``head_count * dim`` key rows followed by ``dim``
-    shared value rows, matching the DS4.1 ``wkv`` Linear. Rows where
-    ``token_mask`` is False pass through as the untouched residual.
-    """
-    return dispatch_op(
-        "engram_wkv",
-        hidden_states,
-        memory,
-        wkv_weight,
-        key_gamma,
-        query_gamma,
-        clamp_value,
-        eps,
-        token_mask,
-    )
-
-
-__all__ = [
-    "engram_forward",
-    "engram_backward",
-    "EngramWkvFunction",
-    "fused_engram_wkv",
-    "add_engram_residual",
-]
+    token_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Run paired PyPTO kernels over the packed WKV parameter."""
+    _validate_inputs(hidden, memory, key_gamma, query_gamma, wkv_weight)
+    _load_kernels()
+    return _PyPTOEngramWkv.apply(hidden, memory, wkv_weight, key_gamma, query_gamma, eps, clamp_value, token_mask)

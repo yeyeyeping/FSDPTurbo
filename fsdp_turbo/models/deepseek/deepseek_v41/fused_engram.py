@@ -16,8 +16,7 @@
 
 import torch
 
-from fsdp_turbo.ops.engram import fused_engram_wkv
-
+from fsdp_turbo.ops.engram_gate import engram_gate
 from .engram import Engram
 
 
@@ -27,7 +26,7 @@ class FusedEngram(Engram):
     def forward(self, x: torch.Tensor, hash_ids: torch.Tensor, token_mask: torch.Tensor | None = None) -> torch.Tensor:
         """Fetch n-grams and apply the fused projection and residual gate."""
         memory = self.embed(hash_ids).flatten(-2).to(dtype=x.dtype)
-        return fused_engram_wkv(
+        return engram_gate(
             x,
             memory,
             self.wkv.weight,

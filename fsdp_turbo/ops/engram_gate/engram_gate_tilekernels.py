@@ -29,8 +29,9 @@ logger = logging.getLogger(__name__)
 
 @lru_cache(maxsize=None)
 def _validate_device(device: torch.device) -> None:
-    if "950" not in torch.accelerator.get_device_name(device):
-        raise ValueError("TileKernels Engram gate currently requires Ascend 950.")
+    device_name = torch.accelerator.get_device_name(device)
+    if "950" not in device_name:
+        raise RuntimeError(f"TileKernels Engram gate requires Ascend 950, got {device_name}.")
 
 
 @lru_cache(maxsize=1)
@@ -39,9 +40,8 @@ def _load_kernels():
         forward = import_module("tile_kernels.engram.engram_gate_fwd_kernel").engram_gate_fwd
         backward = import_module("tile_kernels.engram.engram_gate_bwd_kernel").engram_gate_bwd
     except (ImportError, AttributeError) as error:
-        raise RuntimeError(
+        raise ModuleNotFoundError(
             "TileKernels Engram gate requires matching tile-kernels and TileLang packages. "
-            "Set model.engram_gate_impl to 'eager' to restore the original backend."
         ) from error
     print_rank(logger.info, "Using TileKernels Engram gate forward/backward")
     return forward, backward
@@ -113,8 +113,7 @@ class _TileKernelsEngramGate(torch.autograd.Function):
         )
 
 
-@register_op("tilekernels_engram_gate", "npu")
-def tilekernels_engram_gate_npu(
+def engram_post(
     hidden: torch.Tensor,
     kv: torch.Tensor,
     query_weight: torch.Tensor,
@@ -127,15 +126,23 @@ def tilekernels_engram_gate_npu(
     _validate_device(hidden.device)
     copies, hidden_size = hidden.shape[-2:]
     if hidden.dtype != torch.bfloat16 or kv.dtype != torch.bfloat16 or copies != 4 or hidden_size % 256:
-        raise ValueError(
+        raise RuntimeError(
             "TileKernels Engram gate requires BF16 hidden/KV, four copies and hidden size divisible by 256."
         )
-    return _TileKernelsEngramGate.apply(
-        hidden,
-        kv,
-        query_weight,
-        key_weight,
-        eps,
-        clamp_value,
-        token_mask,
-    )
+    return _TileKernelsEngramGate.apply(hidden, kv, query_weight, key_weight, eps, clamp_value, token_mask)
+
+
+@register_op("engram_gate", "tilekernels", devices=("npu",))
+def engram_gate_tilekernels(
+    hidden: torch.Tensor,
+    memory: torch.Tensor,
+    wkv_weight: torch.Tensor,
+    key_gamma: torch.Tensor,
+    query_gamma: torch.Tensor,
+    clamp_value: float = 1e-6,
+    eps: float = 1e-6,
+    token_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Project packed KV and run the TileKernels residual gate."""
+    kv = torch.nn.functional.linear(memory, wkv_weight)
+    return engram_post(hidden, kv, query_gamma, key_gamma, eps, clamp_value, token_mask)

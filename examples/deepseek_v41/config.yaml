@@ -9,8 +9,8 @@ model:
   head_compute_dtype: "bf16"
   engram_storage_backend: "elastic_buffer"
   use_fused_lightning_indexer: true
-  engram_gate_impl: eager  # eager, pypto, tilekernels
 ops:
+  engram_gate: eager
   compressor: ascendc
   sparse_flash_mla: ascendc
   hf32_linear: ascendc
