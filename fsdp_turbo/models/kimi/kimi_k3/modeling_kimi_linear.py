@@ -591,17 +591,34 @@ class KimiMLAAttention(nn.Module):
             if self.config._attn_implementation != "eager":
                 attention_interface = ALL_ATTENTION_FUNCTIONS[self.config._attn_implementation]
 
-        attn_output, _ = attention_interface(
-            self,
-            query_states,
-            key_states,
-            value_states,
-            attention_mask,
-            dropout=0.0 if not self.training else self.attention_dropout,
-            scaling=self.scaling,
-            skip_flash_attn_recompute=getattr(self.config, "skip_flash_attn_recompute", False),
-            **kwargs,
-        )
+        cu_seqlens = kwargs.get("cu_seqlens")
+        if cu_seqlens is not None:
+            # Reuse native-causal attention independently for each document.
+            boundaries = cu_seqlens.tolist()
+            outputs = []
+            for document_start, document_end in zip(boundaries[:-1], boundaries[1:]):
+                output, _ = kimi_flash_attention_forward(
+                    self,
+                    query_states[:, :, document_start:document_end],
+                    key_states[:, :, document_start:document_end],
+                    value_states[:, :, document_start:document_end],
+                    scaling=self.scaling,
+                    dropout=0.0 if not self.training else self.attention_dropout,
+                )
+                outputs.append(output)
+            attn_output = torch.cat(outputs, dim=1)
+        else:
+            attn_output, _ = attention_interface(
+                self,
+                query_states,
+                key_states,
+                value_states,
+                attention_mask,
+                dropout=0.0 if not self.training else self.attention_dropout,
+                scaling=self.scaling,
+                skip_flash_attn_recompute=getattr(self.config, "skip_flash_attn_recompute", False),
+                **kwargs,
+            )
 
         if not cp_active and (
             self.config._attn_implementation == "flash_attention_2" and self.q_head_dim != self.v_head_dim
@@ -717,7 +734,7 @@ class KimiDeltaAttention(nn.Module):
 
         cu_seqlens = kwargs.get('cu_seqlens')
         indices = None
-        if attention_mask is not None:
+        if attention_mask is not None and cu_seqlens is None:
             indices, cu_seqlens, _ = get_unpad_data(attention_mask[:, -q_len:])
             hidden_states = index_first_axis(rearrange(hidden_states, "b s ... -> (b s) ..."), indices).unsqueeze(0)
 
@@ -789,8 +806,10 @@ class KimiDeltaAttention(nn.Module):
 
         o = rearrange(o, 'b t h d -> b t (h d)')
         o = self.o_proj(o)
-        if attention_mask is not None:
+        if indices is not None:
             o = pad_input(o.squeeze(0), indices, batch_size, q_len)
+        elif attention_mask is not None:
+            o = o * attention_mask[:, -q_len:, None].to(o.dtype)
 
         return o
 
@@ -1305,6 +1324,7 @@ class KimiLinearModel(KimiPreTrainedModel):
         inputs_embeds: torch.FloatTensor | None = None,
         cache_position: torch.LongTensor | None = None,
         use_cache: bool | None = None,
+        cu_seqlens: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | BaseModelOutputWithPast:
         use_cache = use_cache if use_cache is not None else self.config.use_cache
@@ -1330,7 +1350,9 @@ class KimiLinearModel(KimiPreTrainedModel):
         if position_ids is None:
             position_ids = cache_position.unsqueeze(0)
 
-        if context_parallel_active() and not (isinstance(attention_mask, torch.Tensor) and attention_mask.dim() == 4):
+        if cu_seqlens is not None:
+            causal_mask = attention_mask
+        elif context_parallel_active() and not (isinstance(attention_mask, torch.Tensor) and attention_mask.dim() == 4):
             # The flash kernel carries causality natively; materializing the
             # [batch, 1, S, S] mask here would cost S^2 memory (a real 4-D mask
             # passed by the caller is still honored verbatim).
@@ -1365,6 +1387,8 @@ class KimiLinearModel(KimiPreTrainedModel):
                     past_key_values=past_key_values,
                     cache_position=cache_position,
                     block_residual=block_residual,
+                    position_ids=position_ids,
+                    cu_seqlens=cu_seqlens,
                     **kwargs,
                 )
             else:
@@ -1373,6 +1397,8 @@ class KimiLinearModel(KimiPreTrainedModel):
                     attention_mask=layer_mask,
                     past_key_values=past_key_values,
                     cache_position=cache_position,
+                    position_ids=position_ids,
+                    cu_seqlens=cu_seqlens,
                     **kwargs,
                 )
 
@@ -1429,6 +1455,7 @@ class KimiLinearForCausalLM(KimiPreTrainedModel, GenerationMixin):
         generation_mode: bool | None = None,
         return_dict: bool | None = None,
         cache_position: torch.LongTensor | None = None,
+        cu_seqlens: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | CausalLMOutputWithPast:
         r"""
@@ -1475,6 +1502,7 @@ class KimiLinearForCausalLM(KimiPreTrainedModel, GenerationMixin):
             output_hidden_states=output_hidden_states,
             return_dict=return_dict,
             cache_position=cache_position,
+            cu_seqlens=cu_seqlens,
         )
 
         # Modification start: return hidden_states to the top-level model for

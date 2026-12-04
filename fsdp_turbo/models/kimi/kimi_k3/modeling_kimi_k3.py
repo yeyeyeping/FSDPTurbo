@@ -1191,13 +1191,17 @@ class KimiK3ForConditionalGeneration(KimiK3PreTrainedModel):
         output_attentions: bool | None = None,
         output_hidden_states: bool | None = None,
         return_dict: bool | None = None,
+        cu_seqlens: torch.Tensor | None = None,
     ) -> tuple | LlavaCausalLMOutputWithPast:
         r"""
         Args:
             labels (`torch.LongTensor` of shape `(batch_size, sequence_length)`, *optional*):
                 Labels for computing the masked language modeling loss. Indices should either be in `[0, ...,
-                config.vocab_size]` or -100 (see `input_ids` docstring). Tokens with indices set to `-100` are ignored
-                (masked), the loss is only computed for the tokens with labels in `[0, ..., config.vocab_size]`.
+                config.vocab_size]` or `config.ignore_index` (default: -100). Tokens with indices set to
+                `config.ignore_index` are ignored (masked), the loss is only computed for the tokens with labels
+                in `[0, ..., config.vocab_size]`.
+            cu_seqlens: Cumulative document boundaries in input-token coordinates,
+                before any compact image placeholders are expanded.
 
         ```
         """
@@ -1207,6 +1211,37 @@ class KimiK3ForConditionalGeneration(KimiK3PreTrainedModel):
             output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
         )
         return_dict = return_dict if return_dict is not None else self.config.use_return_dict
+
+        if cu_seqlens is not None:
+            sequence_shape = input_ids.shape if input_ids is not None else inputs_embeds.shape[:2]
+            cache_enabled = self.config.text_config.use_cache if use_cache is None else use_cache
+            if sequence_shape[0] != 1 or cache_enabled or past_key_values is not None or context_parallel_active():
+                raise ValueError("Kimi K3 packing requires micro_batch_size=1, CP1 and use_cache=False.")
+            if cu_seqlens.ndim == 2 and cu_seqlens.shape[0] == 1:
+                cu_seqlens = cu_seqlens.squeeze(0)
+            if cu_seqlens.ndim != 1 or cu_seqlens.dtype not in (torch.int32, torch.int64):
+                raise ValueError("cu_seqlens must be an integer vector or a single-row integer matrix.")
+            if (
+                cu_seqlens.numel() < 2
+                or cu_seqlens[0].item() != 0
+                or cu_seqlens[-1].item() != sequence_shape[1]
+                or not torch.all(cu_seqlens[1:] > cu_seqlens[:-1]).item()
+            ):
+                raise ValueError("cu_seqlens must strictly increase from zero to the physical sequence length.")
+            if attention_mask is not None:
+                if (
+                    attention_mask.shape != sequence_shape
+                    or not torch.all((attention_mask == 0) | (attention_mask == 1)).item()
+                    or torch.any(attention_mask[:, 1:] > attention_mask[:, :-1]).item()
+                ):
+                    raise ValueError("Packed attention_mask must be a binary token mask with optional right padding.")
+            target_device = input_ids.device if input_ids is not None else inputs_embeds.device
+            if attention_mask is None:
+                attention_mask = torch.ones(sequence_shape, device=target_device, dtype=torch.long)
+            cu_seqlens = cu_seqlens.to(device=target_device, dtype=torch.int32)
+            if labels is not None:
+                labels = labels.clone()
+                labels[:, cu_seqlens[:-1].long()] = self.config.ignore_index
 
         # Chunk loss needs the full hidden-state sequence; force it on if enabled.
         enable_chunk_loss = getattr(self, "enable_chunk_loss", False)
@@ -1218,10 +1253,24 @@ class KimiK3ForConditionalGeneration(KimiK3PreTrainedModel):
             inputs_embeds = self.get_input_embeddings()(input_ids)
 
             # 2. Merge text and images
-            if pixel_values is not None and len(pixel_values) > 0 and input_ids.shape[1] != 1:
+            if (
+                pixel_values is not None
+                and len(pixel_values) > 0
+                and (input_ids.shape[1] != 1 or cu_seqlens is not None)
+            ):
                 image_features = self._extract_image_features(pixel_values, grid_thws)
                 if self.mm_projector:
                     image_features = self.mm_projector(image_features)
+
+                if cu_seqlens is not None:
+                    # Input boundaries count one placeholder per image. Map them
+                    # through the same expansion used by the embedding merge.
+                    token_lengths = torch.ones_like(input_ids[0], dtype=torch.int32)
+                    token_lengths[input_ids[0] == self.config.media_placeholder_token_id] = torch.tensor(
+                        [feature.shape[0] for feature in image_features], device=input_ids.device, dtype=torch.int32
+                    )
+                    expanded_offsets = F.pad(token_lengths.cumsum(0, dtype=torch.int32), (1, 0))
+                    cu_seqlens = expanded_offsets[cu_seqlens.long()]
 
                 inputs_embeds = inputs_embeds.to(image_features[0].dtype)  # num_tokens, embed_dim
                 inputs_embeds, attention_mask, labels, position_ids = self._merge_input_ids_with_image_features(
@@ -1265,6 +1314,15 @@ class KimiK3ForConditionalGeneration(KimiK3PreTrainedModel):
                 attention_mask = torch.cat((extended_attention_mask, attention_mask[:, -target_length:]), dim=1)
                 position_ids = torch.sum(attention_mask, dim=1).unsqueeze(-1) - 1
 
+        if cu_seqlens is not None:
+            sequence_length = inputs_embeds.shape[1]
+            document_starts = torch.repeat_interleave(
+                cu_seqlens[:-1], torch.diff(cu_seqlens), output_size=sequence_length
+            )
+            position_ids = (torch.arange(sequence_length, device=inputs_embeds.device) - document_starts).unsqueeze(0)
+            if attention_mask is not None:
+                position_ids = position_ids.masked_fill(attention_mask == 0, 0)
+
         outputs = self.language_model(
             attention_mask=attention_mask,
             position_ids=position_ids,
@@ -1274,12 +1332,14 @@ class KimiK3ForConditionalGeneration(KimiK3PreTrainedModel):
             output_attentions=output_attentions,
             output_hidden_states=output_hidden_states,
             return_dict=return_dict,
+            cu_seqlens=cu_seqlens,
         )
 
         # Modification start: chunk loss adaptation, following Kimi-K2.5 FSDP.
         # The language model returns hidden_states; the VLM top-level applies
         # lm_head so that the chunk loss path can be used.
         hidden_states = outputs.hidden_states
+        ignore_index = self.config.ignore_index
 
         if enable_chunk_loss:
             logits = None
@@ -1292,17 +1352,18 @@ class KimiK3ForConditionalGeneration(KimiK3PreTrainedModel):
             if attention_mask is not None:
                 shift_labels = shift_labels.masked_fill(
                     attention_mask[..., 1:].to(shift_labels.device) == 0,
-                    -100,
+                    ignore_index,
                 )
 
             # Normalize every chunk by the total number of valid tokens so that
             # their accumulated loss matches the regular mean cross-entropy.
-            num_valid_tokens = shift_labels.ne(-100).sum().clamp_min(1)
+            num_valid_tokens = shift_labels.ne(ignore_index).sum().clamp_min(1)
             loss_kwargs_chunks = [
                 {
                     "shift_labels": labels_chunk,
                     "alpha": num_valid_tokens,
                     "reduction": "sum",
+                    "ignore_index": ignore_index,
                 }
                 for labels_chunk in torch.split(shift_labels, chunk_size, dim=1)
             ]
@@ -1330,11 +1391,14 @@ class KimiK3ForConditionalGeneration(KimiK3PreTrainedModel):
                     shift_logits = logits[..., :-1, :].contiguous()
                     shift_labels = labels[..., 1:].contiguous()
                 # Flatten the tokens
-                loss_fct = nn.CrossEntropyLoss()
-                loss = loss_fct(
-                    shift_logits.view(-1, shift_logits.size(-1)),
-                    shift_labels.view(-1).to(shift_logits.device),
-                )
+                loss_fct = nn.CrossEntropyLoss(ignore_index=ignore_index)
+                if cu_seqlens is not None and not shift_labels.ne(ignore_index).any().item():
+                    loss = logits.sum() * 0
+                else:
+                    loss = loss_fct(
+                        shift_logits.view(-1, shift_logits.size(-1)),
+                        shift_labels.view(-1).to(shift_logits.device),
+                    )
 
         if not return_dict:
             output = (logits,) + outputs[1:]
