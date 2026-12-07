@@ -3,6 +3,16 @@ directories:
   - path: "./fsdp_turbo/"
     type: source
 files:
+  - path: "./fsdp_turbo/models/ltx/ltx2_5/ltx2_dit.py"
+    type: upstream
+  - path: "./fsdp_turbo/models/ltx/ltx2_5/ltx2_common.py"
+    type: upstream
+  - path: "./fsdp_turbo/models/ltx/ltx2_5/ltx25_text_encoder.py"
+    type: upstream
+  - path: "./fsdp_turbo/models/ltx/ltx2_5/ltx2_video_vae.py"
+    type: upstream
+  - path: "./fsdp_turbo/models/ltx/ltx2_5/ltx2_audio_vae.py"
+    type: upstream
   - path: "./examples/deepseek_v41/data_process/generate_mock_data_for_vlmodel.py"
     type: upstream
   - path: "./examples/deepseekv4/load_weights.py"
