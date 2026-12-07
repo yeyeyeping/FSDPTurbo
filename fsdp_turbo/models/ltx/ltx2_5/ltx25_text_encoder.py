@@ -141,6 +141,16 @@ class LTX25TextEncoder(Gemma4UnifiedForConditionalGeneration):
                     "layer_scalar", torch.nn.Parameter(module._buffers.pop("layer_scalar"), requires_grad=False)
                 )
 
+    def encode(self, prompts: list[str]) -> list[tuple[tuple[torch.Tensor, ...], torch.Tensor]]:
+        """Encode each prompt with the attached LTX tokenizer for offline connector processing."""
+        rows = [self.tokenizer.tokenize_with_weights(prompt)["gemma"] for prompt in prompts]
+        ids = torch.tensor([[token for token, _ in row] for row in rows], device=self.device)
+        mask = torch.tensor([[keep for _, keep in row] for row in rows], device=self.device)
+        states = self.model(
+            input_ids=ids, attention_mask=mask, output_hidden_states=True, use_cache=False
+        ).hidden_states
+        return [(tuple(layer[i : i + 1] for layer in states), mask[i : i + 1]) for i in range(len(rows))]
+
 
 class LTX25GemmaTokenizer:
     def __init__(self, tokenizer_path: str | Path, max_length: int = 1024):

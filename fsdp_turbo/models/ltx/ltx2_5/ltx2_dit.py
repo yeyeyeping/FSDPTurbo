@@ -5,13 +5,11 @@ from enum import Enum
 from typing import Optional, Tuple, Callable
 import numpy as np
 import torch
+from torch.utils.checkpoint import checkpoint
 from einops import rearrange
 
 # pylint: disable=relative-beyond-top-level
 from .ltx2_common import rms_norm, Modality
-from ..core.attention.attention import attention_forward
-from ..core.distributed import sequence_parallel_recipe
-from ..core import gradient_checkpoint_forward
 # pylint: enable=relative-beyond-top-level
 
 
@@ -519,24 +517,11 @@ class Attention(torch.nn.Module):
             q = apply_rotary_emb(q, pe, self.rope_type)
             k = apply_rotary_emb(k, pe if k_pe is None else k_pe, self.rope_type)
 
-        # Reshape for attention_forward using unflatten
-        q = q.unflatten(-1, (self.heads, self.dim_head))
-        k = k.unflatten(-1, (self.heads, self.dim_head))
-        v = v.unflatten(-1, (self.heads, self.dim_head))
-
-        out = attention_forward(
-            q=q,
-            k=k,
-            v=v,
-            q_pattern="b s n d",
-            k_pattern="b s n d",
-            v_pattern="b s n d",
-            out_pattern="b s n d",
-            attn_mask=mask,
-        )
-
-        # Reshape back to original format
-        out = out.flatten(2, 3)
+        query = q.unflatten(-1, (self.heads, self.dim_head)).transpose(1, 2)
+        key = k.unflatten(-1, (self.heads, self.dim_head)).transpose(1, 2)
+        value = v.unflatten(-1, (self.heads, self.dim_head)).transpose(1, 2)
+        out = torch.nn.functional.scaled_dot_product_attention(query, key, value, attn_mask=mask)
+        out = out.transpose(1, 2).flatten(2, 3)
 
         # Apply per-head gating if enabled
         if self.to_gate_logits is not None:
@@ -904,22 +889,6 @@ class TransformerConfig:
     ff_bias: bool = True
 
 
-@sequence_parallel_recipe(
-    split_dimensions_for_inputs={
-        "video_x": 1,
-        "audio_x": 1,
-        "video_timesteps": 1,
-        "audio_timesteps": 1,
-        "video_positional_embeddings": 2,
-        "audio_positional_embeddings": 2,
-        "video_cross_positional_embeddings": 2,
-        "audio_cross_positional_embeddings": 2,
-        "video_cross_scale_shift_timestep": 1,
-        "audio_cross_scale_shift_timestep": 1,
-    },
-    gather_dimensions_for_outputs={"video_x": 1, "audio_x": 1},
-    no_exchange_modules=("attn2", "audio_attn2"),
-)
 class BasicAVTransformerBlock(torch.nn.Module):
     def __init__(
         self,
@@ -1081,39 +1050,10 @@ class BasicAVTransformerBlock(torch.nn.Module):
         video: TransformerArgs | None,
         audio: TransformerArgs | None,
         perturbations: BatchedPerturbationConfig | None = None,
-        video_x: torch.Tensor | None = None,
-        video_timesteps: torch.Tensor | None = None,
-        video_positional_embeddings: torch.Tensor | None = None,
-        video_cross_positional_embeddings: torch.Tensor | None = None,
-        audio_x: torch.Tensor | None = None,
-        audio_timesteps: torch.Tensor | None = None,
-        audio_positional_embeddings: torch.Tensor | None = None,
-        audio_cross_positional_embeddings: torch.Tensor | None = None,
-        video_cross_scale_shift_timestep: torch.Tensor | None = None,
-        audio_cross_scale_shift_timestep: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Update the enabled video and audio streams using their prepared timestep and context data."""
         if video is None and audio is None:
             raise ValueError("At least one of video or audio must be provided")
-        if video is not None:
-            video = replace(
-                video,
-                x=video_x,
-                timesteps=video_timesteps,
-                positional_embeddings=video_positional_embeddings,
-                cross_positional_embeddings=video_cross_positional_embeddings,
-            )
-            if video_cross_scale_shift_timestep is not None:
-                video = replace(video, cross_scale_shift_timestep=video_cross_scale_shift_timestep)
-        if audio is not None:
-            audio = replace(
-                audio,
-                x=audio_x,
-                timesteps=audio_timesteps,
-                positional_embeddings=audio_positional_embeddings,
-                cross_positional_embeddings=audio_cross_positional_embeddings,
-            )
-            if audio_cross_scale_shift_timestep is not None:
-                audio = replace(audio, cross_scale_shift_timestep=audio_cross_scale_shift_timestep)
 
         batch_size = (video or audio).x.shape[0]
 
@@ -1394,8 +1334,11 @@ class LTXModel(torch.nn.Module):
         audio_ff_bias: bool = True,
         use_keyframes_abs_pos_embedding: bool = False,
         use_tokenwise_av_ca_scale_shift: bool = False,
+        grouped_affine_implementation: str = "eager",
     ):
         super().__init__()
+        if grouped_affine_implementation != "eager":
+            raise ValueError("The I2AV baseline supports only grouped_affine_implementation='eager'")
         self._enable_gradient_checkpointing = False
         self.use_middle_indices_grid = use_middle_indices_grid
         self.rope_type = rope_type
@@ -1700,38 +1643,13 @@ class LTXModel(torch.nn.Module):
     ) -> tuple[TransformerArgs, TransformerArgs]:
         """Process transformer blocks for LTXAV."""
 
-        # Process transformer blocks
+        if use_gradient_checkpointing_offload:
+            raise NotImplementedError("Activation offload is not part of the I2AV baseline")
         for block in self.transformer_blocks:
-            block_kwargs = {}
-            if video is not None:
-                block_kwargs.update(
-                    video_x=video.x,
-                    video_timesteps=video.timesteps,
-                    video_positional_embeddings=video.positional_embeddings,
-                    video_cross_positional_embeddings=video.cross_positional_embeddings,
-                    video_cross_scale_shift_timestep=video.cross_scale_shift_timestep
-                    if self.use_tokenwise_av_ca_scale_shift
-                    else None,
-                )
-            if audio is not None:
-                block_kwargs.update(
-                    audio_x=audio.x,
-                    audio_timesteps=audio.timesteps,
-                    audio_positional_embeddings=audio.positional_embeddings,
-                    audio_cross_positional_embeddings=audio.cross_positional_embeddings,
-                    audio_cross_scale_shift_timestep=audio.cross_scale_shift_timestep
-                    if self.use_tokenwise_av_ca_scale_shift
-                    else None,
-                )
-            vx, ax = gradient_checkpoint_forward(
-                block,
-                use_gradient_checkpointing,
-                use_gradient_checkpointing_offload,
-                video=video,
-                audio=audio,
-                perturbations=perturbations,
-                **block_kwargs,
-            )
+            if use_gradient_checkpointing or self._enable_gradient_checkpointing:
+                vx, ax = checkpoint(block, video, audio, perturbations, use_reentrant=False)
+            else:
+                vx, ax = block(video, audio, perturbations)
             if video is not None:
                 video = replace(video, x=vx)
             if audio is not None:
@@ -1811,19 +1729,21 @@ class LTXModel(torch.nn.Module):
 
     def forward(
         self,
-        video_latents,
-        video_positions,
-        video_context,
-        video_timesteps,
-        audio_latents,
-        audio_positions,
-        audio_context,
-        audio_timesteps,
-        sigma,
-        use_gradient_checkpointing=False,
-        use_gradient_checkpointing_offload=False,
-        video_keyframes_mask=None,
-    ):
+        video_latents: torch.Tensor | None,
+        video_positions: torch.Tensor | None,
+        video_context: torch.Tensor | None,
+        video_timesteps: torch.Tensor | None,
+        audio_latents: torch.Tensor | None,
+        audio_positions: torch.Tensor | None,
+        audio_context: torch.Tensor | None,
+        audio_timesteps: torch.Tensor | None,
+        sigma: torch.Tensor,
+        use_gradient_checkpointing: bool = False,
+        use_gradient_checkpointing_offload: bool = False,
+        video_keyframes_mask: torch.Tensor | None = None,
+        context_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Return token-wise velocity predictions for the enabled modalities."""
         cross_pe_max_pos = None
         if self.model_type.is_video_enabled() and self.model_type.is_audio_enabled():
             cross_pe_max_pos = max(self.positional_embedding_max_pos[0], self.audio_positional_embedding_max_pos[0])
@@ -1836,12 +1756,13 @@ class LTXModel(torch.nn.Module):
                 video_positions,
                 video_context,
                 keyframes_mask=video_keyframes_mask,
+                context_mask=context_mask,
             )
             if video_latents is not None
             else None
         )
         audio = (
-            Modality(audio_latents, sigma, audio_timesteps, audio_positions, audio_context)
+            Modality(audio_latents, sigma, audio_timesteps, audio_positions, audio_context, context_mask=context_mask)
             if audio_latents is not None
             else None
         )
