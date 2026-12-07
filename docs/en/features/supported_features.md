@@ -12,7 +12,7 @@ This table summarizes the training features supported by FSDPTurbo, grouped by f
   </thead>
   <tbody>
     <tr>
-      <td rowspan="5">Parallel Features</td>
+      <td rowspan="4">Parallel Features</td>
       <td><a href="./fully_shard_parallel.md">Fully Sharded Data Parallel (FSDP2)</a></td>
       <td>Based on PyTorch FSDP2, fully shards parameters/gradients/optimizer states, supports mixed precision and prefetch</td>
     </tr>
@@ -27,10 +27,6 @@ This table summarizes the training features supported by FSDPTurbo, grouped by f
     <tr>
       <td><a href="./context_parallel.md">Context parallelism</a></td>
       <td>Ulysses context parallelism, supports long-sequence training</td>
-    </tr>
-    <tr>
-      <td><a href="./vocab_parallel.md">Vocabulary parallelism</a></td>
-      <td>Splits the embedding table of extremely large vocabularies along the vocabulary dimension (VP/V-FSDP), with All-to-All lookup, resident on device and trainable</td>
     </tr>
     <tr>
       <td rowspan="7">Memory Optimization Features</td>
@@ -71,11 +67,7 @@ This table summarizes the training features supported by FSDPTurbo, grouped by f
       <td>Low-precision FSDP2 communication</td>
     </tr>
     <tr>
-      <td rowspan="2">Others</td>
-      <td><a href="./memory_snapshot.md">Memory snapshot</a></td>
-      <td>Collects the allocator history and snapshots for memory analysis, enabled via YAML configuration, supports automatic dumping on OOM</td>
-    </tr>
-    <tr>
+      <td rowspan="1">Others</td>
       <td><a href="./environment_variable.md">Environment variables</a></td>
       <td>Environment variables for cluster configuration and NPU performance tuning</td>
     </tr>

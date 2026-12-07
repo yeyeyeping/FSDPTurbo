@@ -113,8 +113,31 @@ distributed:
 ```
 
 要求`data.max_seq_length`能被`2 * kv_allgather_parallel_size * ulysses_parallel_size`
-整除（当前为524288 / 128 = 4096）。也可以与Ulysses组合（`ulysses_parallel_size > 1`），
-参见[`docs/zh/features/context_parallel.md`](../../docs/zh/features/context_parallel.md)。
+整除（当前为524288 / 128 = 4096）。
+
+GLM-5.2的KV-AllGather也可与Ulysses组合，三种模式（仅Ulysses / 仅KV-AllGather / 组合）
+共用一套配置，平衡嵌套切分机制与组合约束见
+[`docs/zh/features/context_parallel.md`](../../docs/zh/features/context_parallel.md)的
+"Ulysses × KV-AllGather组合"一节。组合模式示例（8机64卡、512k、CP=32）：
+
+```yaml
+distributed:
+  fully_shard_parallel_size: 64
+  kv_allgather_parallel_size: 16
+  ulysses_parallel_size: 2
+  expert_parallel_size: 32
+  cp_plan:
+    kv_allgather_native: true
+    ulysses_function_patches: []
+    kv_allgather_function_patches: []
+```
+
+参考配置：[`config.yaml`](./config.yaml)（纯KV-AllGather）；组合模式同时设置
+`kv_allgather_parallel_size > 1`与`ulysses_parallel_size > 1`即可。
+
+若开启`indexer_loss_coeff > 0`，建议`U ∈ {1, 2}`：此时`H/U`为64或32，
+fused indexer KL loss kernel支持；`U=4`时`H/U=16`会退回eager fallback，长序列
+显存开销较大。
 
 ### 专家并行
 

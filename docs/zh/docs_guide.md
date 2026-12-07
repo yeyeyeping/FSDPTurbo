@@ -92,7 +92,6 @@ docs/zh/
 | 内存与计算优化 | [分块损失计算](./features/chunk_loss.md) | 损失分块计算降低显存峰值 |
 | 内存与计算优化 | [激活值交换](./features/swap_activation.md) | 激活值与NPU内存交换 |
 | 内存与计算优化 | [优化器状态交换](./features/swap_optimizer.md) | 优化器状态与Host内存交换 |
-| 内存与计算优化 | [远端内存池（Memfabric）卸载](./features/memfabric_remote_pool.md) | 激活值/优化器状态卸载到远端DRAM内存池 |
 | 其他 | [量化训练](./features/quantization.md) | 量化训练特性 |
 | 其他 | [断点续训](./features/checkpoint_resume.md) | checkpoint保存与恢复训练 |
 | 其他 | [环境变量说明](./features/environment_variable.md) | 集群与性能调优环境变量 |
