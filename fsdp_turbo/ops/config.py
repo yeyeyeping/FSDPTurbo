@@ -55,5 +55,6 @@ class OpsConfig:
     sparse_lightning_indexer: Backend | None = None
     sparse_lightning_indexer_kl_loss_grad: Backend | None = None
     sqrtsoftplus_router: Backend | None = None
+    text_gated_residual: Backend | None = None
     vision_flash_attention: Backend | None = None
     config: OpsPolicyConfig = field(default_factory=OpsPolicyConfig)
