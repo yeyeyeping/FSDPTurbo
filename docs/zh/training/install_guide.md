@@ -50,7 +50,7 @@
 1. 获取镜像
 
    最新镜像均配套[FSDPTurbo的26.2.0分支](https://gitcode.com/Ascend/FSDPTurbo/tree/26.2.0)，请按需[获取镜像](https://www.hiascend.com/developer/ascendhub/detail/e2284cdcb23647538a9ec51b8c9988c7)。
-   
+
    <!-- npu="950" id1 -->
    - <term>Ascend 950PR&950DT系列产品</term>：v26.2.0-cann9.2.0-torch_npu2.10.0.post7-950-ubuntu22.04-py3.12
 
@@ -66,7 +66,7 @@
 
    - <term>Atlas A2训练系列产品</term>：v26.2.0-cann9.2.0-torch_npu2.10.0.post7-910b-openeuler24.03-py3.12
    <!-- end id3 -->
-   
+
    请根据机器型号选择对应的镜像标签，并将以下命令中的占位符替换为正式发布的镜像仓库地址和标签：
 
    ```shell
@@ -193,7 +193,21 @@
    >
    > Triton-Ascend 3.2.0及以下版本，Triton-Ascend和Triton不能同时存在。需先卸载社区Triton，再安装Triton-Ascend。
 
-5. 安装FSDPTurbo
+5. 安装torchao-ascend
+
+   若需使用量化训练（MXFP8/W8A16/W4A16/W4A8），安装torchao及torchao-ascend日包：
+
+   ```shell
+   pip3 install torchao==0.18.0
+   pip3 install --no-deps https://ascend.devcloud.huaweicloud.com/pypi/nightly/torchao-ascend/torchao_ascend-0.18.0.dev20261129160855-py3-none-any.whl
+   ```
+
+   > [!NOTE]
+   >
+   > - 最新日包版本号可在[nightly索引](https://ascend.devcloud.huaweicloud.com/pypi/nightly/torchao-ascend/)查询，替换后需自行验证兼容性。
+   > - 日包元数据声明`torch>=2.11.0`，实际依赖的PyTorch/TorchNPU接口在PyTorch 2.10均已提供，故使用`--no-deps`安装以保持已安装的PyTorch版本不变。
+
+6. 安装FSDPTurbo
 
    ```shell
    git clone https://gitcode.com/Ascend/FSDPTurbo.git
@@ -212,7 +226,7 @@
 
    > [!NOTE]
    >
-   > - `[npu]`可选依赖包含torch_npu。若已按步骤3安装配套版本的TorchNPU，pip将跳过已满足的依赖，不会重复安装或变更版本。
+   > - `[npu]`可选依赖包含torch_npu和torchao-ascend。若已按步骤3安装配套版本的TorchNPU、按步骤5安装torchao-ascend日包，pip将跳过已满足的依赖，不会重复安装或变更版本。
    > - torchvision为自动安装的基础依赖，仅多模态（图文）训练需要：纯文本训练不使用，安装后如无需要可执行`pip uninstall torchvision`移除。
    > - 若环境中已安装PyTorch，安装torchvision时需选择与该PyTorch配套的版本（如`torch==2.10.0`对应`torchvision==0.25.0`），否则pip可能因依赖解析变更已安装的PyTorch版本。
 
