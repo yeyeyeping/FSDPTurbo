@@ -180,7 +180,7 @@ def test_upstream_indexer_paths_keep_stock_rope_and_auxiliary_gradients(mode):
     )
     config._attn_implementation = "eager"
     config.indexer_loss_coeff = 0.2 if mode != "fused_indexer" else 0.0
-    config.use_fused_lightning_indexer = mode != "indexer_loss"
+    config.ops = {"lightning_indexer_v2": "ascendc" if mode != "indexer_loss" else "eager"}
     attention = modeling.DeepseekV4Attention(config, 0).train()
     with torch.no_grad():
         for name, parameter in attention.named_parameters():
@@ -245,7 +245,7 @@ def test_fused_indexer_loss_keeps_context_and_operator_arguments():
     module = SimpleNamespace(
         config=SimpleNamespace(
             use_sparse_flash_attn=True,
-            use_fused_lightning_indexer=True,
+            ops={"lightning_indexer_v2": "ascendc"},
             indexer_loss_coeff=0.2,
             o_groups=1,
         ),

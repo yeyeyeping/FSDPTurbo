@@ -181,7 +181,7 @@ def test_mhc_post_tilekernels_forward_and_all_gradients(
 def test_mhc_post_tilekernels_rejects_non_950_device(tilekernels_adapter, monkeypatch):
     adapter, kernels = tilekernels_adapter
     monkeypatch.setattr(torch.accelerator, "get_device_name", lambda device: "Ascend910B")
-    with pytest.raises(ValueError, match="requires Ascend 950"):
+    with pytest.raises(ModuleNotFoundError, match="requires Ascend 950"):
         adapter.mhc_post(*_make_inputs())
     kernels.mhc_post_fwd.assert_not_called()
 

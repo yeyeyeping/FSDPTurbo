@@ -52,7 +52,6 @@ NUM_HIDDEN_LAYERS = int(os.environ.get('NUM_HIDDEN_LAYERS', '4'))
 # INDEXER_IMPL=triton to exercise the production sparse path on NPU.
 DSA_IMPL = os.environ.get('DSA_IMPL', 'dense')
 INDEXER_IMPL = os.environ.get('INDEXER_IMPL', 'eager')
-USE_FUSED_LIGHTNING_INDEXER = os.environ.get('USE_FUSED_LIGHTNING_INDEXER', '0').lower() in ('1', 'true', 'yes', 'on')
 
 # Parallel configuration. The GLM-5.3-Flash example uses a 16-way EP/FSDP
 # layout; the ST mirrors it on 8 NPUs.
@@ -112,7 +111,6 @@ def get_model_processor(config):
     # DSA implementation knobs (default: dense + eager, the ST baseline).
     text_config.dsa_implementation = DSA_IMPL
     text_config.indexer_implementation = INDEXER_IMPL
-    text_config.use_fused_lightning_indexer = USE_FUSED_LIGHTNING_INDEXER
     if KCP_SIZE > 1 and DSA_IMPL != 'sfa':
         raise ValueError('KCP_SIZE > 1 requires DSA_IMPL=sfa: the MLA layers gather only the compressed latent.')
     if KCP_SIZE > 1 or ULYSSES_SIZE > 1:

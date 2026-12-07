@@ -26,7 +26,6 @@ import torch.nn.functional as F  # noqa: F401 - retained for legacy imports
 from torch import nn
 
 from fsdp_turbo.ops.hf32_linear import hf32_linear as hf32_linear
-from fsdp_turbo.ops.lightning_indexer import fused_lightning_indexer as fused_lightning_indexer
 from fsdp_turbo.ops.rms_norm import rms_norm as rms_norm
 from fsdp_turbo.ops.rope import rope as rope
 from fsdp_turbo.ops.registry import set_ops_backend_config
@@ -52,8 +51,6 @@ from .engram.host_offload_engram import (
 from .image_processor import IMAGE, IMAGE_END, IMAGE_NEW_LINE, IMAGE_START
 from .indexer import (
     Indexer as Indexer,
-    _compute_index_score as _compute_index_score,
-    select_candidate_blocks as select_candidate_blocks,
 )
 from .layers import (
     Block as Block,
@@ -102,6 +99,17 @@ class Transformer(nn.Module):
             raise ValueError("DeepSeek-V4.1 training requires dtype='bf16' and expert_dtype=None.")
         super().__init__()
         ops = dict(args.ops)
+        if not any(
+            name in ops
+            for name in (
+                "lightning_indexer_v2",
+                "sparse_lightning_indexer",
+                "quant_lightning_indexer_v2",
+                "quant_sparse_lightning_indexer",
+            )
+        ):
+            ops.setdefault("lightning_indexer_v2", "eager")
+            ops.setdefault("sparse_lightning_indexer", "eager")
         set_ops_backend_config(ops)
         self.max_seq_len = args.max_seq_len
         self.temperature = args.temperature

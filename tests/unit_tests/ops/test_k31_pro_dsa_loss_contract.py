@@ -51,9 +51,7 @@ def test_indexer_kl_gate_and_stale_loss_reset(monkeypatch, device, device_name, 
         ),
         name + ".moe": SimpleNamespace(FSDPTurboKimiSparseMoeBlock=nn.Module),
         "fsdp_turbo.ops.flash_attn": SimpleNamespace(flash_attention_forward=Mock()),
-        "fsdp_turbo.ops.lightning_indexer": SimpleNamespace(
-            lightning_indexer_topk=Mock(), lightning_indexer_kl_loss=Mock()
-        ),
+        "fsdp_turbo.ops.lightning_indexer": SimpleNamespace(lightning_indexer=Mock(), lightning_indexer_kl_loss=Mock()),
         "fsdp_turbo.ops.sparse_flash_attention": SimpleNamespace(sparse_flash_attention=Mock()),
     }
     for dependency, module in dependencies.items():

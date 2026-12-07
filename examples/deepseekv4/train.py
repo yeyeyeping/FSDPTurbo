@@ -35,6 +35,8 @@ import os
 from copy import copy
 from dataclasses import replace
 
+from dataclasses import asdict
+
 import torch
 
 from fsdp_turbo.fsdp_turbo_config import load_config_from_yaml
@@ -93,9 +95,8 @@ class DeepseekV4Trainer(BaseTrainer):
                 index_topk=getattr(model_config, "index_topk", 512),
                 num_nextn_predict_layers=getattr(model_config, "num_nextn_predict_layers", 1),
                 mtp_loss_scaling_factor=getattr(model_config, "mtp_loss_scaling_factor", 0.1),
-                use_fused_lightning_indexer=model_config.use_fused_lightning_indexer,
                 indexer_loss_coeff=model_config.indexer_loss_coeff,
-                ops=self.config.ops,
+                ops={name: value for name, value in asdict(self.config.ops).items() if value is not None},
             )
         return self._cached_model_args
 
@@ -103,7 +104,7 @@ class DeepseekV4Trainer(BaseTrainer):
         """Backpropagate LM and attached auxiliary objectives; report them separately."""
         model_args = self._model_args()
         if not (
-            model_args.use_fused_lightning_indexer
+            model_args.ops.get("lightning_indexer_v2", "eager") == "ascendc"
             or model_args.indexer_loss_coeff
             or model_args.num_nextn_predict_layers
         ):

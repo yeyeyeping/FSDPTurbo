@@ -80,7 +80,7 @@ def _tnd_backbone():
 
 class DeepseekV41TndPackingTests(unittest.TestCase):
     def setUp(self):
-        config = dict(registry._OPS_BACKEND_CONFIG)
+        config = registry._OPS_BACKEND_CONFIG or {}
         self.addCleanup(registry.set_ops_backend_config, config)
         registry.set_ops_backend_config({"compressor": "eager"})
 
@@ -91,7 +91,7 @@ class DeepseekV41TndPackingTests(unittest.TestCase):
             ops={"sparse_flash_mla": "ascendc"},
             compress_ratios=(2,),
             n_layers=1,
-            use_fused_lightning_indexer=False,
+            native_indexer=False,
         )
         adapter = DeepseekV41ForCausalLMAdapter(backbone, model_args)
         input_ids = torch.tensor([[1, 2, 3, 4]])
@@ -120,7 +120,7 @@ class DeepseekV41TndPackingTests(unittest.TestCase):
             ops={"sparse_flash_mla": "ascendc", "compressor": "ascendc"},
             compress_ratios=(2,),
             n_layers=1,
-            use_fused_lightning_indexer=False,
+            native_indexer=False,
         )
         adapter = DeepseekV41ForCausalLMAdapter(_tnd_backbone(), model_args)
         input_ids = torch.tensor([[1, 2, 3, 4]])

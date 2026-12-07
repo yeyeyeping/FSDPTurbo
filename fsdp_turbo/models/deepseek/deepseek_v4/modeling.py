@@ -341,7 +341,10 @@ class DeepseekV4Indexer(HFDeepseekV4Indexer):
         return_indexer_inputs: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
         """Keep native inference; expose differentiable selected scores for training."""
-        fused = getattr(self.config, "use_fused_lightning_indexer", False) and hidden_states.device.type == "npu"
+        fused = (
+            getattr(self.config, "ops", {}).get("lightning_indexer_v2", "eager") == "ascendc"
+            and hidden_states.device.type == "npu"
+        )
         if not fused and not return_scores and not return_indexer_inputs:
             return super().forward(hidden_states, q_residual, position_ids, past_key_values, layer_idx)
         if past_key_values is not None:
@@ -602,7 +605,7 @@ class DeepseekV4Attention(HFDeepseekV4Attention):
             and self.layer_type == "compressed_sparse_attention"
             and bool(getattr(self.config, "indexer_loss_coeff", 0.0))
         )
-        fused_indexer = getattr(self.config, "use_fused_lightning_indexer", False)
+        fused_indexer = getattr(self.config, "ops", {}).get("lightning_indexer_v2", "eager") == "ascendc"
         sparse_attention = hidden_states.device.type == "npu" and getattr(self.config, "use_sparse_flash_attn", False)
         if cu_seqlens is None and not sparse_attention and not needs_loss and not fused_indexer:
             return super().forward(
@@ -1223,7 +1226,7 @@ class DeepseekV4ForCausalLM(HFDeepseekV4ForCausalLM):
         if (
             not self.mtp.layers
             and not getattr(self.config, "indexer_loss_coeff", 0.0)
-            and not getattr(self.config, "use_fused_lightning_indexer", False)
+            and getattr(self.config, "ops", {}).get("lightning_indexer_v2", "eager") != "ascendc"
         ):
             return super().forward(
                 input_ids=input_ids,
@@ -1239,7 +1242,7 @@ class DeepseekV4ForCausalLM(HFDeepseekV4ForCausalLM):
             )
         fused_loss_context = None
         fused_loss_enabled = (
-            getattr(self.config, "use_fused_lightning_indexer", False)
+            getattr(self.config, "ops", {}).get("lightning_indexer_v2", "eager") == "ascendc"
             and getattr(self.config, "use_sparse_flash_attn", False)
             and getattr(self.config, "indexer_loss_coeff", 0.0)
         )

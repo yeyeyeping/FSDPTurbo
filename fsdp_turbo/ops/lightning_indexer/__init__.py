@@ -15,15 +15,13 @@
 """Unified Lightning Indexer interfaces, preserving legacy imports."""
 
 from .lightning_indexer import (
-    fused_lightning_indexer,
-    lightning_indexer_topk,
+    lightning_indexer,
     lightning_indexer_kl_loss,
     lightning_indexer_score,
 )
 
 __all__ = [
-    'fused_lightning_indexer',
-    'lightning_indexer_topk',
+    'lightning_indexer',
     'lightning_indexer_kl_loss',
     'lightning_indexer_score',
 ]

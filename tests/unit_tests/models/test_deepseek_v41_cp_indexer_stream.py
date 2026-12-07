@@ -1,13 +1,14 @@
 """The fused CP indexer must match full-sequence selection."""
 
 from types import SimpleNamespace
+from functools import partial
 
 import pytest
 import torch
 
 from fsdp_turbo.models.deepseek.deepseek_v41 import context_parallel as cp
-from fsdp_turbo.models.deepseek.deepseek_v41.indexer import canonical_index_order
-from fsdp_turbo.ops.registry import get_op
+from fsdp_turbo.models.deepseek.deepseek_v41.indexer import Indexer, canonical_index_order
+from fsdp_turbo.ops import registry
 from fsdp_turbo.utils.env import env_flag
 
 
@@ -19,14 +20,13 @@ from fsdp_turbo.utils.env import env_flag
     ],
 )
 @torch.no_grad()
-def test_fused_cp_indexer_matches_full_sequence_and_reuses_candidates(device_type, monkeypatch):
+def test_cp_indexer_matches_full_sequence_and_reuses_candidates(device_type):
     """Compare both CP shards with a single full fused call, through source and consumer layers."""
     if device_type == "npu":
-        from fsdp_turbo.ops.npu.lightning_indexer import _get_npu_device_name, _select_lightning_indexer_backend
-
         device = torch.accelerator.current_accelerator()
         assert device is not None and device.type == "npu"
-        if _select_lightning_indexer_backend(_get_npu_device_name(torch.empty(0, device=device))) != "quant":
+        name = torch.accelerator.get_device_name(device.index).upper()
+        if "ASCEND950" not in name and "ASCEND910_95" not in name:
             pytest.skip("this CP path targets the Ascend950 quant backend")
         batch, total, heads, dim, topk, block_size, blocks = 2, 2048, 32, 128, 512, 8, 2048
         dtype = torch.bfloat16
@@ -44,7 +44,8 @@ def test_fused_cp_indexer_matches_full_sequence_and_reuses_candidates(device_typ
     mask[0, -3:] = False  # nonzero compression remainder on the last shard
     mask[1, length:] = False  # second sample has no valid Q on that shard
     indexer = SimpleNamespace(
-        use_fused_lightning_indexer=True,
+        quantized_indexer=device_type == "npu",
+        native_indexer=device_type == "npu",
         owns_k=False,
         wq_b=torch.nn.Identity(),
         weights_proj=torch.nn.Identity(),
@@ -59,28 +60,20 @@ def test_fused_cp_indexer_matches_full_sequence_and_reuses_candidates(device_typ
         candidate_topk_blocks=blocks,
         lightning_indexer_page_size=128,
     )
-    op = get_op("fused_lightning_indexer", device.type)
-    if device_type == "cpu":
-        monkeypatch.setattr(cp, "fused_lightning_indexer", op)
-    else:
-        assert op.__module__ == "fsdp_turbo.ops.npu.lightning_indexer"
+    registry.set_ops_backend_config({})
+    indexer.select = partial(Indexer.select, indexer)
     full_candidates = (None, None)
     shard_candidates = [None, None]
     for source, consumer in ((False, False), (True, False), (False, True), (False, True)):
         indexer.is_candidate_source, indexer.uses_candidates = source, consumer
-        expected, ids, lengths = op(
+        expected, ids, lengths = indexer.select(
             query,
             key,
             weights,
-            topk=topk,
-            compress_ratio=ratio,
             index_offset=total,
+            query_start=0,
             attention_mask=mask,
-            page_size=128,
-            candidate_topk_blocks=blocks if source else -1,
-            candidate_block_size=block_size if source or consumer else -1,
-            candidate_block_indices=full_candidates[0],
-            candidate_block_length=full_candidates[1],
+            candidates=full_candidates if consumer else None,
         )
         if source:
             full_candidates = (ids, lengths)
@@ -107,14 +100,22 @@ def test_fused_cp_indexer_matches_full_sequence_and_reuses_candidates(device_typ
                 assert isinstance(next_candidates, tuple)
                 _, shard_lengths = next_candidates
                 got_lengths = shard_lengths.reshape(batch, length)
-                want_lengths = lengths.reshape(batch, total)[:, rows].masked_fill(~mask[:, rows], 0)
+                want_lengths = lengths.reshape(batch, total)[:, rows]
+                if indexer.quantized_indexer:
+                    want_lengths = want_lengths.masked_fill(~mask[:, rows], 0)
                 torch.testing.assert_close(got_lengths, want_lengths)
             if consumer:
                 assert next_candidates is not None
             slices.append(actual)
         actual = torch.cat(slices, dim=1)
-        expected = canonical_index_order(expected.masked_fill(~mask.unsqueeze(-1), -1))
+        if indexer.quantized_indexer:
+            expected = expected.masked_fill(~mask.unsqueeze(-1), -1)
+        expected = canonical_index_order(expected)
         torch.testing.assert_close(canonical_index_order(actual), expected)
         visible = (torch.arange(1, total + 1, device=device) // ratio).view(1, -1, 1)
         assert ((actual == -1) | ((actual >= total) & (actual < total + visible))).all()
         weights = -weights
+    if device_type == "npu":
+        for operation in ("quant_lightning_indexer_v2", "quant_sparse_lightning_indexer"):
+            implementation = registry._CALLABLE_CACHE[operation]["npu"]
+            assert implementation.__module__ == f"fsdp_turbo.ops.{operation}.{operation}_ascendc"

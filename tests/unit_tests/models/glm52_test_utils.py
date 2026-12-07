@@ -44,7 +44,6 @@ def build_config(**overrides):
         setattr(config, key, value)
     # The fused interface is required; on CPU it dispatches to the torch
     # implementation of the same operator.
-    config.use_fused_lightning_indexer = True
     # The example sets this before building; without it create_causal_mask
     # early-exits and returns None.
     config._attn_implementation = "eager"

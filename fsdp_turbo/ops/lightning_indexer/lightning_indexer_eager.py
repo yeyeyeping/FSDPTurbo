@@ -26,8 +26,8 @@ def _selected_mask(indices: torch.Tensor, key_length: int) -> torch.Tensor:
     return selected[..., :key_length]
 
 
-@register_op("lightning_indexer_topk", "eager")
-def lightning_indexer_topk_eager(
+@register_op("lightning_indexer", "eager")
+def lightning_indexer_eager(
     query: torch.Tensor,
     key: torch.Tensor,
     weights: torch.Tensor,
@@ -45,7 +45,7 @@ def lightning_indexer_topk_eager(
         boundaries = cu_seqlens.tolist()
         return torch.cat(
             [
-                lightning_indexer_topk_eager(
+                lightning_indexer_eager(
                     query[start:end].unsqueeze(0), key[start:end].unsqueeze(0), weights[start:end].unsqueeze(0), topk
                 ).squeeze(0)
                 for start, end in zip(boundaries[:-1], boundaries[1:])

@@ -266,7 +266,7 @@ packed-TND的关键约束与行为：
 5. 图文（image批次）在packed-TND下由`TNDVisionTransformer`按本rank的切点取图像的本地交集写入，图像跨度可以跨rank；`images`与`token_types`必须成对出现。
 6. 支持按Block开启`memory.recompute`：设置`flatten_inputs: true`、`early_stop: false`，并匹配`model.layers.{*}`或具体层。跨层KV与索引状态作为显式输入输出传递，每层复制文档状态容器并保留张量的梯度连接，避免重放读到后续源层覆盖的状态；反向默认重新计算indexer，可通过下文的模型开关复用索引结果。
 7. 支持`memory.chunk_loss`：先对完整labels移位并屏蔽文档边界，按runtime切点取本地目标，通过`local_shift_labels`传给`cp_chunk_lm_loss`，并通过`num_items_in_batch`传入全局有效目标数；与BSND共用输出头分块计算、CP归约和梯度补偿。支持不等长shard及全忽略标签。上游数据处理须将padding标签设为`-100`，runtime保留完整labels。
-8. TND融合indexer分块要求`use_fused_lightning_indexer: true`、`enable_long_sequence_chunking: true`且`index_query_tile > 0`，使用QLI/QSLI后端，query块按压缩比对齐。`index_query_tile`默认256，设为0或关闭总开关时整段调用；BSND融合indexer和非融合indexer不使用此参数。
+8. TND量化indexer分块要求在顶层`ops`中成对配置`quant_lightning_indexer_v2`与`quant_sparse_lightning_indexer`，同时设置`enable_long_sequence_chunking: true`且`index_query_tile > 0`，query块按压缩比对齐。`index_query_tile`默认256，设为0或关闭总开关时整段调用；TND非量化原生indexer和非量化eager均使用整段调用，不受`index_query_tile`控制。
 9. `attention_query_tile`按文档段分块重算Q投影、稀疏注意力和输出投影，query块按压缩比对齐。`halo_prefix`仅保留本地raw KV及滑窗所需halo，压缩KV保留所需文档前缀；`full_prefix`保留完整流交换。
 10. 融合压缩算子（`ops.compressor: ascendc`）可在多文档packed-TND下开启：`Compressor`逐文档调用算子，压缩分组与池化不跨文档边界。
 

@@ -17,18 +17,15 @@
 import torch
 import torch.nn.functional as F
 
-from fsdp_turbo.ops.lightning_indexer import fused_lightning_indexer
+from fsdp_turbo.ops.lightning_indexer_v2 import lightning_indexer_v2
+from fsdp_turbo.ops.quant_lightning_indexer_v2 import quant_lightning_indexer_v2
+from fsdp_turbo.ops.sparse_lightning_indexer import sparse_lightning_indexer
+from fsdp_turbo.ops.quant_sparse_lightning_indexer import quant_sparse_lightning_indexer
 
 from .layers import ColumnParallelLinear, Linear, RMSNorm, apply_rotary_emb
-from .model_args import ModelArgs
+from .model_args import ModelArgs, _native_indexer, _quantized_indexer
 from .runtime import shared_attn
 from .utils import _packed_sequence_lengths, _sequence_slices
-
-
-def _compute_index_score(query: torch.Tensor, index_key: torch.Tensor, head_weights: torch.Tensor) -> torch.Tensor:
-    """Compute index scores in FP32 so top-k decisions are numerically stable."""
-    score_per_head = torch.einsum("bshd,btd->bsht", query.float(), index_key.float())
-    return (score_per_head.relu_() * head_weights.float().unsqueeze(-1)).sum(dim=2)
 
 
 class Indexer(torch.nn.Module):
@@ -36,7 +33,7 @@ class Indexer(torch.nn.Module):
 
     A small side attention: fp4 query heads against one shared key per compressed position, scores
     rectified then combined by `weights_proj`. With a candidate source this is the second of two
-    levels; `select_candidate_blocks` is the first.
+    levels; candidate block selection is the first.
     """
 
     def __init__(self, args: ModelArgs, layer_id: int) -> None:
@@ -50,7 +47,8 @@ class Indexer(torch.nn.Module):
         self.uses_candidates = 0 <= args.candidate_source_layer < layer_id
         self.candidate_topk_blocks = args.candidate_topk_blocks
         self.candidate_block_size = args.candidate_block_size
-        self.use_fused_lightning_indexer = args.use_fused_lightning_indexer
+        self.quantized_indexer = _quantized_indexer(args.ops)
+        self.native_indexer = _native_indexer(args.ops)
         self.indexer_loss_coeff = args.indexer_loss_coeff
         self.lightning_indexer_page_size = args.lightning_indexer_page_size
         self.dim = args.dim
@@ -61,19 +59,19 @@ class Indexer(torch.nn.Module):
         self.index_topk = args.index_topk
         self.q_lora_rank = args.q_lora_rank
         self.softmax_scale = self.index_head_dim**-0.5
-        if self.use_fused_lightning_indexer:
+        if self.quantized_indexer:
             if (self.n_heads, self.index_head_dim) != (32, 128):
-                raise ValueError("Fused DS41 indexers require index_n_heads=32 and index_head_dim=128")
+                raise ValueError("QLI/QSLI require index_n_heads=32 and index_head_dim=128")
             if not 1 <= self.index_topk <= 8192:
-                raise ValueError("Fused DS41 indexers require index_topk in [1,8192]")
+                raise ValueError("QLI/QSLI require index_topk in [1,8192]")
             if not 1 <= self.compress_ratio <= 128:
-                raise ValueError("Fused DS41 indexers require index-source compress ratios in [1,128]")
+                raise ValueError("QLI/QSLI require index-source compress ratios in [1,128]")
             if (self.is_candidate_source or self.uses_candidates) and (
                 self.candidate_topk_blocks,
                 self.candidate_block_size,
             ) != (2048, 8):
                 raise ValueError(
-                    "Fused DS41 candidate generation requires candidate_topk_blocks=2048 and candidate_block_size=8"
+                    "QLI/QSLI candidate generation requires candidate_topk_blocks=2048 and candidate_block_size=8"
                 )
         self.wq_b = ColumnParallelLinear(self.q_lora_rank, self.n_heads * self.index_head_dim)
         self.weights_proj = ColumnParallelLinear(self.dim, self.n_heads, dtype=torch.bfloat16)
@@ -81,6 +79,64 @@ class Indexer(torch.nn.Module):
         if self.owns_k:
             self.wk = Linear(args.head_dim, self.index_head_dim, dtype=torch.bfloat16)
             self.k_norm = RMSNorm(self.index_head_dim, args.norm_eps)
+
+    def select(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        weights: torch.Tensor,
+        *,
+        index_offset: int,
+        query_start: int | None = None,
+        reference_decode: bool = False,
+        reference_segment: bool = False,
+        attention_mask: torch.Tensor | None = None,
+        candidates: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        """Call the configured CSA group.
+
+        reference_segment preserves eager segment TopK ties and causal filtering.
+        """
+        kwargs = dict(
+            topk=self.index_topk,
+            compress_ratio=self.compress_ratio,
+            index_offset=index_offset,
+            query_start=query_start,
+            attention_mask=attention_mask,
+        )
+        quantized = self.quantized_indexer
+        if quantized:
+            kwargs["page_size"] = self.lightning_indexer_page_size
+        if not quantized:
+            kwargs["reference_decode"] = reference_decode
+            kwargs["reference_segment"] = reference_segment
+        if self.uses_candidates:
+            if candidates is None or any(value is None for value in candidates):
+                raise RuntimeError("Sparse indexer candidates were not published by the source layer")
+            rows = query.shape[0] * query.shape[1]
+            operation = quant_sparse_lightning_indexer if quantized else sparse_lightning_indexer
+            indices = operation(
+                query,
+                key,
+                weights,
+                **kwargs,
+                candidate_block_indices=candidates[0].reshape(rows, 1, candidates[0].shape[-1]),
+                candidate_block_length=candidates[1].reshape(rows, 1),
+                candidate_block_size=self.candidate_block_size,
+            )
+            return indices, None, None
+        operation = quant_lightning_indexer_v2 if quantized else lightning_indexer_v2
+        if not quantized:
+            kwargs.update(score_dtype=None, sort_by_position=True)
+        result = operation(
+            query,
+            key,
+            weights,
+            **kwargs,
+            candidate_topk_blocks=self.candidate_topk_blocks if self.is_candidate_source else -1,
+            candidate_block_size=self.candidate_block_size if self.is_candidate_source else -1,
+        )
+        return (result, None, None) if isinstance(result, torch.Tensor) else result
 
     def forward(
         self,
@@ -102,6 +158,10 @@ class Indexer(torch.nn.Module):
         assert self.freqs_cis is not None
         bsz, seqlen, _ = x.size()
         ratio, end_pos = self.compress_ratio, start_pos + seqlen
+        if self.native_indexer and start_pos != 0:
+            raise NotImplementedError(
+                "Native DS41 lightning indexers are currently integrated for full-sequence prefill/training only"
+            )
 
         packed_lengths = _packed_sequence_lengths(seqlen, cu_seqlens) if start_pos == 0 else None
         if packed_lengths is not None:
@@ -123,14 +183,16 @@ class Indexer(torch.nn.Module):
                     if shared_attn.packed_candidates is None:
                         raise RuntimeError("Packed candidate masks were not published by the source layer.")
                     # pylint: disable-next=unsubscriptable-object
-                    shared_attn.publish("candidates", shared_attn.packed_candidates[document_index])
+                    candidate_ids, candidate_lengths = shared_attn.packed_candidates[document_index]
+                    shared_attn.publish("candidate_block_indices", candidate_ids)
+                    shared_attn.publish("candidate_block_length", candidate_lengths)
                 part_indices = self(
                     x[:, token_start:token_end],
                     qr[:, token_start:token_end],
                     part_latent,
                     0,
                     offset,
-                    attention_mask=attention_mask,
+                    attention_mask=None if attention_mask is None else attention_mask[:, token_start:token_end],
                 )
                 if part_indices.shape[-1] < self.index_topk:
                     part_indices = F.pad(part_indices, (0, self.index_topk - part_indices.shape[-1]), value=-1)
@@ -138,7 +200,7 @@ class Indexer(torch.nn.Module):
                 if self.indexer_loss_coeff and start_pos == 0 and self.training and torch.is_grad_enabled():
                     input_parts.append(shared_attn.indexer_inputs)
                 if self.is_candidate_source:
-                    candidate_parts.append(shared_attn.candidates)
+                    candidate_parts.append((shared_attn.candidate_block_indices, shared_attn.candidate_block_length))
                 if self.owns_k:
                     # pylint: disable-next=unsubscriptable-object
                     key_parts.append(shared_attn.index_k[:, : compressed_end - compressed_start])
@@ -148,7 +210,6 @@ class Indexer(torch.nn.Module):
                 shared_attn.publish("index_k", full_index_k)
             if self.is_candidate_source:
                 shared_attn.publish("packed_candidates", candidate_parts)
-            shared_attn.publish("candidates", None)
             if input_parts:
                 shared_attn.publish("indexer_inputs", tuple(torch.cat(parts, dim=1) for parts in zip(*input_parts)))
             return torch.cat(index_parts, dim=1)
@@ -178,64 +239,24 @@ class Indexer(torch.nn.Module):
             # Keep the differentiable triple paired with the indices published by this source.
             shared_attn.publish("indexer_inputs", (q, index_k, weights))
 
-        if self.use_fused_lightning_indexer:
-            if start_pos != 0:
-                raise NotImplementedError(
-                    "Fused DS41 lightning indexers are currently integrated for full-sequence prefill/training only"
-                )
-            candidate_indices = candidate_lengths = None
-            if self.uses_candidates:
-                candidate_indices = shared_attn.candidate_block_indices
-                candidate_lengths = shared_attn.candidate_block_length
-                if candidate_indices is None or candidate_lengths is None:
-                    raise RuntimeError(
-                        "Sparse lightning indexer candidate inputs were not published by the candidate source layer"
-                    )
-            indexer_kwargs = dict(
-                topk=self.index_topk,
-                compress_ratio=ratio,
-                index_offset=offset,
-                attention_mask=attention_mask,
-                candidate_topk_blocks=(self.candidate_topk_blocks if self.is_candidate_source else -1),
-                candidate_block_size=(
-                    self.candidate_block_size if self.is_candidate_source or self.uses_candidates else -1
-                ),
-                candidate_block_indices=candidate_indices,
-                candidate_block_length=candidate_lengths,
-                page_size=self.lightning_indexer_page_size,
-            )
-            idxs, new_candidates, new_candidate_lengths = fused_lightning_indexer(q, index_k, weights, **indexer_kwargs)
-            if self.is_candidate_source:
-                shared_attn.publish("candidate_block_indices", new_candidates)
-                shared_attn.publish("candidate_block_length", new_candidate_lengths)
-            return idxs
-
-        index_score = _compute_index_score(q, index_k, weights)
-        # how many compressed positions each query can see: a block becomes visible once the query
-        # has passed its last token. One query per decode step, so there it is just a number.
-        if start_pos == 0:
-            compress_lens = (torch.arange(1, seqlen + 1, device=x.device) // ratio).unsqueeze(-1)
-            index_score.masked_fill_(torch.arange(seqlen // ratio, device=x.device) >= compress_lens, -torch.inf)
-        else:
-            compress_lens = end_pos // ratio
-
+        candidates = (
+            (shared_attn.candidate_block_indices, shared_attn.candidate_block_length) if self.uses_candidates else None
+        )
+        idxs, candidate_ids, candidate_lengths = self.select(
+            q,
+            index_k,
+            weights,
+            index_offset=offset,
+            query_start=None if self.native_indexer else start_pos,
+            attention_mask=attention_mask,
+            candidates=candidates,
+        )
         if self.is_candidate_source:
             shared_attn.publish(
-                "candidates",
-                select_candidate_blocks(
-                    index_score, compress_lens, self.candidate_topk_blocks, self.candidate_block_size
-                ),
+                "candidate_block_indices", candidate_ids.reshape(bsz, seqlen, 1, candidate_ids.shape[-1])
             )
-        elif self.uses_candidates:
-            # level two: score with our own weights, but only inside the source's candidate blocks
-            # pylint: disable-next=invalid-unary-operand-type
-            index_score = index_score.masked_fill(~shared_attn.candidates, -torch.inf)
-
-        # top-k by score, re-sorted into position order; unreachable -> -1, rest shifted by offset
-        topk = min(self.index_topk, end_pos // ratio)
-        values, idxs = _topk_by_position(index_score, topk)
-        idxs = torch.where(values > -torch.inf, idxs + offset, -1)
-        return canonical_index_order(idxs).int()
+            shared_attn.publish("candidate_block_length", candidate_lengths.reshape(bsz, seqlen, 1))
+        return idxs
 
 
 def canonical_index_order(indices: torch.Tensor) -> torch.Tensor:
@@ -251,36 +272,3 @@ def canonical_index_order(indices: torch.Tensor) -> torch.Tensor:
     padding_sort_key = torch.iinfo(indices.dtype).max
     ordered = indices.masked_fill(indices < 0, padding_sort_key).sort(dim=-1).values
     return torch.where(ordered == padding_sort_key, torch.full_like(ordered, -1), ordered)
-
-
-def _topk_by_position(scores: torch.Tensor, count: int) -> tuple[torch.Tensor, torch.Tensor]:
-    """Break exact score ties by position, independently of padded key width."""
-    indices = scores.argsort(dim=-1, descending=True, stable=True)[..., :count]
-    return scores.gather(-1, indices), indices
-
-
-def select_candidate_blocks(
-    logits: torch.Tensor, compress_lens: torch.Tensor | int, topk_blocks: int, block_size: int
-) -> torch.Tensor:
-    """Level one of the two-level top-k: keep the `topk_blocks` highest-scoring blocks per query.
-
-    `logits` is [..., n_positions] with positions the query cannot reach already at -inf, which is
-    what makes a block score of -inf mean "not reachable yet". `compress_lens` is a plain int during
-    decode, or broadcasts against logits' leading dims during prefill. Returns a bool mask shaped
-    like `logits`, so the layers consuming it just mask and never think about blocks again.
-    """
-    width = logits.size(-1)
-    # score each block by its best position; -inf pads the last one out to block_size
-    scores = F.pad(logits, (0, -width % block_size), value=-torch.inf)
-    scores = scores.unflatten(-1, (-1, block_size)).amax(dim=-1)
-    num_blocks = scores.size(-1)
-
-    # the block with this query's newest position is only partly filled, so pin it in: it holds the
-    # most recent tokens but could otherwise be outscored by an older, full block
-    last = (compress_lens - 1) // block_size
-    scores = scores.masked_fill(torch.arange(num_blocks, device=logits.device) == last, torch.inf)
-
-    values, indices = _topk_by_position(scores, min(topk_blocks, num_blocks))
-    # fewer reachable blocks than topk_blocks means leftover picks came back -inf: drop them
-    keep = torch.zeros_like(scores, dtype=torch.bool).scatter_(-1, indices, values > -torch.inf)
-    return keep.repeat_interleave(block_size, dim=-1)[..., :width]

@@ -23,6 +23,30 @@ from typing import Literal
 from fsdp_turbo.ops.registry import Backend
 
 
+_DENSE_INDEXER_OPS = frozenset(("lightning_indexer_v2", "sparse_lightning_indexer"))
+_QUANT_INDEXER_OPS = frozenset(("quant_lightning_indexer_v2", "quant_sparse_lightning_indexer"))
+
+
+def _indexer_ops(ops: dict[str, Backend | None]) -> frozenset[str]:
+    dense = _DENSE_INDEXER_OPS & ops.keys()
+    quant = _QUANT_INDEXER_OPS & ops.keys()
+    if dense and quant:
+        raise ValueError("ops cannot mix LI/SLI with QLI/QSLI")
+    selected = quant or dense
+    expected = _QUANT_INDEXER_OPS if quant else _DENSE_INDEXER_OPS
+    if selected and selected != expected:
+        raise ValueError("ops must configure LI/SLI or QLI/QSLI as a complete pair")
+    return expected if selected else frozenset()
+
+
+def _quantized_indexer(ops: dict[str, Backend | None]) -> bool:
+    return _indexer_ops(ops) == _QUANT_INDEXER_OPS
+
+
+def _native_indexer(ops: dict[str, Backend | None]) -> bool:
+    return any(ops[name] != "eager" for name in _indexer_ops(ops))
+
+
 @dataclass(frozen=True)
 class LongSequenceChunkingPlan:
     """Per-model chunk sizes for DeepSeek training. Zero disables optional tiles."""
@@ -102,10 +126,6 @@ class ModelArgs:
     index_n_heads: int = 16
     index_head_dim: int = 64
     index_topk: int = 64
-    # Dispatch attention to CANN SparseFlashMla/SparseFlashMlaGrad on NPU.
-    # Enable the fused indexer on Ascend950DT. The 910B/910C/910_93
-    # candidate implementation is reserved for future development.
-    use_fused_lightning_indexer: bool = False
     use_fused_lightning_indexer_loss: bool = False
     indexer_loss_coeff: float = 0.0
     # Missing/None partial_rope uses eager; other entries use backend priority.
@@ -163,6 +183,7 @@ class ModelArgs:
 
     def __post_init__(self) -> None:
         self.ops = dict(self.ops)
+        _indexer_ops(self.ops)
         if self.ops.get("partial_rope") is None:
             self.ops["partial_rope"] = "eager"
         if not isinstance(self.enable_long_sequence_chunking, bool):

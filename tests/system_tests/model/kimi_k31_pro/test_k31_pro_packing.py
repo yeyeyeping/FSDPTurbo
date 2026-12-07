@@ -194,7 +194,7 @@ def test_native_96_head_kl_matches_cpu_reference(accelerator, packed, determinis
     """PR14709 KL must match independent FP32 loss/gradients in both layouts."""
     if "Ascend950" not in torch.accelerator.get_device_name(accelerator):
         pytest.skip("Native Indexer KL requires Ascend950")
-    from fsdp_turbo.ops.lightning_indexer import lightning_indexer_topk, lightning_indexer_kl_loss
+    from fsdp_turbo.ops.lightning_indexer import lightning_indexer, lightning_indexer_kl_loss
     from fsdp_turbo.ops.lightning_indexer.lightning_indexer_eager import lightning_indexer_kl_loss_eager
     from fsdp_turbo.ops.sparse_flash_attention import sparse_flash_attention
 
@@ -209,7 +209,7 @@ def test_native_96_head_kl_matches_cpu_reference(accelerator, packed, determinis
         index_inputs = [tensor.requires_grad_() for tensor in tensors[:3]]
         attention_inputs = tensors[3:]
         boundaries = torch.tensor([0, 65, 196], device=accelerator, dtype=torch.int32) if packed else None
-        indices = lightning_indexer_topk(*index_inputs, 2048, boundaries)
+        indices = lightning_indexer(*index_inputs, 2048, boundaries)
         query, key, query_rope, key_rope = attention_inputs
         _, maximum, denominator = sparse_flash_attention(
             query,

@@ -35,11 +35,12 @@ from fsdp_turbo.memory.chunk_loss.chunk_loss import chunk_loss as compute_chunk_
 from fsdp_turbo.memory.chunk_loss.chunkloss_lm_head import apply_chunkloss_module
 from fsdp_turbo.memory.recompute.recompute import register_replay_context
 from fsdp_turbo.ops.indexer_kl_metric import current_indexer_kl_metrics
-from fsdp_turbo.ops.registry import Backend, validate_op_backends
+from fsdp_turbo.ops.registry import Backend
 from fsdp_turbo.ops.sparse_indexer_loss import collect_indexer_gradients
 
 from . import model as reference_model
 from .engram.host_offload_engram import HostOffloadEngram
+from .model_args import _native_indexer
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
@@ -350,9 +351,9 @@ class DeepseekV41ForCausalLMAdapter(nn.Module):
                         "TND sequence lengths must be divisible by every active "
                         f"compression ratio; ratio={ratio}, lengths={sequence_lengths.tolist()}."
                     )
-            if cu_seqlens.numel() > 2 and self.model_args.use_fused_lightning_indexer and tnd is None:
+            if cu_seqlens.numel() > 2 and _native_indexer(self.model_args.ops) and tnd is None:
                 # The TND arm splits per document; the plain packed forward does not.
-                raise NotImplementedError("Packed TND does not yet support fused lightning indexers.")
+                raise NotImplementedError("Packed TND does not yet support native lightning indexers.")
             if position_ids is not None:
                 expected_position_ids = torch.cat(
                     [torch.arange(length, device=input_ids.device) for length in sequence_lengths.tolist()]
@@ -512,7 +513,6 @@ def build_deepseek_v41_model(
     model_name_or_path: str | Path | None = None,
     tokenizer: PreTrainedTokenizerBase | None = None,
     engram_storage_backend: Literal["host_offload", "elastic_buffer"] | None = "host_offload",
-    use_fused_lightning_indexer: bool = False,
     use_fused_lightning_indexer_loss: bool = False,
     indexer_loss_coeff: float = 0.0,
     ops: dict[str, Backend | None] | None = None,
@@ -547,11 +547,9 @@ def build_deepseek_v41_model(
         model_args = replace(model_args, engram_layer_ids=(), engram_num_embeddings=())
         engram_storage_backend = "host_offload"
     selected_ops = model_args.ops if ops is None else ops
-    validate_op_backends(selected_ops)
     model_args = replace(
         model_args,
         engram_storage_backend=engram_storage_backend,
-        use_fused_lightning_indexer=use_fused_lightning_indexer,
         use_fused_lightning_indexer_loss=use_fused_lightning_indexer_loss,
         indexer_loss_coeff=indexer_loss_coeff,
         ops=dict(selected_ops),

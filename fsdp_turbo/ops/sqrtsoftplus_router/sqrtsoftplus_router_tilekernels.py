@@ -25,7 +25,7 @@ from fsdp_turbo.ops.registry import register_op
 @lru_cache(maxsize=None)
 def _validate_device(device: torch.device) -> None:
     if "950" not in torch.accelerator.get_device_name(device):
-        raise ValueError("TileKernels router currently requires Ascend 950.")
+        raise ModuleNotFoundError("TileKernels router currently requires Ascend 950.")
 
 
 class _TileKernelsSqrtSoftplusRouterFunction(torch.autograd.Function):
@@ -90,7 +90,8 @@ def sqrtsoftplus_router(
     Biases are detached because they only affect discrete selection. Logits
     copies remain differentiable. Scores are saved whenever logits need a
     gradient, including training forwards later discarded by fixed_router.
-    Missing dependencies allow dispatch fallback; kernel execution errors propagate.
+    Missing dependencies and unsupported devices allow dispatch fallback;
+    kernel execution errors propagate.
     """
     _validate_device(logits.device)
     if topk > 32:

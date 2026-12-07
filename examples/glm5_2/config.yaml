@@ -31,7 +31,6 @@ model:
   # (eager expanded-attention fallback elsewhere).
   use_sparse_flash_attn: true
   # CANN lightning indexer for the DSA top-k selection.
-  use_fused_lightning_indexer: true
   # DSA indexer KL-loss coefficient (0 disables the indexer loss).
   indexer_loss_coeff: 0.0
   # MoE experts on the fused grouped-matmul pipeline.
@@ -198,3 +197,6 @@ memory:
 # --- Quantization Configuration ---
 quantization:
   quantization_plan: null
+
+ops:
+  lightning_indexer: ascendc

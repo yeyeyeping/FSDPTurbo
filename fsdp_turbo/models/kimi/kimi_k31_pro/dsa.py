@@ -26,7 +26,7 @@ from torch.nn import functional as F
 from fsdp_turbo.ops.flash_attn import flash_attention_forward
 from fsdp_turbo.ops.lightning_indexer import (
     lightning_indexer_kl_loss,
-    lightning_indexer_topk,
+    lightning_indexer,
 )
 from fsdp_turbo.ops.sparse_flash_attention import sparse_flash_attention
 from .configuration_kimi_k31_pro import KimiLinearConfig
@@ -283,7 +283,7 @@ class KimiDSAAttention(KimiMLAAttention):
                 query_rope_part,
                 key_rope_part,
             ) = parts
-            indices = lightning_indexer_topk(
+            indices = lightning_indexer(
                 index_query_part,
                 index_key_part,
                 weights_part,

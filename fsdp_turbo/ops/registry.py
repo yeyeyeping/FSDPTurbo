@@ -18,13 +18,16 @@ from collections.abc import Callable, Mapping
 from functools import partial
 from itertools import chain
 import logging
-from typing import Literal, TypeVar
+from typing import Literal, TypeVar, TYPE_CHECKING
 
 import torch
 
 from fsdp_turbo.ops import legacy_registry
 from fsdp_turbo.ops.legacy_registry import _OPERATOR_REGISTRY, get_device_ops_module
 from fsdp_turbo.utils.log import log_warning_once, print_rank
+
+if TYPE_CHECKING:
+    from fsdp_turbo.ops.config import OpsConfig
 
 Backend = Literal["ascendc", "tilelang", "tilekernels", "pypto", "triton", "deepgemm", "transformer_engine", "eager"]
 BACKEND_PRIORITY: tuple[Backend, ...] = (
@@ -41,7 +44,7 @@ BACKEND_PRIORITY: tuple[Backend, ...] = (
 # Example: {op_name: {backend: {device_type: impl_func, "*": portable_func}}}.
 # "*" denotes a device-independent implementation.
 _BACKEND_REGISTRY: dict[str, dict[str, dict[str, Callable]]] = {}
-_OPS_BACKEND_CONFIG: dict[str, Backend] = {}
+_OPS_BACKEND_CONFIG: "OpsConfig | None" = None
 # Cache callables only, never tensors or autograd results.
 _CALLABLE_CACHE: dict[str, dict[str, Callable]] = {}
 _Function = TypeVar("_Function", bound=Callable)
@@ -91,23 +94,6 @@ def register_op(
     return decorator
 
 
-def validate_op_backends(ops: Mapping[str, Backend | None]) -> None:
-    """Validate per-op selections without importing or executing native kernels.
-
-    None uses automatic priority. Known backends without an implementation
-    are allowed here and fall back when the operator is called.
-    """
-    if not isinstance(ops, dict):
-        raise ValueError("ops must be a dict / YAML mapping.")
-    for name, backend in ops.items():
-        if name not in _BACKEND_REGISTRY:
-            raise ValueError(f"Unknown ops operator {name!r}; available: {tuple(_BACKEND_REGISTRY)}")
-        if backend is None:
-            continue
-        if not isinstance(backend, str) or backend not in BACKEND_PRIORITY:
-            raise ValueError(f"ops.{name} must be one of {BACKEND_PRIORITY} or null.")
-
-
 def _current_device() -> str:
     accelerator = torch.accelerator.current_accelerator()
     return accelerator.type if accelerator is not None else "cpu"
@@ -138,18 +124,25 @@ def _resolve_impl_func(
     return device_impls.get(device, device_impls.get("*")), device
 
 
-def set_ops_backend_config(ops: dict[str, Backend | None]) -> None:
-    """Copy args.ops into process-wide backend selections.
+def set_ops_backend_config(ops: "OpsConfig | dict[str, Backend | None | dict[str, list[str]]]") -> None:
+    """Apply args.ops as process-wide backend selections.
 
-    Missing or None entries use BACKEND_PRIORITY.
+    Apply validated selections; missing or None entries use BACKEND_PRIORITY.
+    Unconfigured operators fall back automatically; configured operators require
+    config.enable_fallback to try other backends.
     Each call replaces the previous configuration, without retaining old keys.
     Call during model initialization, not between forward, backward or replay.
     Models in the same process share this configuration; the last call wins.
     Each call also clears resolved implementations, even for unchanged ops.
     """
-    validate_op_backends(ops)
+    from fsdp_turbo.ops.config import OpsConfig, OpsPolicyConfig
+
+    if isinstance(ops, dict):
+        ops = OpsConfig(**ops)
+    if isinstance(ops.config, dict):
+        ops.config = OpsPolicyConfig(**ops.config)
     global _OPS_BACKEND_CONFIG
-    _OPS_BACKEND_CONFIG = {name: backend for name, backend in ops.items() if backend is not None}
+    _OPS_BACKEND_CONFIG = ops
     _CALLABLE_CACHE.clear()
 
 
@@ -185,7 +178,7 @@ def _dispatch_with_fallback(
     failed_func: Callable | None = None,
     failed_error: ModuleNotFoundError | None = None,
 ) -> object:
-    selected = _OPS_BACKEND_CONFIG.get(op_name)
+    selected = getattr(_OPS_BACKEND_CONFIG, op_name, None)
     candidates = (
         BACKEND_PRIORITY
         if selected is None
@@ -210,6 +203,10 @@ def _dispatch_with_fallback(
                 return result
         except ModuleNotFoundError as error:
             last_error = error
+        if selected is not None and op_name not in _OPS_BACKEND_CONFIG.config.enable_fallback:
+            raise RuntimeError(
+                f"Operator {op_name!r} cannot use preferred backend {backend!r}: {last_error} Fallback is disabled."
+            ) from last_error
         if backend == selected:
             print_rank(
                 partial(log_warning_once, _logger),
@@ -219,7 +216,12 @@ def _dispatch_with_fallback(
     raise ModuleNotFoundError(f"Operator {op_name!r} has no available backend; attempted {candidates}.") from last_error
 
 
-def dispatch_op(op_name: str, *args: object, device_type: str | None = None, **kwargs: object) -> object:
+def dispatch_op(
+    op_name: str,
+    *args: object,
+    device_type: str | None = None,
+    **kwargs: object,
+) -> object:
     """Dispatch an operator call to an available implementation.
 
     Migrated operators try the configured backend first, then BACKEND_PRIORITY.
@@ -227,6 +229,9 @@ def dispatch_op(op_name: str, *args: object, device_type: str | None = None, **k
     ModuleNotFoundError invalidates a cached choice and triggers fallback;
     input-specific rejection leaves fallback choices uncached. Other errors propagate.
     Only unavailable configured backends warn. Configuration and registration changes clear the cache.
+    Unconfigured operators fall back automatically in priority order. Configured
+    operators require ops.config.enable_fallback to try other backends;
+    otherwise, an unavailable configured backend raises RuntimeError.
 
     Args:
         op_name: Name of the registered operator (e.g., 'my_op').
@@ -264,7 +269,6 @@ __all__ = [
     "register_op",
     "get_op",
     "dispatch_op",
-    "validate_op_backends",
     "set_ops_backend_config",
     "get_device_ops_module",
     "_OPERATOR_REGISTRY",

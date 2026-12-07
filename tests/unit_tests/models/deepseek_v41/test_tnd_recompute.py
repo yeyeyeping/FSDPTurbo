@@ -3,7 +3,7 @@
 
 import itertools
 from copy import deepcopy
-from unittest.mock import Mock
+from unittest.mock import Mock, create_autospec
 
 import pytest
 import torch
@@ -13,6 +13,7 @@ from fsdp_turbo.distributed.context_parallel.kv_allgather.tnd import TNDRuntime
 from fsdp_turbo.memory.recompute.recompute import RecomputePlanConfig, recompute_modules
 from fsdp_turbo.models.deepseek.deepseek_v41.adapter import initialize_deepseek_v41_model
 from fsdp_turbo.models.deepseek.deepseek_v41.cp_attention import CPAttention
+from fsdp_turbo.models.deepseek.deepseek_v41.indexer import Indexer
 from fsdp_turbo.models.deepseek.deepseek_v41.layers import Block, make_identity_pre_mix
 from fsdp_turbo.models.deepseek.deepseek_v41.model_args import ModelArgs
 from fsdp_turbo.models.deepseek.deepseek_v41.runtime import (
@@ -205,7 +206,6 @@ def test_recompute_matches_sequential_batches(monkeypatch):
 @pytest.mark.parametrize("fused", [False, True])
 @pytest.mark.parametrize("chunk_loss", [False, True])
 def test_model_recompute_repeats_indexer_and_preserves_loss_gradients(monkeypatch, fused, chunk_loss):
-    from fsdp_turbo.models.deepseek.deepseek_v41 import cp_attention
     from fsdp_turbo.models.deepseek.deepseek_v41.adapter import build_deepseek_v41_model
 
     torch.manual_seed(29)
@@ -219,7 +219,7 @@ def test_model_recompute_repeats_indexer_and_preserves_loss_gradients(monkeypatc
     reference = build_deepseek_v41_model(
         model_args=args,
         context_parallel=True,
-        use_fused_lightning_indexer=fused,
+        ops={"quant_lightning_indexer_v2": "eager", "quant_sparse_lightning_indexer": "eager"} if fused else {},
         chunk_loss=chunk_loss,
         chunk_loss_size=3,
     ).float()
@@ -229,9 +229,8 @@ def test_model_recompute_repeats_indexer_and_preserves_loss_gradients(monkeypatc
     recompute_modules(
         replayed, RecomputePlanConfig(apply_modules=["model.layers.{*}"], flatten_inputs=True, early_stop=False)
     )
-    operation = "fused_lightning_indexer" if fused else "_compute_index_score"
-    indexer = Mock(wraps=getattr(cp_attention, operation))
-    monkeypatch.setattr(cp_attention, operation, indexer)
+    indexer = create_autospec(Indexer.select, side_effect=Indexer.select)
+    monkeypatch.setattr(Indexer, "select", indexer)
 
     for ends in ([0, 6, 20], [0, 10, 20]):
         tokens = torch.randint(args.vocab_size, (1, 20))

@@ -21,8 +21,8 @@ from fsdp_turbo.ops.registry import register_op
 from fsdp_turbo.utils.model import canonical_contiguous
 
 
-@register_op("lightning_indexer_topk", "ascendc", devices=("npu",))
-def lightning_indexer_topk_ascendc(
+@register_op("lightning_indexer", "ascendc", devices=("npu",))
+def lightning_indexer_ascendc(
     query: torch.Tensor,
     key: torch.Tensor,
     weights: torch.Tensor,
@@ -38,12 +38,13 @@ def lightning_indexer_topk_ascendc(
     Uses the installed AscendC operator without a local C++ extension.
     Optional int32 ``cu_seqlens=[0,...,T]`` selects TND and local key indices.
     ``position_ids`` is implicit: ``sparse_mode=3`` aligns the query block with
-    the causal key suffix. A padding mask has no kernel input, so it raises
-    ``ModuleNotFoundError`` and the caller falls back to the reference path.
+    the causal key suffix. ``attention_mask`` is ignored because the kernel
+    has no padding-mask input.
     """
-    if attention_mask is not None:
-        raise ModuleNotFoundError("lightning_indexer_topk has no attention_mask kernel input")
-    del position_ids
+    operation = getattr(torch_npu, "npu_lightning_indexer", None)
+    if operation is None:
+        raise ModuleNotFoundError("TorchNPU Lightning Indexer is unavailable")
+    del position_ids, attention_mask
     if key.dim() == 4 and key.shape[2] == 1:
         # Densify batch-1 prefix slices before squeezing: CANN rejects the
         # size-1 batch stride that PyTorch still reports as contiguous.
@@ -54,7 +55,7 @@ def lightning_indexer_topk_ascendc(
         weights = canonical_contiguous(weights).to(torch.bfloat16)
     layout = "BSND" if cu_seqlens is None else "TND"
     endpoints = None if cu_seqlens is None else cu_seqlens[1:].contiguous()
-    indices, scores = torch_npu.npu_lightning_indexer(
+    indices, scores = operation(
         query.contiguous(),
         key.unsqueeze(-2).contiguous(),
         weights.contiguous(),

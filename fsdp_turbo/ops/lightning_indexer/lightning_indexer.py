@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Backend-dispatched entry points for fused lightning indexers."""
+"""Backend-dispatched entry points for DSA lightning indexers."""
 
 import torch
 
@@ -26,15 +26,7 @@ except ImportError:
     pass
 
 
-def fused_lightning_indexer(
-    *args: object,
-    **kwargs: object,
-) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-    """Dispatch the legacy indexer without changing its call contract."""
-    return dispatch_op("fused_lightning_indexer", *args, **kwargs)
-
-
-def lightning_indexer_topk(
+def lightning_indexer(
     query: torch.Tensor,
     key: torch.Tensor,
     weights: torch.Tensor,
@@ -54,8 +46,8 @@ def lightning_indexer_topk(
     ``position_ids`` shifts each query's causal bound for prefix attention
     (KV-AllGather), and ``attention_mask`` masks padded keys on the reference
     path. The fused kernel derives the causal bound from the query/key lengths
-    and has no padding-mask input, so a mask selects the reference path.
-    ``return_scores`` also returns the selected indexer scores. Backend
+    and ignores ``attention_mask`` because it has no padding-mask input.
+    ``return_scores`` also returns the selected scores. Backend
     selection follows ``register_op`` (override it with the ``ops`` config).
     """
     kwargs = {
@@ -63,7 +55,7 @@ def lightning_indexer_topk(
         "attention_mask": attention_mask,
         "return_scores": return_scores,
     }
-    return dispatch_op("lightning_indexer_topk", query, key, weights, topk, cu_seqlens, **kwargs)
+    return dispatch_op("lightning_indexer", query, key, weights, topk, cu_seqlens, **kwargs)
 
 
 def lightning_indexer_kl_loss(
@@ -82,7 +74,7 @@ def lightning_indexer_kl_loss(
 ) -> torch.Tensor:
     """Mean sparse teacher KL with gradients only on indexer Q/K/weights.
 
-    Optional boundaries select unpadded TND inputs as in ``lightning_indexer_topk``;
+    Optional boundaries select unpadded TND inputs as in ``lightning_indexer``;
     teacher Q/K use TND, statistics use [T,H], and the mean covers all T queries.
 
     ``key_index``/``indices`` accept both the ``[B,S,D]``/``[B,S,K]`` and the
@@ -128,8 +120,7 @@ def lightning_indexer_score(
 
 
 __all__ = [
-    'fused_lightning_indexer',
-    'lightning_indexer_topk',
+    'lightning_indexer',
     'lightning_indexer_kl_loss',
     'lightning_indexer_score',
 ]

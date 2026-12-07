@@ -48,7 +48,7 @@ def test_packed_vision_output_and_gradient_isolation(accelerator, grids):
 
 
 def _sparse_inputs(accelerator, query_heads, sequence):
-    from fsdp_turbo.ops.lightning_indexer import lightning_indexer_topk
+    from fsdp_turbo.ops.lightning_indexer import lightning_indexer
 
     torch.manual_seed(62)
     shapes = [
@@ -64,7 +64,7 @@ def _sparse_inputs(accelerator, query_heads, sequence):
     ]
     # Keep the LI output width equal to the requested top-k. Extra -1 columns
     # must not masquerade as a larger sparse_count in the native kernels.
-    indices = lightning_indexer_topk(*index_inputs, 2048)
+    indices = lightning_indexer(*index_inputs, 2048)
     return inputs, index_inputs, indices
 
 

@@ -9,6 +9,7 @@
 
 # --- Model Configuration ---
 ops:
+  lightning_indexer_v2: ascendc
   clipped_swiglu: ascendc
   rms_norm: ascendc
   mhc_pre_sinkhorn: ascendc
@@ -19,7 +20,6 @@ model:
   tokenizer_name_or_path: "${DSV4_MODEL_PATH}"
   torch_dtype: "bf16"
   index_topk: 512
-  use_fused_lightning_indexer: true
   indexer_loss_coeff: 1.0
   num_nextn_predict_layers: 1
   mtp_loss_scaling_factor: 0.1

@@ -28,14 +28,20 @@ ops:
 
 ## 选择规则
 
-1. 模型初始化调用`set_ops_backend_config(args.ops)`，保存使用方传入的算子配置。
-2. 显式指定后端时先尝试该后端。没有注册实现、没有适用的设备实现，或抛出`ModuleNotFoundError`时，对该显式配置告警一次，再按`ascendc → tilelang → tilekernels → triton → eager`尝试其余后端。
-3. 缺少键、值为`null` / `None`，或未调用setter时，直接按默认优先级选择。自动选择和fallback过程中的后端缺失不产生warning。
-4. 所有候选都缺失时抛出`ModuleNotFoundError`；输入错误、设备型号限制、内核执行错误等其他异常直接抛出，不触发fallback。
+1. 配置使用OpsConfig逐个声明算子字段，默认值为None；在FSDPTurboConfig.__post_init__中统一校验。传入字典时，ops及其config子配置分别转换为OpsConfig和OpsPolicyConfig后校验。
+2. 模型初始化调用`set_ops_backend_config(config.ops)`应用配置。显式后端优先，否则按默认优先级自动选择可用后端。
+3. 未配置后端（省略或null）的算子默认允许fallback；显式配置后端时fallback默认禁用，首选后端不可用时抛出RuntimeError。显式配置后端后，仅`ops.config.enable_fallback`名单中的算子允许继续尝试其他后端，全部不可用时抛出ModuleNotFoundError。
+4. 其他计算异常直接抛出。CPU参考计算可显式选择eager；未配置后端时自动回退到可用实现。
 
-`ops: {}`、省略`ops`或对应键为`null`均使用默认优先级。CPU输入会跳过仅注册NPU实现的后端。
+```yaml
+ops:
+  sparse_flash_mla: ascendc
+  mhc_post: tilekernels
+  config:
+    enable_fallback: [sparse_flash_mla, mhc_post]
+```
 
-`ops: null`、未知算子、非法后端名会在配置校验时报错。合法后端名即使尚无对应实现也可通过校验，在调用时回退。`ops`应放在YAML顶层，不放在`model`下。
+名单使用实际注册算子名。省略config或使用空名单仅禁用显式配置后端的算子的fallback；非法后端和非法名单在配置构造时拒绝。配置构造不改变分发状态。config使用OpsPolicyConfig子配置，通过ops.config.enable_fallback读取名单；setter直接保存OpsConfig并清空缓存。单独构造OpsConfig不会触发FSDPTurboConfig.__post_init__的校验，训练入口应使用已校验的顶层配置。
 
 ## Python使用
 
@@ -61,7 +67,7 @@ y = my_op(x)
 y.sum().backward()
 ```
 
-setter校验后复制非空选择，修改原dict不会影响分发，非法配置不会覆盖已有设置。每次调用整份替换进程级配置，不合并历史调用的键；`set_ops_backend_config({})`恢复默认优先级。同一进程中的模型共享配置，以最后一次设置为准。每个训练进程应独立初始化，forward、backward和checkpoint重计算期间不要切换配置。
+setter直接保存已校验的配置，不重复校验；初始化后配置保持只读。每次调用整份替换进程级配置，不合并历史调用的键；`set_ops_backend_config({})`恢复默认优先级。同一进程中的模型共享配置，以最后一次设置为准。每个训练进程应独立初始化，forward、backward和checkpoint重计算期间不要切换配置。
 
 语义入口内部调用`dispatch_op`，调用方无需逐层传递后端参数。`get_op("my_op")`返回延迟分发的可调用对象，实际调用时选择实现，行为与`dispatch_op`一致。尚未使用实现后端分发的算子仍通过`legacy_registry`处理，其`get_op(name, device_type)`接口保持兼容。
 
@@ -84,7 +90,7 @@ setter校验后复制非空选择，修改原dict不会影响分发，非法配�
 
 候选顺序仅在缓存未命中或失效时构造。未注册后端和不适用的设备实现直接进入下一候选，不通过抛出、捕获异常完成控制流。
 
-缓存适用于配置、依赖和后端可用性在一次训练中保持稳定的场景。`set_ops_backend_config`（包括传入相同配置）和`register_op`均清空缓存。中途安装或恢复依赖后，需重新调用setter才能重新尝试高优先级后端。缓存函数抛出`ModuleNotFoundError`时自动清除该算子的缓存并回退，当前调用不重复执行刚失败的函数；其他计算错误直接抛出，反向失败不切换实现。
+缓存适用于配置、依赖和后端可用性在一次训练中保持稳定的场景。`set_ops_backend_config`（包括传入相同配置）和`register_op`均清空缓存。中途安装或恢复依赖后，需重新调用setter才能重新尝试高优先级后端。缓存函数抛出`ModuleNotFoundError`时自动清除该算子的缓存并按后端配置及名单决定是否回退，当前调用不重复执行刚失败的函数；其他计算错误直接抛出，反向失败不切换实现。
 
 ## 新算子接入
 

@@ -98,7 +98,6 @@ def test_native_cp_rejects_unsupported_fused_options(ops):
 def test_native_cp_allows_a5_fused_operators_together():
     model = ModelConfig(
         use_sparse_flash_attn=True,
-        use_fused_lightning_indexer=True,
         use_fused_clipped_swiglu=True,
     )
     FSDPTurboConfig(
@@ -116,12 +115,11 @@ def test_native_cp_allows_a5_fused_operators_together():
     )
 
 
-@pytest.mark.parametrize("flash,indexer", [(True, False), (False, True), (True, True)])
-def test_native_cp_allows_sparse_flash_attention_and_fused_indexer_independently(flash, indexer):
-    distributed = DistributedConfig(kv_allgather_parallel_size=2)
+@pytest.mark.parametrize("flash", [False, True])
+def test_native_cp_allows_sparse_flash_attention(flash):
     FSDPTurboConfig(
-        model=ModelConfig(use_sparse_flash_attn=flash, use_fused_lightning_indexer=indexer),
-        distributed=distributed,
+        model=ModelConfig(use_sparse_flash_attn=flash),
+        distributed=DistributedConfig(kv_allgather_parallel_size=2),
         ops=dict.fromkeys(("inplace_rope", "partial_rope", "einsum"), "eager"),
     )
 

@@ -21,15 +21,14 @@ model:
   track_indexer_kl_loss: false
   # Only selects KL scalar computation when tracking is enabled; false uses device-local PyTorch.
   use_fused_indexer_kl_loss: true
-  # Use QuantLightningIndexer/QuantSparseLightningIndexer on Ascend950DT.
-  # Ascend 910B/910C/910_93 candidate indexers are not supported yet.
-  use_fused_lightning_indexer: true
   # Select reference, PyPTO-Pro or TileKernels Engram gating.
   # The pypto backend retains its eager fallback when pypto_pro is unavailable.
 ops:
   engram_gate: eager
   compressor: ascendc
   sparse_flash_mla: ascendc
+  quant_lightning_indexer_v2: ascendc
+  quant_sparse_lightning_indexer: ascendc
   hf32_linear: ascendc
   einsum: eager
   vision_flash_attention: ascendc

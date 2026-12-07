@@ -29,7 +29,7 @@ logger = logging.getLogger(__name__)
 @lru_cache(maxsize=None)
 def _validate_device(device: torch.device) -> None:
     if "950" not in torch.accelerator.get_device_name(device):
-        raise ValueError("TileKernels mHC post currently requires Ascend 950.")
+        raise ModuleNotFoundError("TileKernels mHC post currently requires Ascend 950.")
 
 
 @lru_cache(maxsize=1)

@@ -29,7 +29,6 @@ MODEL_KNOBS = dict(
     use_sparse_flash_attn=True,
     # The fused interface is required; on CPU it dispatches to the torch
     # implementation of the same operator.
-    use_fused_lightning_indexer=True,
     indexer_loss_coeff=0.0,
     # Selecting all causal keys keeps the full-sequence and per-macro paths
     # from diverging on near-tie top-k flips; the prefix top-k arithmetic is

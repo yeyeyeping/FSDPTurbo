@@ -2,7 +2,9 @@
 
 from copy import deepcopy
 from functools import partial
+import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -14,10 +16,10 @@ from fsdp_turbo.memory.recompute.recompute import RecomputePlanConfig, recompute
 from fsdp_turbo.models.deepseek.deepseek_v41.adapter import DeepseekV41ForCausalLMAdapter, initialize_deepseek_v41_model
 from fsdp_turbo.models.deepseek.deepseek_v41.attention import Attention
 from fsdp_turbo.models.deepseek.deepseek_v41.cp_attention import CPAttention
+from fsdp_turbo.models.deepseek.deepseek_v41.indexer import Indexer
 from fsdp_turbo.models.deepseek.deepseek_v41.layers import Block, apply_rotary_emb, make_identity_pre_mix
 from fsdp_turbo.models.deepseek.deepseek_v41.model_args import ModelArgs, LongSequenceChunkingPlan
 from fsdp_turbo.models.deepseek.deepseek_v41.runtime import ContextParallelAttentionState
-from fsdp_turbo.ops.lightning_indexer import lightning_indexer as indexer_ops
 
 
 def _reference_tnd_attention(query, key_value, sinks, positions, scale, **kwargs):
@@ -170,7 +172,7 @@ def test_tiled_attention_and_block_replay_match(monkeypatch, tile, fused):
     reference = Blocks(model_args(), rt)
     for layer in reference.layers:
         if layer.attn.indexer is not None:
-            layer.attn.indexer.use_fused_lightning_indexer = fused
+            layer.attn.indexer.quantized_indexer = fused
     tiled = deepcopy(reference, {id(rt): rt})
     for layer in tiled.layers:
         layer.attn.query_tile_size = tile
@@ -266,9 +268,6 @@ def test_index_query_tile_config_defaults_and_mapping(options, expected):
 
 @pytest.mark.parametrize("chunking_enabled", [False, True])
 def test_fused_index_tiles_keep_local_queries_and_candidates(monkeypatch, chunking_enabled):
-    from fsdp_turbo.models.deepseek.deepseek_v41 import cp_attention
-    from fsdp_turbo.ops.cpu.lightning_indexer import fused_lightning_indexer_cpu
-
     torch.manual_seed(7)
     rt = runtime(monkeypatch, [0, 20], rank=1, size=2)
     args = model_args()
@@ -277,7 +276,7 @@ def test_fused_index_tiles_keep_local_queries_and_candidates(monkeypatch, chunki
     initialize_deepseek_v41_model(attention)
     attention.cp_runtime = rt
     indexer = attention.indexer
-    indexer.use_fused_lightning_indexer = True
+    indexer.quantized_indexer = True
     indexer.is_candidate_source = True
     indexer.candidate_block_size = 2
     indexer.candidate_topk_blocks = 2
@@ -285,17 +284,19 @@ def test_fused_index_tiles_keep_local_queries_and_candidates(monkeypatch, chunki
     keys = torch.randn(1, 10, 4)
     calls = []
 
+    original = indexer.select
+
     def traced(q, k, w, **kwargs):
         calls.append((q.shape[1], k.shape[1], kwargs.get("query_start")))
-        return fused_lightning_indexer_cpu(q, k, w, **kwargs)
+        return original(q, k, w, **kwargs)
 
-    monkeypatch.setattr(cp_attention, "fused_lightning_indexer", traced)
+    monkeypatch.setattr(indexer, "select", traced)
     indexer.chunking_plan = LongSequenceChunkingPlan(index_query_tile=0)
-    full, full_candidates = attention._compute_fused_index_tiles(projection, keys, None)
+    full, full_candidates = attention._index_document(projection, keys, None)
     assert calls == [(20, 10, None)]
     calls.clear()
     indexer.chunking_plan = LongSequenceChunkingPlan(index_query_tile=4)
-    tiled, candidates = attention._compute_fused_index_tiles(projection, keys, None)
+    tiled, candidates = attention._index_document(projection, keys, None)
     assert calls == ([(4, 7, 10), (4, 9, 14), (2, 10, 18)] if chunking_enabled else [(20, 10, None)])
     torch.testing.assert_close(tiled, full)
 
@@ -305,34 +306,33 @@ def test_fused_index_tiles_keep_local_queries_and_candidates(monkeypatch, chunki
     indexer.is_candidate_source = False
     indexer.uses_candidates = True
     indexer.chunking_plan = LongSequenceChunkingPlan(index_query_tile=0)
-    full, _ = attention._compute_fused_index_tiles(projection, keys, full_candidates)
+    full, _ = attention._index_document(projection, keys, full_candidates)
     indexer.chunking_plan = LongSequenceChunkingPlan(index_query_tile=4)
-    tiled, _ = attention._compute_fused_index_tiles(projection, keys, candidates)
+    tiled, _ = attention._index_document(projection, keys, candidates)
     torch.testing.assert_close(tiled, full)
 
 
 def test_nonstream_fused_indexer_keeps_unaligned_local_tail(monkeypatch):
-    from fsdp_turbo.models.deepseek.deepseek_v41 import cp_attention
-    from fsdp_turbo.ops.cpu.lightning_indexer import fused_lightning_indexer_cpu
-
     # A caller-supplied odd document boundary exposes the non-streaming tile path.
     rt = runtime(monkeypatch, [0, 21, 22], rank=1, size=2)
     attention = CPAttention(0, model_args()).float()
     initialize_deepseek_v41_model(attention)
     attention.cp_runtime = rt
     indexer = attention.indexer
-    indexer.use_fused_lightning_indexer = True
+    indexer.quantized_indexer = True
     indexer.chunking_plan = LongSequenceChunkingPlan(index_query_tile=0)
     projection = attention._project_documents(torch.randn(1, 12, 8), rt.plan)[0]
     keys = torch.randn(1, 11, 4)
     calls = []
 
+    original = indexer.select
+
     def traced(query, key, weights, **kwargs):
         calls.append(query.shape[1])
-        return fused_lightning_indexer_cpu(query, key, weights, **kwargs)
+        return original(query, key, weights, **kwargs)
 
-    monkeypatch.setattr(cp_attention, "fused_lightning_indexer", traced)
-    indices, _ = attention._compute_fused_index_tiles(projection, keys, None)
+    monkeypatch.setattr(indexer, "select", traced)
+    indices, _ = attention._index_document(projection, keys, None)
     assert calls == [21]
     assert indices.shape[:2] == (1, 11)
 
@@ -352,7 +352,7 @@ def test_packed_documents_match_independent_bsnd_attention(monkeypatch, tile, st
     def reject_fused_tiles(*args, **kwargs):
         pytest.fail("Non-fused TND must use dense selection regardless of index_query_tile")
 
-    monkeypatch.setattr(packed, "_compute_fused_index_tiles", reject_fused_tiles)
+    monkeypatch.setattr(packed, "_index_document", reject_fused_tiles)
     independent = [Attention(0, model_args()).float() for _ in range(2)]
     for model in independent:
         model.load_state_dict(packed.state_dict())
@@ -446,9 +446,10 @@ def _distributed_worker(rank, store, exchange_style, ratio, fused, streaming):
             patch.object(cp_attention, "indexed_sparse_attention", _reference_tnd_attention),
             patch.object(torch.accelerator, "current_accelerator", lambda *args: torch.device("cpu")),
             patch.object(
-                indexer_ops,
-                "dispatch_op",
-                wraps=indexer_ops.dispatch_op,
+                Indexer,
+                "select",
+                autospec=True,
+                side_effect=Indexer.select,
             ) as indexer,
         ):
             args = model_args()
@@ -467,7 +468,7 @@ def _distributed_worker(rank, store, exchange_style, ratio, fused, streaming):
                 # The eager fused-op backend accepts small test dimensions.
                 for layer in reference.layers:
                     if layer.attn.indexer is not None:
-                        layer.attn.indexer.use_fused_lightning_indexer = True
+                        layer.attn.indexer.quantized_indexer = True
                         layer.attn.enable_long_sequence_chunking = True
                         layer.attn.indexer.chunking_plan = LongSequenceChunkingPlan(index_query_tile=4)
             complete = deepcopy(reference, {id(rt): full_rt})
@@ -499,7 +500,7 @@ def _distributed_worker(rank, store, exchange_style, ratio, fused, streaming):
                     sum(out.square().sum() for out in outputs), (hidden, *model.parameters()), allow_unused=True
                 )
                 assert rt.plan.cu_ends == tuple(ends)
-                if model is replayed and fused:
+                if model is replayed:
                     assert indexer.call_count > calls_after_forward
                 else:
                     assert indexer.call_count == calls_after_forward
@@ -609,19 +610,33 @@ def test_kernel_and_backward_receive_normalized_cp_lengths(monkeypatch, ratio):
 
 
 @pytest.mark.parametrize("start,length,ratio", [(0, 4, 2), (10, 4, 2), (18, 2, 2), (9, 3, 1)])
-def test_indexer_metadata_right_aligns_local_queries(start, length, ratio):
-    import importlib.util
-    from pathlib import Path
-
-    # Load the CPU metadata helper without importing unrelated NPU-only backends.
-    path = Path(indexer_ops.__file__).parents[1] / "npu" / "lightning_indexer.py"
-    spec = importlib.util.spec_from_file_location("_indexer_metadata_reference", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    _sequence_metadata = module._sequence_metadata
-
+def test_indexer_metadata_right_aligns_local_queries(monkeypatch, start, length, ratio):
     query = torch.empty(1, length, 32, 128)
-    cu_q, used_q, used_k, residual = _sequence_metadata(query, (start + length) // ratio, ratio, None, start)
+    metadata = Mock(return_value=torch.empty(1, dtype=torch.int32))
+    operation = Mock(return_value=(torch.zeros(length, 1, dtype=torch.int32), None))
+    ops = SimpleNamespace(quant_lightning_indexer=operation, quant_lightning_indexer_metadata=metadata)
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer", ops)
+    monkeypatch.setitem(
+        sys.modules, "torch_npu", SimpleNamespace(npu_dynamic_mx_quant=Mock(), float4_e2m1fn_x2=object())
+    )
+    from fsdp_turbo.ops.quant_lightning_indexer_v2 import quant_lightning_indexer_v2_ascendc as native
+
+    monkeypatch.setattr(native, "ops", ops)
+    monkeypatch.setattr(native, "_pack_mxfp4", lambda tensor: (tensor, tensor))
+    native._run_quant_indexer(
+        query,
+        torch.empty(1, (start + length) // ratio, 128),
+        torch.empty(1, length, 32),
+        topk=1,
+        compress_ratio=ratio,
+        index_offset=0,
+        attention_mask=None,
+        page_size=128,
+        query_start=start,
+    )
+    cu_q, used_q, used_k, residual = (
+        metadata.call_args.kwargs[name] for name in ("cu_seqlens_q", "seqused_q", "seqused_k", "cmp_residual_k")
+    )
     assert cu_q.tolist() == [0, length]
     assert used_q.tolist() == [length]
     assert used_k.tolist() == [(start + length) // ratio]

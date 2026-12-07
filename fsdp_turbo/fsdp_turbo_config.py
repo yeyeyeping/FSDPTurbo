@@ -34,7 +34,8 @@ from fsdp_turbo.memory.op_replay.op_replay import OpReplayScopeConfig
 from fsdp_turbo.memory.swap.swap_manager import SwapPlanConfig
 from fsdp_turbo.memory.swap.quantizer import QUANTIZERS, Fp8BlockwiseQuantizer
 from fsdp_turbo.ops.quantize import fp8_payload_quant_supported
-from fsdp_turbo.ops.registry import Backend, validate_op_backends
+from fsdp_turbo.ops.registry import BACKEND_PRIORITY
+from fsdp_turbo.ops.config import OpsConfig, OpsPolicyConfig
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +54,6 @@ class ModelConfig:
     num_hidden_layers: Optional[int] = None
     engram_storage_backend: Optional[Literal["host_offload", "elastic_buffer"]] = None
     use_sparse_flash_attn: bool = False
-    use_fused_lightning_indexer: bool = False
     use_fused_lightning_indexer_loss: bool = False
     # DSA indexer KL-loss coefficient (GLM-5.2); 0 disables the indexer loss.
     indexer_loss_coeff: float = 0.0
@@ -717,7 +717,7 @@ class FSDPTurboConfig:
     # Shared remote-memory-pool (ralloc) connection detail used when any
     # feature's ``backend`` switch is 'bigmemory'.
     dram_pool: DramPoolConfig = field(default_factory=DramPoolConfig)
-    ops: Dict[str, Backend | None] = field(default_factory=dict)
+    ops: OpsConfig = field(default_factory=OpsConfig)
 
     def __post_init__(self):
         if not isinstance(self.distributed.split_com_groups, bool):
@@ -817,7 +817,22 @@ class FSDPTurboConfig:
 
     def validate_ops_config(self) -> None:
         """Validate top-level per-operator backend selections."""
-        validate_op_backends(self.ops)
+        if isinstance(self.ops, dict):
+            self.ops = OpsConfig(**dict(self.ops))
+        if not isinstance(self.ops, OpsConfig):
+            raise ValueError("ops must be an OpsConfig or YAML mapping.")
+        names = {item.name for item in fields(OpsConfig)} - {"config"}
+        for name in names:
+            backend = getattr(self.ops, name)
+            if backend is not None and backend not in BACKEND_PRIORITY:
+                raise ValueError(f"ops.{name} must be one of {BACKEND_PRIORITY} or null.")
+        if isinstance(self.ops.config, dict):
+            self.ops.config = OpsPolicyConfig(**dict(self.ops.config))
+        if not isinstance(self.ops.config, OpsPolicyConfig):
+            raise ValueError("ops.config must be an OpsPolicyConfig or YAML mapping.")
+        enabled = self.ops.config.enable_fallback
+        if not isinstance(enabled, list) or any(not isinstance(name, str) or name not in names for name in enabled):
+            raise ValueError("ops.config.enable_fallback must be a list of operator names.")
 
     def validate_model_config(self) -> None:
         """Validate model loading configuration."""
@@ -1248,7 +1263,7 @@ class FSDPTurboConfig:
             and not qwen_embedded_cp
             and not self.distributed.cp_plan.tnd_enabled
         ):
-            if self.ops.get("engram_gate") != "eager":
+            if self.ops.engram_gate != "eager":
                 raise ValueError("Native KV-AllGather CP requires eager Engram gating.")
             if any(
                 (
@@ -1270,10 +1285,10 @@ class FSDPTurboConfig:
                 raise ValueError("DeepSeek-V4.1 CP currently supports BSND input only.")
             if any(
                 (
-                    self.ops.get("mhc_post") == "tilekernels",
-                    self.ops.get("inplace_rope") != "eager",
-                    self.ops.get("einsum") != "eager",
-                    self.ops.get("partial_rope") != "eager",
+                    self.ops.mhc_post == "tilekernels",
+                    self.ops.inplace_rope != "eager",
+                    self.ops.einsum != "eager",
+                    self.ops.partial_rope != "eager",
                 )
             ):
                 raise ValueError(

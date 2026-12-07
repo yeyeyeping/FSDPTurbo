@@ -212,7 +212,7 @@ def test_router_rejects_non_950_device(npu_adapter, monkeypatch):
     adapter, kernels = npu_adapter
     monkeypatch.setattr(torch.accelerator, "get_device_name", lambda device: "Ascend910B")
     logits, bias, bias_vl, image_mask = _make_inputs()
-    with pytest.raises(ValueError, match="requires Ascend 950"):
+    with pytest.raises(ModuleNotFoundError, match="requires Ascend 950"):
         adapter.sqrtsoftplus_router(logits, bias, 6, 2.5, bias_vl, image_mask)
     kernels.moe_topk_gate_forward.assert_not_called()
 
@@ -234,6 +234,12 @@ def test_router_missing_kernel_falls_back_before_forward(npu_adapter, monkeypatc
         registry._BACKEND_REGISTRY["sqrtsoftplus_router"], "tilekernels", {"cpu": adapter.sqrtsoftplus_router}
     )
     registry.set_ops_backend_config({"sqrtsoftplus_router": "tilekernels"})
+    registry.set_ops_backend_config(
+        {
+            "sqrtsoftplus_router": "tilekernels",
+            "config": {"enable_fallback": ["sqrtsoftplus_router"]},
+        }
+    )
     _assert_forward_and_gradients(sqrtsoftplus_router, _make_inputs())
     if missing_kernel == "moe_topk_gate_backward":
         kernels.moe_topk_gate_forward.assert_not_called()

@@ -20,7 +20,7 @@ from fsdp_turbo.distributed.context_parallel.kv_allgather.utils import (
     interleave_macro_blocks,
     regroup_macro_blocks,
 )
-from fsdp_turbo.ops.lightning_indexer import lightning_indexer_topk
+from fsdp_turbo.ops.lightning_indexer import lightning_indexer
 from fsdp_turbo.ops.sparse_flash_attention.sparse_flash_attention_eager import sparse_flash_attention_eager
 from fsdp_turbo.fsdp_turbo_config import CPPlanConfig, DataConfig, DistributedConfig, FSDPTurboConfig
 from tests.unit_tests.fake_parallel_state import FakeParallelState
@@ -184,8 +184,8 @@ class PrefixIndexerTests(unittest.TestCase):
         positions = torch.arange(offset, total_len).unsqueeze(0)
         full_positions = torch.arange(total_len).unsqueeze(0)
 
-        prefix_topk, _ = lightning_indexer_topk(query, key, weights, topk, position_ids=positions, return_scores=True)
-        full_topk, _ = lightning_indexer_topk(
+        prefix_topk, _ = lightning_indexer(query, key, weights, topk, position_ids=positions, return_scores=True)
+        full_topk, _ = lightning_indexer(
             full_query, key, full_weights, topk, position_ids=full_positions, return_scores=True
         )
         # The prefix call sees exactly the same causal keys for rows 4..7.

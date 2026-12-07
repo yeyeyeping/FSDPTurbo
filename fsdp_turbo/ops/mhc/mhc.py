@@ -18,7 +18,12 @@ import torch
 
 from fsdp_turbo.ops.registry import dispatch_op
 
-from . import mhc_ascendc, mhc_eager, mhc_tilekernels  # noqa: F401
+from . import mhc_eager, mhc_tilekernels  # noqa: F401
+
+try:
+    from . import mhc_ascendc  # noqa: F401
+except ImportError:
+    pass
 
 
 def mhc_pre_sinkhorn(

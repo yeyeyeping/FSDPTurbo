@@ -26,15 +26,9 @@ import torch.distributed as dist
 from torch.utils.checkpoint import checkpoint
 
 from fsdp_turbo.distributed.context_parallel.kv_allgather.utils import kv_allgather
-from fsdp_turbo.ops.lightning_indexer import fused_lightning_indexer
 from fsdp_turbo.ops.sparse_flash_mla import indexed_sparse_attention
 from fsdp_turbo.ops.sparse_indexer_loss import record_indexer_gradient
-from .indexer import (
-    _compute_index_score,
-    _topk_by_position,
-    canonical_index_order,
-    select_candidate_blocks as _select_candidate_blocks,
-)
+from .indexer import canonical_index_order
 from .layers import apply_rotary_emb
 from .runtime import ContextParallelAttentionState
 
@@ -217,46 +211,20 @@ def _indexer_forward(
     q = indexer.wq_b(query_latent).unflatten(-1, (indexer.n_local_heads, indexer.index_head_dim))
     q = apply_rotary_emb(q, rotary_freqs[start : start + length])
     weights = indexer.weights_proj(hidden_states) * (indexer.softmax_scale * indexer.n_heads**-0.5)
-    if indexer.use_fused_lightning_indexer:
-        candidate_ids, candidate_lengths = candidates if indexer.uses_candidates else (None, None)
-        # The quantized kernel right-aligns local Q to this prefix. Its output addresses
-        # [original KV | compressed KV], so the output offset is the global sequence length.
-        indices, block_ids, block_lengths = fused_lightning_indexer(
-            q,
-            index_k[:, : (start + length) // ratio],
-            weights,
-            query_start=start,
-            topk=indexer.index_topk,
-            compress_ratio=ratio,
-            index_offset=total,
-            attention_mask=attention_mask,
-            page_size=indexer.lightning_indexer_page_size,
-            candidate_topk_blocks=indexer.candidate_topk_blocks if indexer.is_candidate_source else -1,
-            candidate_block_size=(
-                indexer.candidate_block_size if indexer.is_candidate_source or indexer.uses_candidates else -1
-            ),
-            candidate_block_indices=candidate_ids,
-            candidate_block_length=candidate_lengths,
-        )
-        if attention_mask is not None:
-            indices = indices.masked_fill(~attention_mask.bool().unsqueeze(-1), -1)
-            if block_lengths is not None:
-                block_lengths = block_lengths.masked_fill(~attention_mask.bool().reshape_as(block_lengths), 0)
-        if indexer.is_candidate_source:
-            candidates = (block_ids, block_lengths)
-        # SparseFlashMla already canonicalizes each query tile at its call boundary.
-        return indices, index_k, candidates, (q, index_k, weights)
-    scores = _compute_index_score(q, index_k, weights)
-    visible = (torch.arange(start + 1, start + length + 1, device=hidden_states.device) // ratio).unsqueeze(-1)
-    scores.masked_fill_(torch.arange(total // ratio, device=hidden_states.device) >= visible, -torch.inf)
+    selection_key = (
+        index_k[:, : (start + length) // ratio] if indexer.native_indexer or indexer.quantized_indexer else index_k
+    )
+    indices, block_ids, block_lengths = indexer.select(
+        q,
+        selection_key,
+        weights,
+        query_start=start,
+        index_offset=total,
+        attention_mask=attention_mask,
+        candidates=candidates,
+    )
     if indexer.is_candidate_source:
-        candidates = _select_candidate_blocks(
-            scores, visible, indexer.candidate_topk_blocks, indexer.candidate_block_size
-        )
-    elif indexer.uses_candidates:
-        scores = scores.masked_fill(~candidates, -torch.inf)
-    selected_scores, indices = _topk_by_position(scores, min(indexer.index_topk, total // ratio))
-    indices = torch.where(selected_scores > -torch.inf, indices + total, -1)
+        candidates = (block_ids, block_lengths)
     return canonical_index_order(indices).int(), index_k, candidates, (q, index_k, weights)
 
 
@@ -390,7 +358,7 @@ def compute_context_parallel_attention(
                 group,
                 index_k,
                 candidates,
-                **({"attention_mask": attention_mask} if attention.indexer.use_fused_lightning_indexer else {}),
+                attention_mask=attention_mask,
             )
         if latent is not None:
             # Index K was computed from the unrotated latent above. Clone before

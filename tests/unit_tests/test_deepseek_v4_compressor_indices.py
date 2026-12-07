@@ -103,7 +103,14 @@ def test_compressor_indices_match_stock_after_position_bias_update(layer_type: s
             assert torch.equal(selected[..., :3], allowed)
 
         # Exercise the real CPU indexed-attention backend against the stock dense reference.
-        with mock.patch.object(modeling, "indexed_sparse_attention", _indexed_sparse_attention):
+        def indexed_attention_eager(*args, **kwargs):
+            return _indexed_sparse_attention(*args, **kwargs)
+
+        with mock.patch.object(
+            modeling,
+            "indexed_sparse_attention",
+            indexed_attention_eager,
+        ):
             sparse_output, _ = modeling._deepseek_v4_sparse_attention(
                 module,
                 query,

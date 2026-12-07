@@ -22,11 +22,12 @@ model:
   torch_dtype: "bf16"
   head_compute_dtype: "bf16"
   engram_storage_backend: "host_offload"
-  use_fused_lightning_indexer: true
 
 ops:
   compressor: eager
   sparse_flash_mla: ascendc
+  lightning_indexer_v2: ascendc
+  sparse_lightning_indexer: ascendc
   hf32_linear: ascendc
   einsum: eager
   vision_flash_attention: ascendc

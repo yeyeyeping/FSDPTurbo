@@ -8,6 +8,9 @@ These tests call the AscendC adapter directly on CPU, replacing the CANN
 operators with an equivalent torch reference implementation.
 """
 
+import importlib.util
+from pathlib import Path
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -15,8 +18,17 @@ import torch
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
-from fsdp_turbo.ops.mhc import mhc_ascendc
+from fsdp_turbo.ops import registry
 from fsdp_turbo.ops.mhc.mhc_eager import _hc_split_sinkhorn
+
+with pytest.MonkeyPatch.context() as _monkeypatch:
+    _monkeypatch.setitem(sys.modules, "cann_ops_transformer", SimpleNamespace())
+    _monkeypatch.setattr(registry, "register_op", lambda *args, **kwargs: lambda func: func)
+    _spec = importlib.util.spec_from_file_location(
+        "mhc_ascendc_test", Path(__file__).parents[3] / "fsdp_turbo/ops/mhc/mhc_ascendc.py"
+    )
+    mhc_ascendc = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(mhc_ascendc)
 
 _HC_MULT = 4
 _NUM_ITERS = 20
@@ -72,7 +84,7 @@ class _CpuMhcOps:
         h_in = _reference_collapse(x, h_pre if premix is None else premix)
         return h_in, h_post, comb.flatten(-2), h_pre
 
-    def pre(self, x, phi, alpha, bias, premix, hc_mult, num_iters, hc_eps, norm_eps, is_training):
+    def pre(self, x, phi, alpha, bias, hc_mult, num_iters, hc_eps, norm_eps, is_training, premix):
         self._config = (hc_mult, num_iters, hc_eps, norm_eps)
         h_in, h_post, h_res, h_pre = self._forward_math(
             x, phi, alpha, bias, premix, hc_mult, num_iters, hc_eps, norm_eps
@@ -95,19 +107,22 @@ class _CpuMhcOps:
         inv_rms,
         sum_out,
         norm_out,
-        premix,
-        grad_h_pre,
+        *,
+        pre_mix,
+        grad_pre,
         hc_eps,
+        enable_hf32,
     ):
-        self.grad_h_pre = grad_h_pre
+        assert enable_hf32 is True
+        self.grad_h_pre = grad_pre
         hc_mult, num_iters, _, norm_eps = self._config
         with torch.enable_grad():
-            inputs = [tensor.detach().clone().requires_grad_(True) for tensor in (x, phi, alpha, bias, premix)]
+            inputs = [tensor.detach().clone().requires_grad_(True) for tensor in (x, phi, alpha, bias, pre_mix)]
             h_in, h_post, h_res, h_pre_out = self._forward_math(*inputs, hc_mult, num_iters, hc_eps, norm_eps)
             return torch.autograd.grad(
                 (h_in, h_post, h_res, h_pre_out),
                 tuple(inputs),
-                grad_outputs=(grad_h_in, grad_h_post, grad_h_res.flatten(-2), grad_h_pre),
+                grad_outputs=(grad_h_in, grad_h_post, grad_h_res.flatten(-2), grad_pre),
             )
 
 
@@ -115,7 +130,23 @@ class _CpuMhcOps:
 def fixture_cpu_mhc_ops(monkeypatch):
     """Swap the CANN operators and the NPU-only input validation for CPU stand-ins."""
     ops = _CpuMhcOps()
-    monkeypatch.setattr(mhc_ascendc, "_get_mhc_ops", lambda name: (ops.pre, ops.pre_backward))
+    monkeypatch.setitem(
+        sys.modules,
+        "torch_npu",
+        SimpleNamespace(
+            npu=SimpleNamespace(
+                aclnn=SimpleNamespace(allow_hf32=True),
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        mhc_ascendc,
+        "cann_ops_transformer",
+        SimpleNamespace(
+            mhc_pre_sinkhorn=ops.pre,
+            mhc_pre_sinkhorn_backward_v2=ops.pre_backward,
+        ),
+    )
     monkeypatch.setattr(mhc_ascendc, "_validate_pre_inputs", lambda *args, **kwargs: None)
     return ops
 
@@ -283,12 +314,14 @@ class _CpuSinkhornOps:
 @pytest.fixture(name="cpu_sinkhorn_ops")
 def fixture_cpu_sinkhorn_ops(monkeypatch):
     ops = _CpuSinkhornOps()
-
-    def get_ops(name):
-        assert name == "mhc_pre_sinkhorn"
-        return ops.pre, ops.pre_backward
-
-    monkeypatch.setattr(mhc_ascendc, "_get_mhc_ops", get_ops)
+    monkeypatch.setattr(
+        mhc_ascendc,
+        "cann_ops_transformer",
+        SimpleNamespace(
+            mhc_pre_sinkhorn=ops.pre,
+            mhc_pre_sinkhorn_backward=ops.pre_backward,
+        ),
+    )
     monkeypatch.setattr(mhc_ascendc, "_validate_pre_inputs", lambda *args, **kwargs: None)
     return ops
 
@@ -352,34 +385,3 @@ def test_standard_pre_unused_outputs_and_outer_recompute(cpu_sinkhorn_ops, outpu
     torch.testing.assert_close(output, expected_output)
     for gradient, reference_gradient in zip(actual, expected, strict=True):
         torch.testing.assert_close(gradient, reference_gradient, rtol=1e-5, atol=1e-5)
-
-
-@pytest.mark.parametrize("operator_name", ["mhc_pre_sinkhorn", "mhc_pre_sinkhorn_premix", "mhc_post"])
-def test_native_loader_resolves_only_requested_operator_pair(monkeypatch, operator_name):
-    forward, backward = object(), object()
-    names = (operator_name, f"{operator_name}_backward")
-    namespace = SimpleNamespace(**{name: SimpleNamespace(default=op) for name, op in zip(names, (forward, backward))})
-    monkeypatch.setattr(torch.ops, "cann_ops_transformer", namespace)
-    requested = []
-
-    class Exports:
-        def __getattr__(self, name):
-            requested.append(name)
-            if name not in names:
-                raise AttributeError(name)
-            return object()
-
-    def import_package(name):
-        if name == "cann_ops_transformer":
-            return object()
-        if name == "cann_ops_transformer.ops":
-            return Exports()
-        raise ImportError(name)
-
-    monkeypatch.setattr(mhc_ascendc, "import_module", import_package)
-    mhc_ascendc._get_mhc_ops.cache_clear()
-    try:
-        assert mhc_ascendc._get_mhc_ops(operator_name) == (forward, backward)
-        assert requested == list(names)
-    finally:
-        mhc_ascendc._get_mhc_ops.cache_clear()

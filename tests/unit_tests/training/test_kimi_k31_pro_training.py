@@ -96,7 +96,7 @@ class KimiK31ProTrainingTests(unittest.TestCase):
             f"{package_name}.moe": SimpleNamespace(FSDPTurboKimiSparseMoeBlock=object),
             "fsdp_turbo.ops.flash_attn": SimpleNamespace(flash_attention_forward=Mock()),
             "fsdp_turbo.ops.lightning_indexer": SimpleNamespace(
-                lightning_indexer_topk=topk, lightning_indexer_kl_loss=kl_loss
+                lightning_indexer=topk, lightning_indexer_kl_loss=kl_loss
             ),
             "fsdp_turbo.ops.sparse_flash_attention": SimpleNamespace(sparse_flash_attention=sparse_attention),
         }

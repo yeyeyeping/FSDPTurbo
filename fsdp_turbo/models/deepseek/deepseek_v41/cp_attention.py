@@ -27,16 +27,10 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
 from fsdp_turbo.ops.einsum import einsum
-from fsdp_turbo.ops.lightning_indexer import fused_lightning_indexer
 from fsdp_turbo.ops.sparse_flash_mla import indexed_sparse_attention
 
 from .attention import Attention
-from .indexer import (
-    _compute_index_score,
-    _topk_by_position,
-    canonical_index_order,
-    select_candidate_blocks,
-)
+from .indexer import canonical_index_order
 from .layers import apply_rotary_emb
 from .model_args import ModelArgs
 from .runtime import ContextParallelAttentionState, TNDDocumentState
@@ -199,7 +193,6 @@ class CPAttention(Attention):
         """Compressed KV and index top-k for one document."""
         segment = projection.segment
         ratio = self.compress_ratio
-        device = projection.xs.device
         rows = segment.q_hi // ratio
         compress_state = state.setdefault(("compress", ratio), {})
         index_key_state = state.setdefault(("index_k", ratio), {})
@@ -226,8 +219,8 @@ class CPAttention(Attention):
             return compressed, topk_state[segment.doc_id]
 
         indexer = self.indexer
-        if indexer.use_fused_lightning_indexer:
-            indices, candidates = self._compute_fused_index_tiles(
+        if indexer.native_indexer or indexer.quantized_indexer:
+            indices, candidates = self._index_document(
                 projection, index_key_state[segment.doc_id], candidate_state.get(segment.doc_id)
             )
             if indexer.is_candidate_source:
@@ -237,36 +230,32 @@ class CPAttention(Attention):
         query_index = indexer.wq_b(projection.qr).unflatten(-1, (indexer.n_local_heads, indexer.index_head_dim))
         query_index = apply_rotary_emb(query_index, projection.freqs_q)
         weights = indexer.weights_proj(projection.xs) * (indexer.softmax_scale * indexer.n_heads**-0.5)
-        score = _compute_index_score(query_index, index_key_state[segment.doc_id], weights)
-        visible = ((segment.q_lo + torch.arange(1, segment.q_hi - segment.q_lo + 1, device=device)) // ratio).unsqueeze(
-            -1
+        indices, candidates, candidate_lengths = indexer.select(
+            query_index,
+            index_key_state[segment.doc_id][:, :rows],
+            weights,
+            query_start=segment.q_lo,
+            index_offset=0,
+            candidates=candidate_state[segment.doc_id] if indexer.uses_candidates else None,
         )
-        score = score.masked_fill(torch.arange(rows, device=device) >= visible, -torch.inf)
         if indexer.is_candidate_source:
-            candidate_state[segment.doc_id] = select_candidate_blocks(
-                score,
-                visible,
-                indexer.candidate_topk_blocks,
-                indexer.candidate_block_size,
-            )
-        elif indexer.uses_candidates:
-            score = score.masked_fill(~candidate_state[segment.doc_id], -torch.inf)
-        values, selected = _topk_by_position(score, min(indexer.index_topk, rows))
-        indices = canonical_index_order(torch.where(values > -torch.inf, selected, -1)).int()
-        # Short documents yield narrower rows; pad to one width before concatenation.
-        width = indices.shape[-1]
-        if width < indexer.index_topk:
-            indices = torch.nn.functional.pad(indices, (0, indexer.index_topk - width), value=-1)
+            candidate_state[segment.doc_id] = (candidates, candidate_lengths)
+        indices = canonical_index_order(indices)
+        indices = torch.nn.functional.pad(indices, (0, indexer.index_topk - indices.shape[-1]), value=-1)
         topk_state[segment.doc_id] = indices
         return compressed, indices
 
     @torch.no_grad()
-    def _compute_fused_index_tiles(self, projection, keys, candidates):
+    def _index_document(self, projection, keys, candidates):
         indexer = self.indexer
         segment = projection.segment
         length = segment.q_hi - segment.q_lo
         ratio = self.compress_ratio
-        streaming = self.enable_long_sequence_chunking and indexer.chunking_plan.index_query_tile > 0
+        streaming = (
+            self.enable_long_sequence_chunking
+            and indexer.chunking_plan.index_query_tile > 0
+            and indexer.quantized_indexer
+        )
         if streaming:
             tile = indexer.chunking_plan.index_query_tile
             tile_size = max(ratio, tile // ratio * ratio)
@@ -278,33 +267,24 @@ class CPAttention(Attention):
             query = indexer.wq_b(projection.qr[:, lo:hi]).unflatten(-1, (indexer.n_local_heads, indexer.index_head_dim))
             query = apply_rotary_emb(query, projection.freqs_q[lo:hi])
             weights = indexer.weights_proj(projection.xs[:, lo:hi]) * (indexer.softmax_scale * indexer.n_heads**-0.5)
-            options = {}
+            tile_candidates = None
             if indexer.uses_candidates:
-                options = dict(
-                    candidate_block_size=indexer.candidate_block_size,
-                    candidate_block_indices=candidates[0][lo:hi] if streaming else candidates[0],
-                    candidate_block_length=candidates[1][lo:hi] if streaming else candidates[1],
-                )
-            elif indexer.is_candidate_source:
-                options = dict(
-                    candidate_topk_blocks=indexer.candidate_topk_blocks,
-                    candidate_block_size=indexer.candidate_block_size,
+                tile_candidates = (
+                    candidates[0][lo:hi] if streaming else candidates[0],
+                    candidates[1][lo:hi] if streaming else candidates[1],
                 )
             if not streaming:
                 # Preserve the BSND candidate-kernel path on devices without QLI/QSLI.
                 query = F.pad(query, (0, 0, 0, 0, segment.q_lo, 0))
                 weights = F.pad(weights, (0, 0, segment.q_lo, 0))
-            indices, blocks, lengths = fused_lightning_indexer(
+            indices, blocks, lengths = indexer.select(
                 query,
                 keys[:, : (segment.q_lo + hi) // ratio],
                 weights,
-                topk=indexer.index_topk,
-                compress_ratio=ratio,
                 index_offset=0,
                 attention_mask=None,
-                page_size=indexer.lightning_indexer_page_size,
                 **({"query_start": segment.q_lo + lo} if streaming else {}),
-                **options,
+                candidates=tile_candidates,
             )
             if not streaming:
                 return canonical_index_order(indices[:, segment.q_lo : segment.q_hi]), (blocks, lengths)

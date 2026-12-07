@@ -17,6 +17,8 @@ import argparse
 import logging
 import os
 
+from dataclasses import asdict
+
 import torch
 from transformers import AutoConfig
 
@@ -50,6 +52,7 @@ def _overwrite_glm52_config(model_config, config):
     example. Chunk loss is read from the generic ``memory`` plan.
     """
     set_fused_overrides(model_config, config)
+    model_config.ops = {name: value for name, value in asdict(config.ops).items() if value is not None}
     model_config.use_sparse_flash_attn = config.model.use_sparse_flash_attn
     model_config.indexer_loss_coeff = config.model.indexer_loss_coeff
     model_config.use_grouped_expert_matmul = getattr(config.model, "use_grouped_expert_matmul", False)
@@ -136,9 +139,8 @@ class Glm52Trainer(BaseTrainer):
     def build_model(self):
         print_rank(logger.info, "> Building GLM-5.2 Model...")
 
-        ops = dict(self.config.ops)
-        if not self.config.model.use_fused_lightning_indexer:
-            ops.setdefault("lightning_indexer_topk", "eager")
+        ops = {name: value for name, value in asdict(self.config.ops).items() if value is not None}
+        if ops.get("lightning_indexer") == "eager":
             ops.setdefault("lightning_indexer_kl_loss", "eager")
         set_ops_backend_config(ops)
 

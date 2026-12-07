@@ -28,7 +28,7 @@ with one shared expert.  Overrides, by concern:
 
   - Glm52RMSNorm: fused RMSNorm (``npu_rms_norm``) on NPU
   - Glm52Indexer: split build/select so the indexer KL loss can keep
-    gradients; top-k selection via the ``lightning_indexer_topk`` operator
+    gradients; top-k selection via the ``lightning_indexer`` operator
   - Glm52Attention: interleaved RoPE via the ``rope`` operator, MLA-absorbed
     sparse attention via the ``sparse_flash_attention`` operator (eager
     expanded-attention fallback), the fused indexer KL loss attached with an
@@ -80,7 +80,7 @@ from fsdp_turbo.distributed.context_parallel.ulysses.utils import (
 )
 from fsdp_turbo.distributed.parallel_state import get_parallel_state
 from fsdp_turbo.memory.chunk_loss.chunk_loss import calculate_lm_loss, chunk_loss
-from fsdp_turbo.ops.lightning_indexer import lightning_indexer_kl_loss, lightning_indexer_topk
+from fsdp_turbo.ops.lightning_indexer import lightning_indexer_kl_loss, lightning_indexer
 from fsdp_turbo.ops.sparse_flash_attention import sparse_flash_attention
 from fsdp_turbo.ops.moe import grouped_matmul, permute, swiglu, unpermute
 from fsdp_turbo.ops.rms_norm import rms_norm
@@ -219,16 +219,9 @@ class Glm52Indexer(HFGlmMoeDsaIndexer):
     ``build_index_tensors`` returns the rotated indexer query/key and the head
     weights (pre-scaled by ``H**-0.5 * softmax_scale`` so the same tensors feed
     the fused lightning-indexer kernel, the eager top-k and the KL loss).
-    ``select_topk`` dispatches to the ``lightning_indexer_topk`` operator: the
-    fused kernel when ``use_fused_lightning_indexer`` is set, otherwise the
-    torch reference implementation (which also backs the CUDA path, since the
-    operator registry falls back to it when no fused registration matches the
-    device).
+    ``select_topk`` passes the mask unchanged to ``lightning_indexer``;
+    the selected backend owns mask handling.
     """
-
-    def __init__(self, config, layer_idx: int):
-        super().__init__(config, layer_idx)
-        self.use_fused_lightning_indexer = bool(getattr(config, "use_fused_lightning_indexer", False))
 
     def build_index_tensors(
         self,
@@ -263,16 +256,14 @@ class Glm52Indexer(HFGlmMoeDsaIndexer):
         attention_mask: torch.Tensor | None,
         position_ids: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        # The fused kernel has no padding-mask input; the reference path
-        # applies the mask. The ops config selects the backend.
-        mask = None if self.use_fused_lightning_indexer else attention_mask
-        indices, scores = lightning_indexer_topk(
+        """Select keys and scores with mask handling delegated to the backend."""
+        indices, scores = lightning_indexer(
             query,
             key,
             weights,
             self.index_topk,
             position_ids=position_ids,
-            attention_mask=mask,
+            attention_mask=attention_mask,
             return_scores=True,
         )
         # The operator keeps the BSND singleton key dim; attention consumes [B, S, K].

@@ -79,14 +79,14 @@ def test_tilekernels_engram_gate_cpu_forward_and_all_gradients():
 
 def test_engram_config_uses_default_backend_selection():
     config = FSDPTurboConfig()
-    assert config.ops.get("engram_gate") is None
+    assert config.ops.engram_gate is None
 
 
 @pytest.mark.parametrize("implementation", ["eager", "pypto", "tilekernels"])
 def test_engram_config_accepts_backends_from_yaml(tmp_path, implementation):
     path = tmp_path / "config.yaml"
     path.write_text(f"ops:\n  engram_gate: {implementation}\n", encoding="utf-8")
-    assert load_config_from_yaml(path).ops["engram_gate"] == implementation
+    assert load_config_from_yaml(path).ops.engram_gate == implementation
 
 
 @pytest.mark.parametrize("implementation", ["unknown", "", True, 1, [], {}])
@@ -97,7 +97,7 @@ def test_engram_config_rejects_invalid_backends(implementation):
 
 def test_engram_config_accepts_null_backend():
     config = FSDPTurboConfig(ops={"engram_gate": None})
-    assert config.ops.get("engram_gate") is None
+    assert config.ops.engram_gate is None
 
 
 @pytest.mark.parametrize("implementation", ["eager", "pypto", "tilekernels"])

@@ -15,6 +15,7 @@ from fsdp_turbo.models.deepseek.deepseek_v41 import context_parallel
 from fsdp_turbo.models.deepseek.deepseek_v41.layers import Block, make_identity_pre_mix
 from fsdp_turbo.models.deepseek.deepseek_v41.model_args import LongSequenceChunkingPlan, ModelArgs
 from fsdp_turbo.models.deepseek.deepseek_v41.runtime import ContextParallelAttentionState
+from fsdp_turbo.ops.lightning_indexer_v2 import lightning_indexer_v2_eager
 
 
 class _Blocks(nn.Module):
@@ -66,13 +67,14 @@ def test_chunking_switches_select_independent_paths(monkeypatch, enabled, stream
     monkeypatch.setattr(context_parallel.dist, "get_world_size", lambda group=None: 1)
     monkeypatch.setattr(context_parallel.dist, "get_rank", lambda group=None: 0)
     score_shapes = []
-    original = context_parallel._compute_index_score
+    original = lightning_indexer_v2_eager.select_compressed_keys
 
-    def trace(query, keys, weights):
+    def trace(query, keys, weights, **kwargs):
         score_shapes.append((query.shape[1], keys.shape[1]))
-        return original(query, keys, weights)
+        assert kwargs["selection_tiles"] is None
+        return original(query, keys, weights, **kwargs)
 
-    monkeypatch.setattr(context_parallel, "_compute_index_score", trace)
+    monkeypatch.setattr(lightning_indexer_v2_eager, "select_compressed_keys", trace)
     model = _Blocks(tile, enabled=enabled, stream=stream)
     first = model.layers[0]
     assert first.shared_expert_chunk_size == (2048 if enabled else 0)

@@ -40,7 +40,7 @@ class ContextParallelAttentionState(NamedTuple):
     compress_kv: torch.Tensor | None = None
     index_k: torch.Tensor | None = None
     topk_idxs: torch.Tensor | None = None
-    candidates: torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None = None
+    candidates: tuple[torch.Tensor, torch.Tensor] | None = None
     indexer_inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
     tnd_documents: TNDDocumentState | None = None
 
@@ -50,7 +50,6 @@ _SLOTS = (
     "index_k",
     "indexer_inputs",
     "topk_idxs",
-    "candidates",
     "packed_candidates",
     "candidate_block_indices",
     "candidate_block_length",
@@ -114,8 +113,7 @@ class SharedAttentionRuntime:
         self.indexer_inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
         self.index_k: torch.Tensor | None = None
         self.topk_idxs: torch.Tensor | None = None
-        self.candidates: torch.Tensor | None = None
-        self.packed_candidates: list[torch.Tensor] | None = None
+        self.packed_candidates: list[tuple[torch.Tensor, torch.Tensor]] | None = None
         self.candidate_block_indices: torch.Tensor | None = None
         self.candidate_block_length: torch.Tensor | None = None
 
