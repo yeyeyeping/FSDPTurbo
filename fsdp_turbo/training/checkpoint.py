@@ -12,10 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from __future__ import annotations
+
+import json
 import logging
 import os
 from contextlib import nullcontext
 from datetime import datetime
+from typing import TYPE_CHECKING
 
 # DCP is an optional dependency, so its imports and Stateful implementation are
 # defined conditionally below.
@@ -23,7 +27,13 @@ from datetime import datetime
 
 import torch
 
+from fsdp_turbo.training.dataset.length_balanced_sampler import LengthBalancedDistributedSampler
 from fsdp_turbo.utils.log import print_rank
+
+if TYPE_CHECKING:
+    from torch.utils.data import DataLoader
+
+    from fsdp_turbo.fsdp_turbo_config import DataConfig
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +58,7 @@ except ImportError:
 # {"app": {"optim": {"state": {<param fqn>: {...}}}}}. Keep in sync with the
 # literals used in ``_save_dcp``/``_load_dcp`` and ``_AppState.state_dict``.
 _OPTIM_STATE_KEY_PREFIX = "app.optim.state."
+_LENGTH_BALANCED_SAMPLER_KEY = "app.length_balanced_sampler_fingerprint"
 
 
 def _validate_optimizer_routing(saved_manifest, optimizer):
@@ -58,16 +69,37 @@ def _validate_optimizer_routing(saved_manifest, optimizer):
         )
 
 
-def dataset_fingerprint(data_cfg) -> str:
-    """Build a string that uniquely identifies the training dataset.
-
-    Two configs that produce the same fingerprint are considered to refer
-    to the same dataset, making it safe to restore ``global_step`` from
-    a checkpoint.
-    """
+def dataset_fingerprint(data_cfg: DataConfig | None) -> str:
+    """Identify the configured dataset source and batch size."""
     if data_cfg is None:
         return ""
     return f"{data_cfg.dataset_path}|{data_cfg.dataset_config}|{data_cfg.split}|{data_cfg.batch_size}"
+
+
+def length_balanced_sampler_fingerprint(data_cfg: DataConfig | None, dataloader: DataLoader | None) -> str:
+    """Identify the ordered data and settings for rank-local sample order.
+
+    Return an empty string when the loader does not use length balancing.
+    Raise ValueError if the active sampler lacks an ordered dataset digest.
+    """
+    sampler = getattr(dataloader, "sampler", None)
+    if data_cfg is None or not isinstance(sampler, LengthBalancedDistributedSampler):
+        return ""
+    if not sampler.dataset_digest:
+        raise ValueError("Length-balanced checkpointing requires an ordered dataset digest on the sampler.")
+    return json.dumps(
+        {
+            "batch_size": sampler.batch_size,
+            "dataset_digest": sampler.dataset_digest,
+            "dataset_size": len(sampler.dataset),
+            "num_replicas": sampler.num_replicas,
+            "seed": sampler.seed,
+            "shuffle": sampler.shuffle,
+            "sample_length_column": data_cfg.sample_length_column,
+            "max_seq_length": data_cfg.max_seq_length,
+        },
+        sort_keys=True,
+    )
 
 
 # ------------------------------------------------------------------
@@ -142,6 +174,9 @@ if _HAS_DCP:
             result["global_step"] = self.global_step
             result["consumed_samples"] = self.consumed_samples
             result["dataset_fingerprint"] = dataset_fingerprint(self.data_cfg)
+            result["length_balanced_sampler_fingerprint"] = length_balanced_sampler_fingerprint(
+                self.data_cfg, self.dataloader
+            )
             result["online_pack_fingerprint"] = getattr(getattr(self.dataloader, "dataset", None), "fingerprint", None)
 
             if (
@@ -203,11 +238,12 @@ if _HAS_DCP:
                 self.global_step = int(state_dict["global_step"])
             self.consumed_samples = int(state_dict.get("consumed_samples", 0))
             self.dataset_fingerprint = state_dict.get("dataset_fingerprint", "")
+            self.length_balanced_sampler_fingerprint = state_dict.get("length_balanced_sampler_fingerprint", "")
             self.online_pack_fingerprint = state_dict.get("online_pack_fingerprint", None)
             self.dataloader_state_dict = state_dict.get("dataloader_state_dict", None)
 
     class _OptimStateTolerantLoadPlanner(DefaultLoadPlanner):
-        """DCP load planner that tolerates missing *optimizer-state* keys only.
+        """DCP load planner that tolerates missing lazy optimizer state and legacy sampler metadata.
 
         Optimizer state is created lazily, when a parameter receives its first
         gradient.  Parameters whose output never joins the differentiable path
@@ -222,8 +258,8 @@ if _HAS_DCP:
         This planner drops such keys from the load plan: the affected
         parameters keep the fresh zero state produced by template generation
         (they are never updated anyway, since they receive no gradients).
-        Every other key — model weights, scheduler, metadata — stays strict,
-        so genuine architecture mismatches still fail the load.
+        Older checkpoints may also omit the length-balanced sampler fingerprint.
+        All other checkpoint keys are loaded strictly.
         """
 
         def __init__(self, optim_state_prefix: str = _OPTIM_STATE_KEY_PREFIX, **kwargs):
@@ -236,6 +272,8 @@ if _HAS_DCP:
             # strict behavior applies.
             if self.metadata is not None and self.flatten_state_dict:
                 saved_keys = set(self.metadata.state_dict_metadata.keys())
+                if _LENGTH_BALANCED_SAMPLER_KEY not in saved_keys:
+                    self.state_dict.pop(_LENGTH_BALANCED_SAMPLER_KEY, None)
                 tolerable = [
                     key for key in self.state_dict if key.startswith(self._optim_state_prefix) and key not in saved_keys
                 ]
@@ -367,6 +405,7 @@ class Checkpointer:
         state = {"global_step": global_step}
         state["consumed_samples"] = consumed_samples
         state["dataset_fingerprint"] = dataset_fingerprint(data_cfg)
+        state["length_balanced_sampler_fingerprint"] = length_balanced_sampler_fingerprint(data_cfg, dataloader)
         state["online_pack_fingerprint"] = getattr(getattr(dataloader, "dataset", None), "fingerprint", None)
 
         if dataloader is not None and hasattr(dataloader, "sampler") and hasattr(dataloader.sampler, "state_dict"):
@@ -463,6 +502,7 @@ class Checkpointer:
             "global_step": app.global_step,
             "consumed_samples": app.consumed_samples,
             "dataset_fingerprint": app.dataset_fingerprint,
+            "length_balanced_sampler_fingerprint": app.length_balanced_sampler_fingerprint,
             "online_pack_fingerprint": app.online_pack_fingerprint,
             "dataloader_state_dict": app.dataloader_state_dict,
         }
@@ -489,6 +529,7 @@ class Checkpointer:
             "global_step": state.get("global_step", 0),
             "consumed_samples": state.get("consumed_samples", 0),
             "dataset_fingerprint": state.get("dataset_fingerprint", ""),
+            "length_balanced_sampler_fingerprint": state.get("length_balanced_sampler_fingerprint", ""),
             "online_pack_fingerprint": state.get("online_pack_fingerprint", None),
             "dataloader_state_dict": state.get("dataloader_state_dict", None),
         }

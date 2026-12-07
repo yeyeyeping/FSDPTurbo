@@ -23,16 +23,52 @@ records use configurable image and conversation columns and are converted
 through the processor's chat template before collation.
 """
 
+from __future__ import annotations
+
 import hashlib
 import json
 import logging
 import os
 from dataclasses import replace
+from typing import TYPE_CHECKING, cast
 
 import torch
 
 from fsdp_turbo.distributed.context_parallel.kv_allgather.tnd import active_lcm
 from fsdp_turbo.utils.log import print_rank
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping, MutableMapping, Sequence
+    from typing import Literal, Protocol
+
+    from datasets import Dataset
+    from torch.utils.data import DataLoader
+    from transformers import PreTrainedTokenizerBase
+
+    from fsdp_turbo.fsdp_turbo_config import DataConfig
+
+    class _MultimodalProcessor(Protocol):
+        """Methods and tokenizer shared by the supported multimodal processors."""
+
+        @property
+        def tokenizer(self) -> PreTrainedTokenizerBase: ...
+
+        def apply_chat_template(
+            self, messages: list[dict[str, object]], /, *, tokenize: Literal[False], add_generation_prompt: bool
+        ) -> str: ...
+
+        def __call__(self, **kwargs: object) -> MutableMapping[str, torch.Tensor]: ...
+
+    class _PackModelArgs(Protocol):
+        @property
+        def compress_ratios(self) -> Sequence[int]: ...
+
+    class _OnlinePackProcessor(_MultimodalProcessor, Protocol):
+        @property
+        def model_args(self) -> _PackModelArgs: ...
+
+        def measure_document(self, text: str, images: Sequence[object] | None, /) -> int: ...
+
 
 logger = logging.getLogger(__name__)
 
@@ -50,15 +86,23 @@ _PACK_MODEL_FIELDS = (
 )
 
 
-def build_dataloader(data_cfg, tokenizer=None, processor=None, *, cp_size: int = 1):
+def build_dataloader(
+    data_cfg: DataConfig | None,
+    tokenizer: PreTrainedTokenizerBase | Callable[..., Mapping[str, list[list[int]]]] | None = None,
+    processor: _MultimodalProcessor | None = None,
+    *,
+    cp_size: int = 1,
+) -> DataLoader | None:
     """Build a DataLoader from a HuggingFace dataset.
 
     Args:
-        data_cfg: A ``DataConfig`` dataclass instance.
+        data_cfg: A ``DataConfig`` dataclass instance, including optional
+            length balancing across data replicas.
         tokenizer: An optional HuggingFace tokenizer. When provided,
             the dataset is tokenized and formatted for language modeling.
         processor: An optional multimodal processor. It formats conversations,
-            loads image inputs, and creates batched model inputs.
+            loads image inputs, and creates batched model inputs. Online
+            packing also requires document lengths and compression ratios.
         cp_size: Context-parallel degree the online pack plan is built for;
             ``data.pack_online`` requires ``cp_size >= 1``.
 
@@ -75,6 +119,24 @@ def build_dataloader(data_cfg, tokenizer=None, processor=None, *, cp_size: int =
     except ImportError:
         raise ImportError("`datasets` library is required for build_dataloader. Install it with: pip install datasets")
 
+    sampler_options = None
+    if torch.distributed.is_initialized():
+        from fsdp_turbo.distributed.parallel_state import get_parallel_state
+
+        parallel_state = get_parallel_state()
+        sampler_options = dict(
+            num_replicas=parallel_state.get_data_group_size(),
+            rank=parallel_state.get_data_rank(),
+            shuffle=data_cfg.shuffle,
+        )
+    balance_samples = (
+        data_cfg.balance_sample_lengths
+        and data_cfg.batch_size > 1
+        and sampler_options is not None
+        and sampler_options["num_replicas"] > 1
+    )
+    length_column = data_cfg.sample_length_column
+
     print_rank(
         logger.info,
         f"> Building DataLoader for {data_cfg.dataset_path} {data_cfg.dataset_config} {data_cfg.split}",
@@ -83,10 +145,12 @@ def build_dataloader(data_cfg, tokenizer=None, processor=None, *, cp_size: int =
         if processor is None:
             raise ValueError("A processor is required when data.is_multimodal is enabled.")
         if _is_local_jsonl(data_cfg.dataset_path):
-            dataset = _LocalJsonlMultimodalDataset(data_cfg.dataset_path, data_cfg, processor)
+            raw_dataset = dataset = _LocalJsonlMultimodalDataset(
+                data_cfg.dataset_path, data_cfg, processor, balance_samples=balance_samples
+            )
         else:
-            dataset = load_dataset("json", data_files=data_cfg.dataset_path, split=data_cfg.split)
-            dataset = _process_multimodal_dataset(dataset, data_cfg, processor)
+            raw_dataset = load_dataset("json", data_files=data_cfg.dataset_path, split=data_cfg.split)
+            dataset = _process_multimodal_dataset(raw_dataset, data_cfg, processor)
         collate_fn = _MultimodalCollator(
             processor,
             data_cfg.image_column,
@@ -94,8 +158,8 @@ def build_dataloader(data_cfg, tokenizer=None, processor=None, *, cp_size: int =
             data_cfg=data_cfg,
         )
     else:
-        dataset = _load_text_dataset(data_cfg)
-        dataset = _process_text_dataset(dataset, data_cfg, tokenizer) if tokenizer is not None else dataset
+        raw_dataset = _load_text_dataset(data_cfg)
+        dataset = _process_text_dataset(raw_dataset, data_cfg, tokenizer) if tokenizer is not None else raw_dataset
         collate_fn = None
 
     if data_cfg.pack_online:
@@ -105,7 +169,8 @@ def build_dataloader(data_cfg, tokenizer=None, processor=None, *, cp_size: int =
         from fsdp_turbo.training.dataset.packing import PackConfig
 
         source_dataset = dataset
-        lcm = active_lcm(processor.model_args.compress_ratios)
+        pack_processor = cast("_OnlinePackProcessor", processor)
+        lcm = active_lcm(pack_processor.model_args.compress_ratios)
         pack_config = PackConfig(
             budget=data_cfg.max_seq_length,
             max_docs=data_cfg.max_documents_per_pack,
@@ -117,27 +182,56 @@ def build_dataloader(data_cfg, tokenizer=None, processor=None, *, cp_size: int =
         # Measuring the full length lets the plan account for how much it cuts.
         def measure(index: int) -> int:
             row = source_dataset[index]
-            return processor.measure_document(row["text"], row.get(data_cfg.image_column))
+            return pack_processor.measure_document(row["text"], row.get(data_cfg.image_column))
 
         dataset = OnlinePackDataset(
             source_dataset,
             measure,
             pack_config,
-            fingerprint_context=_pack_fingerprint_context(data_cfg, source_dataset, processor, tokenizer, cp_size),
+            fingerprint_context=_pack_fingerprint_context(data_cfg, source_dataset, pack_processor, tokenizer, cp_size),
         )
+
+    length_dataset = dataset
+    if data_cfg.balance_sample_lengths and not data_cfg.is_multimodal:
+        if length_column is not None:
+            length_dataset = dataset.select_columns([length_column])
+            dataset = dataset.remove_columns(length_column)
+        elif "attention_mask" in dataset.column_names:
+            length_dataset = dataset.select_columns(["attention_mask"])
 
     sampler = None
-    if torch.distributed.is_initialized():
+    if sampler_options is not None:
         from torch.utils.data.distributed import DistributedSampler
-        from fsdp_turbo.distributed.parallel_state import get_parallel_state
 
-        parallel_state = get_parallel_state()
-        sampler = DistributedSampler(
-            dataset,
-            num_replicas=parallel_state.get_data_group_size(),
-            rank=parallel_state.get_data_rank(),
-            shuffle=data_cfg.shuffle,
-        )
+        if balance_samples:
+            from fsdp_turbo.training.dataset.length_balanced_sampler import LengthBalancedDistributedSampler
+
+            if isinstance(length_dataset, _LocalJsonlMultimodalDataset) and length_dataset.sample_lengths is not None:
+                measure_length = length_dataset.sample_lengths.__getitem__
+            else:
+
+                def measure_length(index: int) -> int:
+                    return _measure_sample_length(length_dataset[index], data_cfg, processor)
+
+            if isinstance(raw_dataset, _LocalJsonlMultimodalDataset):
+                dataset_digest = raw_dataset.sample_digest
+            elif _is_local_file(data_cfg.dataset_path):
+                digest = hashlib.sha256()
+                with open(data_cfg.dataset_path, "rb") as stream:
+                    for block in iter(lambda: stream.read(1024 * 1024), b""):
+                        digest.update(block)
+                dataset_digest = digest.hexdigest()
+            else:
+                dataset_digest = _ordered_dataset_digest(raw_dataset)
+            sampler = LengthBalancedDistributedSampler(
+                dataset,
+                measure_length,
+                batch_size=data_cfg.batch_size,
+                dataset_digest=dataset_digest,
+                **sampler_options,
+            )
+        else:
+            sampler = DistributedSampler(dataset, **sampler_options)
         shuffle = False
     else:
         shuffle = data_cfg.shuffle
@@ -205,6 +299,22 @@ def _is_local_jsonl(dataset_path):
     )
 
 
+def _ordered_dataset_digest(dataset: Dataset) -> str:
+    """Digest bounded Arrow batches in the dataset's logical row order."""
+    import pyarrow as pa
+
+    digest = hashlib.sha256(dataset.features.arrow_schema.remove_metadata().serialize())
+    arrow_dataset = dataset.with_format("arrow")
+    rows_per_batch = 1024
+    for start in range(0, len(dataset), rows_per_batch):
+        rows = arrow_dataset[start : start + rows_per_batch].combine_chunks().replace_schema_metadata(None)
+        with pa.BufferOutputStream() as sink:
+            with pa.ipc.new_stream(sink, rows.schema) as writer:
+                writer.write_table(rows)
+            digest.update(sink.getvalue())
+    return digest.hexdigest()
+
+
 _LOCAL_FILE_BUILDERS = {
     ".json": "json",
     ".jsonl": "json",
@@ -213,6 +323,26 @@ _LOCAL_FILE_BUILDERS = {
     ".csv": "csv",
     ".txt": "text",
 }
+
+
+def _measure_sample_length(sample, data_cfg, processor) -> int:
+    column = data_cfg.sample_length_column
+    if column is not None:
+        length = sample.get(column)
+        if length is None:
+            raise ValueError(f"Missing token length in data.sample_length_column={column!r}.")
+        return length.item() if isinstance(length, torch.Tensor) and length.ndim == 0 else length
+    if data_cfg.is_multimodal:
+        measure_document = getattr(processor, "measure_document", None)
+        if callable(measure_document):
+            return min(data_cfg.max_seq_length, measure_document(sample["text"], sample.get(data_cfg.image_column)))
+        # Use the rendered prompt when the processor cannot cheaply count image tokens.
+        return len(processor.tokenizer(sample["text"], padding=False, truncation=True)["input_ids"])
+    if "attention_mask" in sample:
+        return int(torch.as_tensor(sample["attention_mask"]).sum().item())
+    if "input_ids" in sample:
+        return len(sample["input_ids"])
+    raise ValueError("Length balancing requires tokenized text or data.sample_length_column.")
 
 
 def _load_text_dataset(data_cfg):
@@ -238,12 +368,15 @@ def _load_text_dataset(data_cfg):
             # avoids materializing unrelated nested columns, which are large
             # and are not readable with every pyarrow build
             # ("Index not in dictionary bounds").
+            columns = [data_cfg.text_column]
+            if data_cfg.balance_sample_lengths and data_cfg.sample_length_column is not None:
+                columns.append(data_cfg.sample_length_column)
             try:
                 return load_dataset(
                     "parquet",
                     data_files=path,
                     split=data_cfg.split,
-                    columns=[data_cfg.text_column],
+                    columns=columns,
                 )
             except TypeError:
                 # Older datasets releases do not expose ParquetConfig.columns.
@@ -255,16 +388,22 @@ def _load_text_dataset(data_cfg):
 class _LocalJsonlMultimodalDataset(torch.utils.data.Dataset):
     """Lazily read local JSONL without building a Hugging Face Arrow cache."""
 
-    def __init__(self, path, data_cfg, processor):
+    def __init__(self, path, data_cfg, processor, *, balance_samples: bool = False):
         self.path = os.fspath(path)
         self.data_cfg = data_cfg
         self.processor = processor
-        self.offsets = []
+        self.offsets = [0]
+        self.sample_lengths = [] if balance_samples and data_cfg.sample_length_column is not None else None
+        digest = hashlib.sha256() if balance_samples else None
         with open(self.path, "rb") as stream:
-            while stream.readline():
+            while line := stream.readline():
+                if digest is not None:
+                    digest.update(line)
+                if self.sample_lengths is not None:
+                    self.sample_lengths.append(_measure_sample_length(json.loads(line), data_cfg, processor))
                 self.offsets.append(stream.tell())
-        self.offsets.insert(0, 0)
         self.offsets.pop()
+        self.sample_digest = digest.hexdigest() if digest is not None else None
 
     def __len__(self):
         return len(self.offsets)
@@ -286,7 +425,10 @@ def _process_text_dataset(dataset, data_cfg, tokenizer):
         )
 
     dataset = dataset.map(tokenize_function, batched=True)
-    dataset.set_format(type="torch", columns=["input_ids", "attention_mask"])
+    columns = ["input_ids", "attention_mask"]
+    if data_cfg.balance_sample_lengths and data_cfg.sample_length_column is not None:
+        columns.append(data_cfg.sample_length_column)
+    dataset.set_format(type="torch", columns=columns)
 
     def add_labels(examples):
         examples["labels"] = examples["input_ids"].masked_fill(examples["attention_mask"] == 0, -100)
@@ -306,6 +448,8 @@ def _process_multimodal_example(example, data_cfg, processor):
     conversation_column = data_cfg.conversation_column
     image_column = data_cfg.image_column
     if example.get("documents"):
+        if data_cfg.balance_sample_lengths:
+            raise ValueError("data.balance_sample_lengths requires unpacked records.")
         if data_cfg.pack_online:
             raise ValueError("data.pack_online requires un-packed records; remove the existing documents column.")
         documents = []
@@ -325,12 +469,15 @@ def _process_multimodal_example(example, data_cfg, processor):
     if data_cfg.sfa_layout == "TND" and not data_cfg.pack_online:
         raise ValueError("data.sfa_layout=TND requires packed records with documents.")
 
-    return _render_multimodal_record(
+    result = _render_multimodal_record(
         example[conversation_column],
         example.get(image_column, None),
         processor,
         image_column,
     )
+    if data_cfg.balance_sample_lengths and data_cfg.sample_length_column is not None:
+        result[data_cfg.sample_length_column] = example.get(data_cfg.sample_length_column)
+    return result
 
 
 def _build_messages_with_image_markers(messages_raw, image_paths):

@@ -85,17 +85,21 @@ FSDPTurbo与HuggingFace Transformers原生训练的主要差异：
 
 ## 数据与在线打包配置
 
-在线打包的配置项（校验在`FSDPTurboConfig.__post_init__`的`validate_data_config`中完成）：
+数据加载配置项在`FSDPTurboConfig.__post_init__`的`validate_data_config`中校验。
 
 | 配置项 | 默认值 | 说明 |
 |---|---|---|
 | `data.pack_online` | `false` | 启动期构建pack plan，不落盘；对应Megatron `--pack` |
 | `data.max_documents_per_pack` | `0` | 单个pack最多文档数，`0`表示不限 |
 | `data.pack_oversized_policy` | `"error"` | 超长文档策略：`error`报错，`skip`跳过，`truncate`截断到`max_seq_length` |
+| `data.balance_sample_lengths` | `false` | 当每个data rank的`batch_size`为大于1的整数时，在同一个全局microbatch内均衡有效token数 |
+| `data.sample_length_column` | `null` | 样本长度均衡使用的可选预计算token数列 |
 
 `data.pack_online: true`要求`data.is_multimodal: true`且`data.sfa_layout: "TND"`；
 `data.max_documents_per_pack`必须是非负整数；`data.pack_oversized_policy`只能是
 `error`、`skip`或`truncate`。完整行为与限制见[在线打包](../features/online_packing.md)。
+
+样本长度均衡适用于未打包的数据，详见[样本长度均衡](../features/sample_length_balancing.md)。
 
 详见 [模型支持列表](../models/supported_models.md) 与 [模型适配指南](../develop/model_adaptation.md)。
 

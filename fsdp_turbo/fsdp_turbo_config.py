@@ -310,6 +310,8 @@ class DataConfig:
     # ``error`` rejects an oversized document, ``skip`` leaves it out of the plan,
     # ``truncate`` cuts it to ``max_seq_length``.
     pack_oversized_policy: Literal["error", "skip", "truncate"] = "error"
+    balance_sample_lengths: bool = False
+    sample_length_column: Optional[str] = None
 
 
 @dataclass
@@ -860,6 +862,29 @@ class FSDPTurboConfig:
         """Validate and normalize dataloader configuration."""
         if self.data.max_seq_length <= 0:
             raise ValueError("data.max_seq_length must be positive.")
+        if not isinstance(self.data.balance_sample_lengths, bool):
+            raise ValueError("data.balance_sample_lengths must be a boolean.")
+        length_column = self.data.sample_length_column
+        if length_column is not None and (not isinstance(length_column, str) or not length_column.strip()):
+            raise ValueError("data.sample_length_column must be a non-empty column name when provided.")
+        if self.data.balance_sample_lengths:
+            if not isinstance(self.data.batch_size, int) or self.data.batch_size <= 1:
+                raise ValueError(
+                    "data.balance_sample_lengths requires data.batch_size to be an integer greater than 1."
+                )
+            if self.data.pack_online or self.data.sfa_layout == "TND":
+                raise ValueError("data.balance_sample_lengths requires unpacked records.")
+            data_columns = (
+                "text",
+                "input_ids",
+                "attention_mask",
+                "labels",
+                self.data.text_column,
+                self.data.image_column,
+                self.data.conversation_column,
+            )
+            if length_column is not None and length_column in data_columns:
+                raise ValueError("data.sample_length_column must be separate from model input and label columns.")
         supported_media_keys = {"images", "medias"}
         if self.data.media_key not in supported_media_keys:
             raise ValueError(
