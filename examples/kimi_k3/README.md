@@ -141,7 +141,7 @@ padding，并通过 `attention_mask` 排除 padding token。
 
 ## 环境依赖
 
-在<term>Ascend 950PR&950DT系列产品</term>上执行Kimi K3预训练前，需要先下载并安装`mindspeed_ops`库 https://gitcode.com/Ascend/MindSpeed-Ops
+在<term>Ascend 950PR&950DT系列产品</term>上执行Kimi K3预训练前，需要先下载并安装[`mindspeed_ops`](https://gitcode.com/Ascend/MindSpeed-Ops)库
 
 ### 安装 ops-transformer 以适配 AscendC 版本 attn_res
 

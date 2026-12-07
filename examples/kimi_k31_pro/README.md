@@ -32,7 +32,7 @@ Kimi K3.1 Pro的DSA结构位于`fsdp_turbo/models/kimi/kimi_k31_pro/dsa.py`，�
 
 ## 启动训练
 
-建议使用[FSDPTraining](https://gitcode.com/Ascend/FSDPTraining)拉起训练，以接入混合精度等更多训练特性。相关适配见(https://gitcode.com/Ascend/FSDPTraining/pull/62)；启动方式与配置请参考该PR。
+建议使用[FSDPTraining](https://gitcode.com/Ascend/FSDPTraining)拉起训练，以接入混合精度等更多训练特性。相关适配见[PR](https://gitcode.com/Ascend/FSDPTraining/pull/62)；启动方式与配置请参考该PR。
 
 本示例也提供独立启动脚本，从仓库根目录执行：
 

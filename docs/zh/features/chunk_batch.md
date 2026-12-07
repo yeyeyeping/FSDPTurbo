@@ -7,7 +7,7 @@
 大batch size / 长序列训练场景下，部分模块的显存占用与batch size成正比：
 
 - decoder层的激活值随batch线性增长，单层前向的激活峰值可能远超均摊到每个样本的水平。
-- 大词表投影、MoE分组计算等模块在forward过程中产生与batch size成正比的临时workspace；
+- 大词表投影、MoE分组计算等模块在forward过程中产生与batch size成正比的临时workspace。
 - 当batch维无法进一步缩小（如吞吐要求、数据并行度限制）时，即便整体batch大小合适，单个模块的计算峰值仍可能触碰显存上限，导致OOM。
 
 重计算（以时间换激活显存）、激活值offload（以搬运换激活显存）都无法压缩模块forward过程中瞬时产生的临时workspace峰值，需要一种在batch维上做切分的手段。
@@ -87,6 +87,6 @@ memory:
 
 ## 适用场景
 
-- 大batch size训练时单层前向显存峰值过高
-- 模块临时workspace与batch size成正比（如大词表投影、MoE分组计算）
-- 与重计算、激活值交换等手段叠加使用
+- 大batch size训练时单层前向显存峰值过高。
+- 模块临时workspace与batch size成正比（如大词表投影、MoE分组计算）。
+- 与重计算、激活值交换等手段叠加使用。

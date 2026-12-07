@@ -1,7 +1,8 @@
 # FSDPTurbo
 
 - [Introduction](introduction.md)
-- [Installing FSDPTurbo](./training/install_guide.md)
+- [Quick Start](./training/quick_start_fsdpturbo.md)
+- [Software Installation](./training/install_guide.md)
 - [Feature Descriptions]()
   - [Supported Features](./features/supported_features.md)
   - [Parallelism Features]()

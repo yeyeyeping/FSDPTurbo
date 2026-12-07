@@ -29,9 +29,9 @@ GLM-5.2的原生KV-AllGather在模型内完成label对齐，允许与`memory.chu
 
 - CP的`loss_function_patches`负责全局label shift对齐与跨rank loss规约，仍会在本rank物化完整的local logits。
 - Chunk Loss通过逐块计算规避全量logits物化，需要接管完整的hidden states → lm_head → loss计算流程。
-- 标签仍按**完整序列**全局移位后切分到本rank（与CP感知损失同一套`_shift_and_shard_labels`），跨rank边界样本不丢失；
-- hidden states按`chunk_size`分块，逐块通过`torch.func.grad_and_value`计算logits与梯度，任意时刻只物化一个`[chunk_size, vocab]`块；
-- 跨rank归一化沿用CP损失机制：loss和在forward内all-reduce（反向乘`world_size`补偿FSDP平均），分母为全局有效token数；
+- 标签仍按**完整序列**全局移位后切分到本rank（与CP感知损失同一套`_shift_and_shard_labels`），跨rank边界样本不丢失。
+- hidden states按`chunk_size`分块，逐块通过`torch.func.grad_and_value`计算logits与梯度，任意时刻只物化一个`[chunk_size, vocab]`块。
+- 跨rank归一化沿用CP损失机制：loss和在forward内all-reduce（反向乘`world_size`补偿FSDP平均），分母为全局有效token数。
 - 输出`logits=None`（训练器只消费`loss`）。
 
 DeepSeek-V4.1的原生KV-AllGather CP支持`enable_chunk_loss: true`，并以`chunk_loss_size`控制每次输出头投影的token数。它通过输出头回调复用`cp_chunk_lm_loss`的标签移位、CP切分和全局归一化，同时保留DeepSeek输出头的计算精度设置。这样既保留跨rank边界的下一个token目标，也避免物化完整本地序列的logits。用法见[上下文并行](./context_parallel.md)。

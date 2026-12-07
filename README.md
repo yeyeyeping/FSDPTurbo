@@ -1,5 +1,9 @@
 # FSDPTurbo
 
+<p align="center">
+  简体中文 | <a href="./README_en.md">English</a>
+</p>
+
 <div align="center">
 
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)

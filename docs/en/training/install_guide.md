@@ -1,4 +1,4 @@
-# Installing FSDPTurbo
+# Software Installation
 
 This document describes how to quickly install FSDPTurbo (a distributed training acceleration library) based on the PyTorch framework.
 
