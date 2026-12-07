@@ -106,8 +106,8 @@ def apply_rotary_pos_emb(
         cos.unsqueeze(2),
         sin.unsqueeze(2),
         interleaved=True,
-    ).transpose(1, 2)
-    return torch.cat((x[..., :-rotary_dim], rotated), dim=-1)
+    )
+    return torch.cat((x[..., :-rotary_dim].transpose(1, 2), rotated), dim=-1).transpose(1, 2)
 
 
 @dataclass
@@ -627,8 +627,8 @@ class DeepseekV4Attention(HFDeepseekV4Attention):
         hidden_shape = (*input_shape, -1, self.head_dim)
         cos, sin = position_embeddings[self.rope_layer_type]
         q_residual = self.q_a_norm(self.q_a_proj(hidden_states))
-        query = self.q_b_proj(q_residual).view(*hidden_shape).transpose(1, 2)
-        query = apply_rotary_pos_emb(self.q_b_norm(query), cos, sin)
+        query = self.q_b_norm(self.q_b_proj(q_residual).view(*hidden_shape)).transpose(1, 2)
+        query = apply_rotary_pos_emb(query, cos, sin)
         key_value = self.kv_norm(self.kv_proj(hidden_states)).view(*hidden_shape).transpose(1, 2)
         key_value = apply_rotary_pos_emb(key_value, cos, sin)
 
