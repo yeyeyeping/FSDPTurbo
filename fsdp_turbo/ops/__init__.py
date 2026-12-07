@@ -22,6 +22,7 @@ from fsdp_turbo.ops.registry import (
 import fsdp_turbo.ops.cpu
 from fsdp_turbo.ops import (
     block_sparse_attention,
+    qsa_id2mask,
     clipped_swiglu,
     rms_norm,
     compressor,
@@ -71,6 +72,7 @@ __all__ = [
     'dispatch_op',
     'set_ops_backend_config',
     '_OPERATOR_REGISTRY',
+    'qsa_id2mask',
     'block_sparse_attention',
     'clipped_swiglu',
     'rms_norm',
