@@ -36,9 +36,55 @@ def _indexed_sparse_attention(
     cu_seqlens_cmp_kv: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Gather KV rows directly, accumulating repeated selections into the same row."""
-    del window_size, cu_seqlens, cu_seqlens_ori_kv, cu_seqlens_cmp_kv
-    if layout.upper() != "BSND":
-        raise NotImplementedError("The PyTorch indexed-attention fallback only supports BSND.")
+    if layout.upper() not in ("BSND", "TND"):
+        raise NotImplementedError(f"Unsupported layout {layout!r}; expected BSND or TND.")
+    if layout.upper() == "TND":
+        if cu_seqlens is None or query.ndim != 3 or key_value.ndim != 2:
+            raise ValueError("TND requires Q [T,N,D], KV [T,D] and cu_seqlens")
+        bounds = cu_seqlens.tolist()
+        if (
+            len(bounds) < 2
+            or bounds[0] != 0
+            or bounds[-1] != query.shape[0]
+            or any(b <= a for a, b in zip(bounds[:-1], bounds[1:]))  # noqa: RUF007
+        ):
+            raise ValueError("cu_seqlens must strictly increase from zero to the token count")
+        if cu_seqlens_ori_kv is not None and not torch.equal(cu_seqlens, cu_seqlens_ori_kv):
+            raise NotImplementedError("Eager TND currently requires full document KV")
+        if key_value.shape[0] != query.shape[0]:
+            raise ValueError("Eager TND requires matching query and KV token counts")
+        expected_compressed = torch.nn.functional.pad(
+            torch.diff(cu_seqlens).div(compress_ratio, rounding_mode="floor").cumsum(0), (1, 0)
+        )
+        if cu_seqlens_cmp_kv is not None and not torch.equal(cu_seqlens_cmp_kv, expected_compressed):
+            raise NotImplementedError("Eager TND requires full document compressed KV")
+        if compressed_key_value is not None and compressed_key_value.shape[0] != expected_compressed[-1].item():
+            raise ValueError("Compressed KV must match per-document compression lengths")
+        if attention_mask is not None:
+            raise ValueError("TND uses document boundaries rather than padding masks")
+        compressed_offset = 0
+        outputs = []
+        for start, end in zip(bounds[:-1], bounds[1:]):  # noqa: RUF007
+            count = (end - start) // compress_ratio
+            compressed = None
+            if compressed_key_value is not None:
+                compressed = compressed_key_value[compressed_offset : compressed_offset + count].unsqueeze(0)
+            outputs.append(
+                _indexed_sparse_attention(
+                    query[start:end].unsqueeze(0),
+                    key_value[start:end].unsqueeze(0),
+                    attention_sink,
+                    topk_indices[start:end].unsqueeze(0),
+                    softmax_scale,
+                    compressed_key_value=compressed,
+                    compressed_topk_indices=None
+                    if compressed_topk_indices is None
+                    else compressed_topk_indices[start:end].unsqueeze(0),
+                    compress_ratio=compress_ratio,
+                ).squeeze(0)
+            )
+            compressed_offset += count
+        return torch.cat(outputs)
     if compressed_key_value is not None:
         if compressed_topk_indices is None:
             compressed_length = compressed_key_value.size(1)

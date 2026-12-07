@@ -487,6 +487,7 @@ def _deepseek_v4_sparse_attention(
     compressed_topk_indices: torch.Tensor | None = None,
     indexer_inputs=None,
     indexer_loss_context: AttentionIndexerLoss | None = None,
+    cu_seqlens: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, None]:
     """Pass separate raw/compressed KV and indexer output to SparseFlashMla."""
     if dropout:
@@ -494,38 +495,39 @@ def _deepseek_v4_sparse_attention(
     batch_size, _, sequence_length, head_dim = query.shape
     if key_value.shape != (batch_size, 1, sequence_length, head_dim):
         raise ValueError("DeepSeek-V4 sparse attention requires full-sequence shared KV with shape [B,1,S,D].")
-    if attention_mask is None or not attention_mask.is_floating_point():
-        raise ValueError("DeepSeek-V4 sparse attention requires an additive sliding-window mask.")
-    if (
-        attention_mask.ndim != 4
-        or attention_mask.shape[0] not in (1, batch_size)
-        or attention_mask.shape[1:] != (1, sequence_length, sequence_length)
-    ):
-        raise ValueError("DeepSeek-V4 sparse attention requires a head-independent [B,1,S,S] sliding-window mask.")
-    # Full-sequence, unpadded/unpacked input is a caller contract. Content checks
-    # allocate quadratic tensors and synchronize the device; enable only for debugging.
-    if sparse_flash_mla_validation_enabled():
-        mask = attention_mask.expand(batch_size, -1, -1, -1).squeeze(1)
-        allowed = mask == 0
-        blocked = torch.isneginf(mask) | (mask == torch.finfo(mask.dtype).min)
-        if not bool((allowed | blocked).all()):
-            raise NotImplementedError("DeepSeek-V4 sparse attention does not support additive sliding-window bias.")
-        positions = torch.arange(sequence_length, device=query.device)
-        expected_original = (positions[None, :] <= positions[:, None]) & (
-            positions[None, :] > positions[:, None] - module.sliding_window
-        )
-        if not torch.equal(allowed, expected_original.unsqueeze(0).expand(batch_size, -1, -1)):
-            raise NotImplementedError("DeepSeek-V4 sparse attention requires unpadded, unpacked microbatches.")
-
     compressor = module.compressor
     compress_ratio = compressor.compress_rate if compressor is not None else 1
-    if module.layer_type == "compressed_sparse_attention":
-        if compress_ratio != 4:
-            raise NotImplementedError("CANN CSA sparse attention requires compress_rate=4.")
-        if compressed_topk_indices is None or compressed_topk_indices.shape[-1] > 1024:
-            raise ValueError("CSA requires compressed indices within the CANN top-k limit.")
-    elif compressed_topk_indices is not None:
-        raise ValueError("HCA and sliding attention require compressed_topk_indices=None.")
+    if cu_seqlens is None:
+        if attention_mask is None or not attention_mask.is_floating_point():
+            raise ValueError("DeepSeek-V4 sparse attention requires an additive sliding-window mask.")
+        if (
+            attention_mask.ndim != 4
+            or attention_mask.shape[0] not in (1, batch_size)
+            or attention_mask.shape[1:] != (1, sequence_length, sequence_length)
+        ):
+            raise ValueError("DeepSeek-V4 sparse attention requires a head-independent [B,1,S,S] sliding-window mask.")
+        # Full-sequence, unpadded/unpacked input is a caller contract. Content checks
+        # allocate quadratic tensors and synchronize the device; enable only for debugging.
+        if sparse_flash_mla_validation_enabled():
+            mask = attention_mask.expand(batch_size, -1, -1, -1).squeeze(1)
+            allowed = mask == 0
+            blocked = torch.isneginf(mask) | (mask == torch.finfo(mask.dtype).min)
+            if not bool((allowed | blocked).all()):
+                raise NotImplementedError("DeepSeek-V4 sparse attention does not support additive sliding-window bias.")
+            positions = torch.arange(sequence_length, device=query.device)
+            expected_original = (positions[None, :] <= positions[:, None]) & (
+                positions[None, :] > positions[:, None] - module.sliding_window
+            )
+            if not torch.equal(allowed, expected_original.unsqueeze(0).expand(batch_size, -1, -1)):
+                raise NotImplementedError("DeepSeek-V4 sparse attention requires unpadded, unpacked microbatches.")
+
+        if module.layer_type == "compressed_sparse_attention":
+            if compress_ratio != 4:
+                raise NotImplementedError("CANN CSA sparse attention requires compress_rate=4.")
+            if compressed_topk_indices is None or compressed_topk_indices.shape[-1] > 1024:
+                raise ValueError("CSA requires compressed indices within the CANN top-k limit.")
+        elif compressed_topk_indices is not None:
+            raise ValueError("HCA and sliding attention require compressed_topk_indices=None.")
     if compressed_key_value is not None:
         compressed_key_value = (
             compressed_key_value[:, 0].to(dtype=query.dtype).contiguous() if compressed_key_value.shape[2] else None
@@ -537,11 +539,29 @@ def _deepseek_v4_sparse_attention(
     if indexer_inputs is not None:
         attention_op = lightning_indexer_loss_attention
         extra = {"indexer_inputs": indexer_inputs, "indexer_loss_context": indexer_loss_context}
+    query = query.transpose(1, 2).contiguous()
+    key_value = key_value[:, 0].to(dtype=query.dtype).contiguous()
+    if cu_seqlens is None:
+        windows = _sliding_window_indices(batch_size, sequence_length, module.sliding_window, query.device)
+    else:
+        query, key_value = query[0], key_value[0]
+        boundaries = cu_seqlens.tolist()
+        windows = torch.cat(
+            [
+                _sliding_window_indices(1, end - start, module.sliding_window, query.device)[0]
+                for start, end in zip(boundaries[:-1], boundaries[1:])  # noqa: RUF007
+            ]
+        )
+        if compressed_key_value is not None:
+            compressed_key_value = compressed_key_value[0]
+        if compressed_topk_indices is not None:
+            compressed_topk_indices = compressed_topk_indices[0]
+        extra.update(layout="TND", cu_seqlens=cu_seqlens)
     output = attention_op(
-        query.transpose(1, 2).contiguous(),
-        key_value[:, 0].to(dtype=query.dtype).contiguous(),
+        query,
+        key_value,
         module.sinks.float().contiguous(),
-        _sliding_window_indices(batch_size, sequence_length, module.sliding_window, query.device),
+        windows,
         scaling,
         compressed_key_value=compressed_key_value,
         compressed_topk_indices=compressed_topk_indices,
@@ -549,7 +569,7 @@ def _deepseek_v4_sparse_attention(
         window_size=module.sliding_window,
         **extra,
     )
-    return output, None
+    return output.unsqueeze(0) if cu_seqlens is not None else output, None
 
 
 class DeepseekV4Attention(HFDeepseekV4Attention):
@@ -574,6 +594,8 @@ class DeepseekV4Attention(HFDeepseekV4Attention):
         past_key_values: object | None = None,
         **kwargs: object,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Preserve BSND attention and add document-local compression for packed TND."""
+        cu_seqlens = kwargs.pop("cu_seqlens", None)
         needs_loss = (
             self.training
             and torch.is_grad_enabled()
@@ -582,7 +604,7 @@ class DeepseekV4Attention(HFDeepseekV4Attention):
         )
         fused_indexer = getattr(self.config, "use_fused_lightning_indexer", False)
         sparse_attention = hidden_states.device.type == "npu" and getattr(self.config, "use_sparse_flash_attn", False)
-        if not sparse_attention and not needs_loss and not fused_indexer:
+        if cu_seqlens is None and not sparse_attention and not needs_loss and not fused_indexer:
             return super().forward(
                 hidden_states,
                 position_embeddings,
@@ -594,9 +616,12 @@ class DeepseekV4Attention(HFDeepseekV4Attention):
         if past_key_values is not None and past_key_values.get_seq_length() > 0:
             raise ValueError("DeepSeek-V4 sparse-attention training does not support non-empty KV cache inputs.")
 
-        expected_positions = torch.arange(hidden_states.shape[1], device=position_ids.device)
-        if not torch.equal(position_ids, expected_positions.unsqueeze(0).expand_as(position_ids)):
-            raise NotImplementedError("DeepSeek-V4 sparse attention requires contiguous positions starting at zero.")
+        if cu_seqlens is None:
+            expected_positions = torch.arange(hidden_states.shape[1], device=position_ids.device)
+            if not torch.equal(position_ids, expected_positions.unsqueeze(0).expand_as(position_ids)):
+                raise NotImplementedError(
+                    "DeepSeek-V4 sparse attention requires contiguous positions starting at zero."
+                )
 
         input_shape = hidden_states.shape[:-1]
         hidden_shape = (*input_shape, -1, self.head_dim)
@@ -608,13 +633,40 @@ class DeepseekV4Attention(HFDeepseekV4Attention):
         key_value = apply_rotary_pos_emb(key_value, cos, sin)
 
         loss_context = kwargs.pop("attention_indexer_loss", None)
-        fused_loss = needs_loss and fused_indexer and sparse_attention and loss_context is not None
+        fused_loss = (
+            needs_loss and cu_seqlens is None and fused_indexer and sparse_attention and loss_context is not None
+        )
         # Empty compressed sequences retain the existing eager loss behavior.
         fused_loss = fused_loss and hidden_states.shape[1] >= self.compressor.compress_rate if needs_loss else False
         indexer_inputs = None
         compressed_key_value = compressed_indices = index_scores = None
         if self.compressor is not None:
-            if needs_loss:
+            if cu_seqlens is not None:
+                packed_compression = []
+                boundaries = cu_seqlens.tolist()
+                for start, end in zip(boundaries[:-1], boundaries[1:]):  # noqa: RUF007
+                    rows = slice(start, end)
+                    result = self.compressor(
+                        hidden_states[:, rows],
+                        q_residual[:, rows],
+                        position_ids[:, rows],
+                        None,
+                        self.layer_idx,
+                        return_indices=True,
+                        **({"return_scores": True} if needs_loss else {}),
+                    )
+                    packed_compression.append((rows, result))
+                compressed_key_value = torch.cat([result[0] for _, result in packed_compression], dim=2)
+                if self.layer_type == "compressed_sparse_attention":
+                    width = max(result[1].shape[-1] for _, result in packed_compression)
+                    compressed_indices = torch.cat(
+                        [
+                            torch.nn.functional.pad(result[1], (0, width - result[1].shape[-1]), value=-1)
+                            for _, result in packed_compression
+                        ],
+                        dim=1,
+                    )
+            elif needs_loss:
                 compressed_key_value, compressed_indices, index_scores = self.compressor(
                     hidden_states,
                     q_residual,
@@ -637,7 +689,7 @@ class DeepseekV4Attention(HFDeepseekV4Attention):
 
         if fused_loss:
             indexer_inputs, index_scores = index_scores, None
-        if sparse_attention:
+        if cu_seqlens is not None or sparse_attention:
             attention_output, attention_weights = _deepseek_v4_sparse_attention(
                 self,
                 query,
@@ -649,6 +701,7 @@ class DeepseekV4Attention(HFDeepseekV4Attention):
                 compressed_topk_indices=compressed_indices,
                 indexer_inputs=indexer_inputs,
                 indexer_loss_context=loss_context if fused_loss else None,
+                cu_seqlens=cu_seqlens,
             )
         else:
             combined = key_value
@@ -681,7 +734,24 @@ class DeepseekV4Attention(HFDeepseekV4Attention):
                 s_aux=self.sinks,
                 **kwargs,
             )
-        if needs_loss and not fused_loss and index_scores.shape[-1]:
+        if needs_loss and cu_seqlens is not None:
+            for rows, (compressed, indices, scores) in packed_compression:
+                if scores.shape[-1]:
+                    with collect_indexer_losses() as document_losses:
+                        self.attach_indexer_objective(
+                            attention_output[:, rows],
+                            query[:, :, rows],
+                            compressed,
+                            indices,
+                            scores,
+                            position_ids[:, rows],
+                            raw_key=key_value[:, :, rows],
+                        )
+                    attach_indexer_loss(
+                        attention_output,
+                        document_losses[0] * ((rows.stop - rows.start) / hidden_states.shape[1]),
+                    )
+        elif needs_loss and not fused_loss and index_scores.shape[-1]:
             attention_output = self.attach_indexer_objective(
                 attention_output,
                 query,
@@ -981,7 +1051,9 @@ class DeepseekV4Model(HFDeepseekV4Model):
     ) -> MoeModelOutputWithPast:
         """Use the inherited backbone unless MTP needs its pre-normalization output."""
         forward = (
-            self._forward_with_mtp_hidden if getattr(self.config, "num_nextn_predict_layers", 0) else super().forward
+            self._forward_with_mtp_hidden
+            if getattr(self.config, "num_nextn_predict_layers", 0) or kwargs.get("cu_seqlens") is not None
+            else super().forward
         )
         return forward(
             input_ids=input_ids,
@@ -1016,14 +1088,18 @@ class DeepseekV4Model(HFDeepseekV4Model):
             past_seen = past_key_values.get_seq_length() if past_key_values is not None else 0
             position_ids = (torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen).unsqueeze(0)
         causal_mask = (
-            next(iter(attention_mask.values()))
-            if isinstance(attention_mask, dict)
-            else create_sliding_window_causal_mask(
-                config=self.config,
-                inputs_embeds=inputs_embeds,
-                attention_mask=attention_mask,
-                past_key_values=past_key_values,
-                position_ids=position_ids,
+            None
+            if kwargs.get("cu_seqlens") is not None
+            else (
+                next(iter(attention_mask.values()))
+                if isinstance(attention_mask, dict)
+                else create_sliding_window_causal_mask(
+                    config=self.config,
+                    inputs_embeds=inputs_embeds,
+                    attention_mask=attention_mask,
+                    past_key_values=past_key_values,
+                    position_ids=position_ids,
+                )
             )
         )
         hidden_states = inputs_embeds.unsqueeze(2).expand(-1, -1, self.config.hc_mult, -1).contiguous()
@@ -1105,6 +1181,45 @@ class DeepseekV4ForCausalLM(HFDeepseekV4ForCausalLM):
         **kwargs: object,
     ) -> MoeCausalLMOutputWithPast:
         """Keep the PR loss path when disabled; return separate LLM MTP objectives when enabled."""
+        sfa_layout = kwargs.pop("sfa_layout", "BSND")
+        actual_seq_len = kwargs.pop("actual_seq_len", None)
+        if isinstance(sfa_layout, (list, tuple)) and len(sfa_layout) == 1:
+            sfa_layout = sfa_layout[0]
+        if sfa_layout not in ("BSND", "TND"):
+            raise ValueError("sfa_layout must be BSND or TND")
+        if sfa_layout == "TND":
+            if input_ids is None or input_ids.ndim != 2 or input_ids.shape[0] != 1:
+                raise ValueError("TND requires input_ids [1,total_tokens]")
+            if actual_seq_len is None or actual_seq_len.dtype not in (torch.int32, torch.int64):
+                raise ValueError("TND requires integer cumulative actual_seq_len")
+            ends = actual_seq_len.reshape(-1).tolist()
+            if not ends or ends[-1] != input_ids.numel() or any(b <= a for a, b in zip([0] + ends, ends)):
+                raise ValueError("actual_seq_len must strictly increase to total_tokens")
+            if use_cache or past_key_values is not None or inputs_embeds is not None:
+                raise ValueError("TND requires input_ids without cache or inputs_embeds")
+            if attention_mask is not None and (
+                attention_mask.shape != input_ids.shape or not bool(attention_mask.eq(1).all())
+            ):
+                raise ValueError("TND input must be unpadded; use actual_seq_len for boundaries")
+            if self.mtp.layers:
+                raise NotImplementedError("TND MTP is not supported; set num_nextn_predict_layers=0")
+            if getattr(self.model, "_fsdp_turbo_context_parallel", None) is not None:
+                raise NotImplementedError("V4 TND context parallelism is not supported")
+            if self.config.attention_dropout:
+                raise ValueError("TND requires attention_dropout=0")
+            expected = torch.cat(
+                [torch.arange(b - a, device=input_ids.device) for a, b in zip([0] + ends, ends)]
+            ).unsqueeze(0)
+            if position_ids is not None and not torch.equal(position_ids, expected):
+                raise ValueError("TND position_ids must restart at zero in every document")
+            position_ids = expected
+            kwargs["cu_seqlens"] = torch.tensor([0] + ends, dtype=torch.int32, device=input_ids.device)
+            attention_mask = None
+            if labels is not None:
+                labels = labels.clone()
+                labels[:, ends[:-1]] = -100
+        elif actual_seq_len is not None:
+            raise ValueError("actual_seq_len requires sfa_layout=TND")
         if (
             not self.mtp.layers
             and not getattr(self.config, "indexer_loss_coeff", 0.0)

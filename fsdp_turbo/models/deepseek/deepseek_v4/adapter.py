@@ -134,8 +134,12 @@ class DeepseekV4ForCausalLMAdapter(nn.Module):
         output_hidden_states: bool = False,
         indexer_loss_scale: float | None = None,
         loss_backward_scale: float = 1.0,
+        sfa_layout: str = "BSND",
+        actual_seq_len: torch.Tensor | None = None,
+        position_ids: torch.Tensor | None = None,
         **model_inputs,
     ) -> DeepseekV4CausalLMOutput:
+        """Run BSND or unpadded TND with cumulative document ends in actual_seq_len."""
         if use_cache:
             raise ValueError("DeepSeek-V4 FSDPTurbo training does not support KV cache inputs.")
         if model_inputs:
@@ -144,6 +148,9 @@ class DeepseekV4ForCausalLMAdapter(nn.Module):
 
         outputs = self.model(
             input_ids=input_ids,
+            sfa_layout=sfa_layout,
+            actual_seq_len=actual_seq_len,
+            position_ids=position_ids,
             attention_mask=attention_mask,
             labels=labels,
             use_cache=False,

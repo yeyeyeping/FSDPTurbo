@@ -51,12 +51,13 @@ def _get_mhc_ops(operator_name: str) -> tuple[Callable, Callable]:
                 getattr(ops, name)
             except (ImportError, AttributeError) as error:
                 errors.append(f"{registration_package}.ops.{name}: {error!r}")
-                module_name = f"{registration_package}.ops.mhc.{name}"
-                try:
-                    # Experimental operators may be absent from lazy exports.
-                    import_module(module_name)
-                except ImportError as module_error:
-                    errors.append(f"{module_name}: {module_error!r}")
+                # Wheels may ship flat modules without exporting backward at package level.
+                for module_name in (f"{registration_package}.ops.{name}", f"{registration_package}.ops.mhc.{name}"):
+                    try:
+                        import_module(module_name)
+                        break
+                    except ImportError as module_error:
+                        errors.append(f"{module_name}: {module_error!r}")
 
     try:
         namespace = torch.ops.cann_ops_transformer
