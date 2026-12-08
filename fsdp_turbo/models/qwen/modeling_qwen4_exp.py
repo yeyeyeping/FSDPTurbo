@@ -29,8 +29,8 @@ same arguments as ``AutoModelForImageTextToText``); note that
 class, so the auto-mapping keeps resolving to the stock model.
 
 Overrides, by concern:
-  - Qwen4ExpTextRMSNorm / Qwen4ExpTextRMSNormGated: fused RMSNorm via the
-    fsdp_turbo.ops rms_norm operator (npu_rms_norm)
+  - Qwen4ExpTextRMSNorm / Qwen4ExpTextRMSNormGated: RMSNorm via the
+    backend-dispatched fsdp_turbo.ops.rms_norm interface
   - Qwen4ExpTextExperts: fsdp_turbo.ops MoE pipeline (permute /
     grouped_matmul / swiglu / unpermute) for the fused grouped-MatMul path
   - Qwen4ExpTextAttention: fused q/k norms, fused QSA indexer and
@@ -162,10 +162,10 @@ def _apply_indexer_query_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Ten
 
 
 class Qwen4ExpTextRMSNorm(HFQwen4ExpTextRMSNorm):
-    """RMSNorm on the ``fsdp_turbo.ops`` fused kernel (``npu_rms_norm``).
+    """RMSNorm through the configured ``fsdp_turbo.ops.rms_norm`` backend.
 
     Grouped RMSNorm (``group_size`` set) keeps the stock eager math since
-    ``npu_rms_norm`` cannot replicate the per-group normalization.
+    the operator interface normalizes the entire last dimension.
     """
 
     def forward(self, x):
@@ -175,7 +175,7 @@ class Qwen4ExpTextRMSNorm(HFQwen4ExpTextRMSNorm):
 
 
 class Qwen4ExpTextRMSNormGated(HFQwen4ExpTextRMSNormGated):
-    """Gated RMSNorm on the ``fsdp_turbo.ops`` fused kernel (``npu_rms_norm``)."""
+    """Gated RMSNorm through the configured ``fsdp_turbo.ops.rms_norm`` backend."""
 
     def forward(self, hidden_states, gate=None):
         if hidden_states.device.type != "npu":

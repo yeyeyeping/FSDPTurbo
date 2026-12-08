@@ -46,7 +46,7 @@ def _rotary(query, key, cosine, sine, dimension, interleave=False):
 
 
 class Glm53RMSNorm(hf.GlmMoeDsaRMSNorm):
-    """Select the existing fused RMSNorm with a tensor-device CPU fallback."""
+    """Use backend-dispatched RMSNorm with a device-independent eager fallback."""
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Preserve the LLM activation dtype after normalization."""

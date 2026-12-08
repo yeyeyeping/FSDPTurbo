@@ -14,7 +14,7 @@
 import torch
 
 from fsdp_turbo.ops.registry import dispatch_op
-from . import rms_norm_ascendc, rms_norm_eager, rms_norm_transformer_engine  # noqa: F401
+from . import rms_norm_ascendc, rms_norm_eager, rms_norm_tilekernels, rms_norm_transformer_engine  # noqa: F401
 
 
 def rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float, use_eager: bool = False) -> torch.Tensor:
