@@ -8,6 +8,8 @@ import torch
 from torch.utils.checkpoint import checkpoint
 from einops import rearrange
 
+from fsdp_turbo.ops.vision_flash_attention import vision_flash_attention
+
 # pylint: disable=relative-beyond-top-level
 from .ltx2_common import rms_norm, Modality
 # pylint: enable=relative-beyond-top-level
@@ -517,11 +519,16 @@ class Attention(torch.nn.Module):
             q = apply_rotary_emb(q, pe, self.rope_type)
             k = apply_rotary_emb(k, pe if k_pe is None else k_pe, self.rope_type)
 
-        query = q.unflatten(-1, (self.heads, self.dim_head)).transpose(1, 2)
-        key = k.unflatten(-1, (self.heads, self.dim_head)).transpose(1, 2)
-        value = v.unflatten(-1, (self.heads, self.dim_head)).transpose(1, 2)
-        out = torch.nn.functional.scaled_dot_product_attention(query, key, value, attn_mask=mask)
-        out = out.transpose(1, 2).flatten(2, 3)
+        query = q.unflatten(-1, (self.heads, self.dim_head))
+        key = k.unflatten(-1, (self.heads, self.dim_head))
+        value = v.unflatten(-1, (self.heads, self.dim_head))
+        if mask is None and query.shape[0] == key.shape[0]:
+            out = vision_flash_attention(query, key, value)
+        else:
+            out = torch.nn.functional.scaled_dot_product_attention(
+                query.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2), attn_mask=mask
+            ).transpose(1, 2)
+        out = out.flatten(2, 3)
 
         # Apply per-head gating if enabled
         if self.to_gate_logits is not None:

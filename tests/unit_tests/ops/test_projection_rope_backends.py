@@ -123,3 +123,65 @@ def test_vision_cached_backend_keeps_dtype_and_capacity_fallback(monkeypatch, la
         ):
             torch.testing.assert_close(result, reference, rtol=0, atol=0)
     assert calls == [(512, "TND" if layout == "tnd" else "BSND", 2, ends)] * 2
+
+
+@pytest.mark.parametrize("key_length", [7, 11])
+@pytest.mark.parametrize("device", ["cpu", "npu"])
+def test_bsnd_forward_backward(device, key_length):
+    if device == "npu" and (
+        not torch.accelerator.is_available() or torch.accelerator.current_accelerator().type != "npu"
+    ):
+        pytest.skip("Requires an Ascend device")
+    torch.manual_seed(42)
+    dtype = torch.bfloat16 if device == "npu" else torch.float32
+    inputs = tuple(
+        torch.randn(2, 2, length, 64).transpose(1, 2).to(dtype).requires_grad_()
+        for length in (7, key_length, key_length)
+    )
+    probe = torch.randn_like(inputs[0])
+    query, key, value = (tensor.float().transpose(1, 2) for tensor in inputs)
+    expected = (((query @ key.transpose(-2, -1)) * (64**-0.5)).softmax(-1) @ value).transpose(1, 2)
+    expected_grads = torch.autograd.grad(expected, inputs, probe.float())
+    tensors = tuple(tensor.detach().to(device).requires_grad_() for tensor in inputs)
+    actual = vision_flash_attention(*tensors)
+    gradients = torch.autograd.grad(actual, tensors, probe.to(device))
+    tolerance = 0.02 if device == "npu" else 1e-5
+    for result, reference in zip((actual, *gradients), (expected, *expected_grads), strict=True):
+        torch.testing.assert_close(result.cpu().float(), reference.float(), rtol=tolerance, atol=tolerance)
+
+
+@pytest.mark.parametrize(
+    "key_shape,value_shape",
+    [
+        ((1, 5, 2, 16), (1, 5, 2, 16)),
+        ((2, 5, 1, 16), (2, 5, 1, 16)),
+        ((2, 5, 2, 8), (2, 5, 2, 8)),
+        ((2, 5, 2, 16), (2, 4, 2, 16)),
+    ],
+)
+def test_bsnd_incompatible_shapes(key_shape, value_shape):
+    with pytest.raises(ValueError, match="BSND"):
+        vision_flash_attention(torch.randn(2, 7, 2, 16), torch.randn(key_shape), torch.randn(value_shape))
+
+
+def test_packed_attention_still_requires_matching_lengths():
+    query, key = torch.randn(7, 2, 16), torch.randn(5, 2, 16)
+    with pytest.raises(ValueError, match="identical"):
+        vision_flash_attention(query, key, key, sequence_ends=(2, 7))
+
+
+@pytest.mark.parametrize(
+    "shape,ends",
+    [
+        ((2, 7, 2, 16), (7,)),
+        ((7, 2, 16), ()),
+        ((7, 2, 16), (0, 7)),
+        ((7, 2, 16), (5, 4, 7)),
+        ((7, 2, 16), (2, 6)),
+        ((7, 16), None),
+    ],
+)
+def test_invalid_layout_or_sequence_ends(shape, ends):
+    tensor = torch.randn(shape)
+    with pytest.raises(ValueError):
+        vision_flash_attention(tensor, tensor, tensor, sequence_ends=ends)

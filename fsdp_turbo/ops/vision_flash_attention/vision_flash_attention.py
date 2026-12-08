@@ -27,25 +27,33 @@ def vision_flash_attention(
     *,
     sequence_ends: tuple[int, ...] | None = None,
 ) -> torch.Tensor:
-    """Full bidirectional attention, isolated per image.
+    """Full bidirectional attention, isolated per batch item or packed image.
 
-    Without ``sequence_ends``, inputs have shape [1,S,N,D] (BSND) or [S,N,D].
-    Unbatched inputs retain the model's original three-dimensional SDPA call.
-    Otherwise inputs are [T,N,D] (TND); ends are cumulative image token
-    counts, without a leading zero. NPU uses one fused call for all images.
+    BSND inputs [B,S,N,D] allow different query and key/value lengths.
+    Three-dimensional inputs require identical shapes: [S,N,D] for one image,
+    or packed [T,N,D] with cumulative ``sequence_ends`` (no leading zero).
     """
-    if query.shape != key.shape or query.shape != value.shape:
-        raise ValueError("Vision attention requires identical Q/K/V shapes")
-    if sequence_ends is None:
-        if query.ndim != 3 and (query.ndim != 4 or query.shape[0] != 1):
-            raise ValueError("Vision single-image attention expects [S,N,D] or [1,S,N,D] inputs")
-    elif (
-        query.ndim != 3
-        or not sequence_ends
-        or sequence_ends[-1] != query.shape[0]
-        or any(end <= start for start, end in zip((0,) + sequence_ends, sequence_ends))
-    ):
-        raise ValueError("Vision TND attention requires increasing image ends covering all tokens")
+    if query.ndim == 4:
+        if sequence_ends is not None:
+            raise ValueError("sequence_ends is only valid for packed [T,N,D] inputs")
+        if (
+            key.ndim != 4
+            or key.shape != value.shape
+            or query.shape[0] != key.shape[0]
+            or query.shape[2:] != key.shape[2:]
+        ):
+            raise ValueError("BSND attention requires matching batch, heads and head_dim, and equal K/V shapes")
+    elif query.ndim == 3:
+        if query.shape != key.shape or query.shape != value.shape:
+            raise ValueError("Vision attention requires identical Q/K/V shapes")
+        if sequence_ends is not None and (
+            not sequence_ends
+            or sequence_ends[-1] != query.shape[0]
+            or any(end <= start for start, end in zip((0,) + sequence_ends, sequence_ends))
+        ):
+            raise ValueError("Vision TND attention requires increasing image ends covering all tokens")
+    else:
+        raise ValueError("Vision attention expects [S,N,D] or [B,S,N,D] inputs")
     return dispatch_op(
         "vision_flash_attention",
         query,
