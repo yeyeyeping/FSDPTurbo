@@ -79,9 +79,20 @@ def _is_active(block):
     return str(block.get("state", "")).lower().startswith("active")
 
 
+class _SafeUnpickler(pickle.Unpickler):
+    """Load allocator snapshots without allowing imports or callable globals."""
+
+    def find_class(self, module, name):
+        raise pickle.UnpicklingError(f"global {module}.{name} is not allowed")
+
+
+def _load_snapshot(stream):
+    return _SafeUnpickler(stream).load()
+
+
 def analyze(path, top):
     with open(path, "rb") as f:
-        snapshot = pickle.load(f)  # nosec B301 - trusted local snapshot produced by the trainer
+        snapshot = _load_snapshot(f)
     if not isinstance(snapshot, dict):
         print(f"== {path}: unexpected snapshot type {type(snapshot).__name__}, skipping ==")
         return
