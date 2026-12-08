@@ -82,28 +82,35 @@ def _a2a_single_async(
 class _A2AStart(torch.autograd.Function):
     @staticmethod
     def forward(ctx, inputs, group, output_split_sizes, input_split_sizes):
-        work, output = _a2a_single_async(inputs, group, output_split_sizes, input_split_sizes, async_op=True)
-        handle = [work]
+        send_buffer = inputs.contiguous()
+        work, output = _a2a_single_async(send_buffer, group, output_split_sizes, input_split_sizes, async_op=True)
+        handle = [work, send_buffer]
         ctx.comm = handle
         return handle, output
 
     @staticmethod
     def backward(ctx, grad_comm, grad_output):
+        # Strictly wait for the async reverse A2A launched by _A2AEnd.backward
+        # before returning grad_input to upstream permute.backward (eliminates race/NaN).
+        grad_input = None
         if ctx.comm:
-            work = ctx.comm.pop()
+            work, grad_input, send_buffer = ctx.comm.pop()
             if work is not None:
                 work.wait()
-        return None, None, None, None
+            del send_buffer
+        return grad_input, None, None, None
 
 
 class _A2AEnd(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, comm, inputs, output, group, output_split_sizes, input_split_sizes):
+    def forward(ctx, comm, output, group, output_split_sizes, input_split_sizes):
         ctx.comm = comm
         if ctx.comm:
+            send_buffer = ctx.comm.pop()
             work = ctx.comm.pop()
             if work is not None:
                 work.wait()
+            del send_buffer
         ctx.group = group
         ctx.output_split_sizes = input_split_sizes
         ctx.input_split_sizes = output_split_sizes
@@ -111,15 +118,16 @@ class _A2AEnd(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_y):
+        send_buffer = grad_y.contiguous()
         work, grad_input = _a2a_single_async(
-            grad_y.contiguous(),
+            send_buffer,
             ctx.group,
             ctx.output_split_sizes,
             ctx.input_split_sizes,
             async_op=True,
         )
-        ctx.comm.append(work)
-        return None, grad_input, grad_y, None, None, None
+        ctx.comm.append((work, grad_input, send_buffer))
+        return None, grad_y, None, None, None
 
 
 @dataclass
@@ -274,6 +282,7 @@ def chunkmoe_experts_forward_fn(
 
     chunks_hs, chunks_index, chunks_weights = map(split, (hidden_states, top_k_index, top_k_weights))
     metadata = batched_pre_dispatch_metadata(chunks_index, num_global_experts, ep_group, expert_module)
+    has_single_local_expert = num_global_experts == _group_size(ep_group)
 
     @reuse_mx_quant_weights()
     def forward_pair(*args):
@@ -281,7 +290,7 @@ def chunkmoe_experts_forward_fn(
         # identifies the pair; no loop variable is captured by reference.
         *tensors, first = args
         pair_metadata = metadata[first : first + len(tensors) // 3]
-        dispatched, local_inputs, inverse_indices, modes = [], [], [], []
+        dispatched, inverse_indices, modes = [], [], []
         for offset, meta in enumerate(pair_metadata):
             hs, indices, _ = tensors[3 * offset : 3 * offset + 3]
             # Empty fused permutations are unsupported on some devices.
@@ -289,7 +298,6 @@ def chunkmoe_experts_forward_fn(
             local, inverse = permute(hs, indices.to(torch.int32), use_eager=not mode)
             pending, received = _A2AStart.apply(local, ep_group, meta.output_splits, meta.input_splits)
             dispatched.append((pending, received))
-            local_inputs.append(local)
             inverse_indices.append(inverse)
             modes.append(mode)
 
@@ -301,16 +309,18 @@ def chunkmoe_experts_forward_fn(
             pending, received = dispatched[offset]
             received = _A2AEnd.apply(
                 pending,
-                local_inputs[offset],
                 received,
                 ep_group,
                 meta.output_splits,
                 meta.input_splits,
             )
-            local_ids = torch.repeat_interleave(
-                expert_ids_per_ep_rank, meta.tokens_per_rank.reshape(-1), output_size=received.shape[0]
-            )
-            local, inverse = permute(received, local_ids, use_eager=not modes[offset])
+            if has_single_local_expert:
+                local = received
+            else:
+                local_ids = torch.repeat_interleave(
+                    expert_ids_per_ep_rank, meta.tokens_per_rank.reshape(-1), output_size=received.shape[0]
+                )
+                local, inverse = permute(received, local_ids, use_eager=not modes[offset])
             local = experts_computation(
                 local,
                 meta.tokens_per_expert,
@@ -322,19 +332,19 @@ def chunkmoe_experts_forward_fn(
                 quant_config=quant_config,
                 weight_owner=expert_module,
             )
-            local = unpermute(local, inverse, use_eager=not modes[offset])
+            if not has_single_local_expert:
+                local = unpermute(local, inverse, use_eager=not modes[offset])
             pending, returned = _A2AStart.apply(local, ep_group, meta.input_splits, meta.output_splits)
-            combined.append((pending, local, returned))
+            combined.append((pending, returned))
 
         if first + len(pair_metadata) == num_chunks and combine_overlap is not None:
             combine_overlap()
 
         outputs = []
         for offset, meta in enumerate(pair_metadata):
-            pending, local, returned = combined[offset]
+            pending, returned = combined[offset]
             returned = _A2AEnd.apply(
                 pending,
-                local,
                 returned,
                 ep_group,
                 meta.input_splits,
