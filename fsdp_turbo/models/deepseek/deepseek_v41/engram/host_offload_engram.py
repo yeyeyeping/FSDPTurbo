@@ -438,8 +438,10 @@ class HostOffloadEngram(nn.Module):
             unexpected_keys,
             error_msgs,
         )
-        for buffer in self._elastic_buffers.values():
-            buffer.engram_write(self.weight.detach())
+        # The dense DCP load temporarily detaches the table; its shard loader refreshes the buffers.
+        if self._parameters.get("weight") is not None:
+            for buffer in self._elastic_buffers.values():
+                buffer.engram_write(self.weight.detach())
 
 
 class _TorchHostFetch(torch.autograd.Function):

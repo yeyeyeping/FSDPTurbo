@@ -126,6 +126,7 @@ if _HAS_DCP:
             dataloader=None,
             strict=True,
             consumed_samples=0,
+            include_optim=True,
         ):
             self.model = model
             self.optimizer = optimizer
@@ -135,6 +136,7 @@ if _HAS_DCP:
             self.dataloader = dataloader
             self.strict = strict
             self.consumed_samples = consumed_samples
+            self.include_optim = include_optim
             self.online_pack_fingerprint = None
             self.dataset_fingerprint = ""
             self.dataloader_state_dict = None
@@ -145,26 +147,27 @@ if _HAS_DCP:
             # Model + optimizer via get_state_dict (handles FSDP FQNs
             # and sharded state dicts automatically).
             if self.model is not None:
-                if self.optimizer is None:
+                hook_name = "dcp_state_dict" if self.include_optim else "dcp_model_state_dict"
+                custom_state_dict = getattr(self.optimizer, hook_name, None)
+                if callable(custom_state_dict):
+                    result.update(custom_state_dict(self.model))
+                elif self.optimizer is None or not self.include_optim:
                     result["model"] = get_model_state_dict(self.model)
+                elif getattr(self.optimizer, "_is_multi_optimizer", False):
+                    # MultiOptimizer already emits a merged flattened optimizer
+                    # state. Passing it back through get_state_dict would make DCP
+                    # interpret that flattened mapping as a regular optimizer dict.
+                    result["model"] = get_model_state_dict(self.model)
+                    result["optim"] = self.optimizer.state_dict()
                 else:
-                    custom_state_dict = getattr(self.optimizer, "dcp_state_dict", None)
-                    if callable(custom_state_dict):
-                        result.update(custom_state_dict(self.model))
-                    elif getattr(self.optimizer, "_is_multi_optimizer", False):
-                        # MultiOptimizer already emits a merged flattened optimizer
-                        # state. Passing it back through get_state_dict would make DCP
-                        # interpret that flattened mapping as a regular optimizer dict.
-                        result["model"] = get_model_state_dict(self.model)
-                        result["optim"] = self.optimizer.state_dict()
-                    else:
-                        model_sd, optim_sd = get_state_dict(self.model, self.optimizer)
-                        result["model"] = model_sd
-                        result["optim"] = optim_sd
+                    model_sd, optim_sd = get_state_dict(self.model, self.optimizer)
+                    result["model"] = model_sd
+                    result["optim"] = optim_sd
 
-            routing_manifest = getattr(self.optimizer, "routing_manifest", None)
-            if routing_manifest is not None:
-                result["optimizer_routing"] = routing_manifest
+            if self.include_optim:
+                routing_manifest = getattr(self.optimizer, "routing_manifest", None)
+                if routing_manifest is not None:
+                    result["optimizer_routing"] = routing_manifest
 
             # Scheduler (plain state dict).
             if self.scheduler is not None:
@@ -194,40 +197,40 @@ if _HAS_DCP:
             return result
 
         def load_state_dict(self, state_dict):
-            if self.optimizer is not None:
+            if self.include_optim and self.optimizer is not None:
                 _validate_optimizer_routing(state_dict.get("optimizer_routing"), self.optimizer)
             # Model + optimizer via set_state_dict (applies in-place,
             # correctly handling FSDP sharded parameters).
             if self.model is not None:
-                if self.optimizer is None:
+                hook_name = "load_dcp_state_dict" if self.include_optim else "load_dcp_model_state_dict"
+                custom_load_state_dict = getattr(self.optimizer, hook_name, None)
+                if callable(custom_load_state_dict):
+                    custom_load_state_dict(
+                        state_dict,
+                        self.model,
+                        strict=self.strict,
+                    )
+                elif self.optimizer is None or not self.include_optim:
                     set_model_state_dict(
                         self.model,
                         model_state_dict=state_dict.get("model", {}),
                         options=StateDictOptions(strict=self.strict),
                     )
+                elif getattr(self.optimizer, "_is_multi_optimizer", False):
+                    set_model_state_dict(
+                        self.model,
+                        model_state_dict=state_dict.get("model", {}),
+                        options=StateDictOptions(strict=self.strict),
+                    )
+                    self.optimizer.load_state_dict(state_dict.get("optim", {}))
                 else:
-                    custom_load_state_dict = getattr(self.optimizer, "load_dcp_state_dict", None)
-                    if callable(custom_load_state_dict):
-                        custom_load_state_dict(
-                            state_dict,
-                            self.model,
-                            strict=self.strict,
-                        )
-                    elif getattr(self.optimizer, "_is_multi_optimizer", False):
-                        set_model_state_dict(
-                            self.model,
-                            model_state_dict=state_dict.get("model", {}),
-                            options=StateDictOptions(strict=self.strict),
-                        )
-                        self.optimizer.load_state_dict(state_dict.get("optim", {}))
-                    else:
-                        set_state_dict(
-                            self.model,
-                            self.optimizer,
-                            model_state_dict=state_dict.get("model", {}),
-                            optim_state_dict=state_dict.get("optim", {}),
-                            options=StateDictOptions(strict=self.strict),
-                        )
+                    set_state_dict(
+                        self.model,
+                        self.optimizer,
+                        model_state_dict=state_dict.get("model", {}),
+                        optim_state_dict=state_dict.get("optim", {}),
+                        options=StateDictOptions(strict=self.strict),
+                    )
 
             # Scheduler.
             if self.scheduler is not None and state_dict.get("scheduler"):
@@ -368,19 +371,21 @@ class Checkpointer:
         consumed_samples=0,
     ):
         """Save using ``torch.distributed.checkpoint`` (all ranks)."""
-        optim_to_save = optimizer if self.save_optim else None
         state_dict = {
             "app": _AppState(
                 model,
-                optim_to_save,
+                optimizer,
                 scheduler,
                 global_step,
                 data_cfg,
                 dataloader,
                 consumed_samples=consumed_samples,
+                include_optim=self.save_optim,
             )
         }
-        materialize = getattr(optim_to_save, "materialized_optimizer_state", None)
+        materialize = None
+        if self.save_optim:
+            materialize = getattr(optimizer, "materialized_optimizer_state", None)
         with materialize() if callable(materialize) else nullcontext():
             dcp.save(state_dict, checkpoint_id=ckpt_dir)
         print_rank(logger.info, f"DCP checkpoint saved to {ckpt_dir}")
@@ -470,8 +475,7 @@ class Checkpointer:
 
     def _load_dcp(self, checkpoint_path, model, optimizer, scheduler, strict: bool = True):
         """Load using ``torch.distributed.checkpoint`` (all ranks)."""
-        optim_to_load = optimizer if self.load_optim else None
-        if optim_to_load is not None:
+        if self.load_optim and optimizer is not None:
             # DCP writes into live tensors before Stateful.load_state_dict, so
             # reject incompatible routes before even materializing state.
             reader = dcp.FileSystemReader(checkpoint_path)
@@ -480,8 +484,11 @@ class Checkpointer:
                 routing_state = {"app": {"optimizer_routing": ""}}
                 dcp.load(routing_state, storage_reader=reader)
                 saved_manifest = routing_state["app"]["optimizer_routing"]
-            _validate_optimizer_routing(saved_manifest, optim_to_load)
-        app = _AppState(model, optim_to_load, scheduler, strict=strict)
+            _validate_optimizer_routing(saved_manifest, optimizer)
+        # DCP builds its load template from ``state_dict()``, so the template has
+        # to mirror what will be restored: skipping optimizer state means the
+        # template must omit it as well.
+        app = _AppState(model, optimizer, scheduler, strict=strict, include_optim=self.load_optim)
         state_dict = {"app": app}
         if strict:
             # Tolerate optimizer-state keys of parameters that never received
@@ -493,7 +500,9 @@ class Checkpointer:
             # partial/different-architecture checkpoints can be loaded, as
             # documented for ``strict=False``.
             planner = DefaultLoadPlanner(allow_partial_load=True)
-        materialize = getattr(optim_to_load, "materialized_optimizer_state", None)
+        materialize = None
+        if self.load_optim:
+            materialize = getattr(optimizer, "materialized_optimizer_state", None)
         with materialize() if callable(materialize) else nullcontext():
             dcp.load(state_dict, checkpoint_id=checkpoint_path, planner=planner)
 

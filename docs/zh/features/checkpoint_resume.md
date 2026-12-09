@@ -36,6 +36,11 @@ FSDPTurbo使用PyTorch分布式Checkpoint（`torch.distributed.checkpoint`，简
 - 优化器状态（分片，由`save_optim`控制）
 - 学习率调度器状态
 - 训练步数（step / epoch）
+- Host Engram表的EP分片（不随优化器状态一起跳过，见下）
+
+## Host Engram表的保存
+
+Host Engram表由优化器持有，权重键带EP分片后缀（如`layer_0.ep_shard_00000_of_00008`），无法走通用的权重转换。因此关闭优化器状态后，模型与Engram表仍由优化器提供的纯权重钩子`dcp_model_state_dict`/`load_dcp_model_state_dict`写入和恢复`engram_tables`、`engram_metadata`：`save_optim: false`只跳过保存优化器状态，`load_optim: false`只跳过恢复优化器状态，此时Engram的Adam动量按冷启动处理。
 
 ## 断点续训流程
 

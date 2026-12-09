@@ -195,6 +195,16 @@ class EngramOptimizer:
     def load_dcp_state_dict(self, state_dict, model, *, strict):
         load_engram_checkpoint_state(state_dict, model, self, strict=strict)
 
+    def dcp_model_state_dict(self, model: torch.nn.Module) -> dict:
+        """Export dense weights and local table shards without materializing Adam moments."""
+        result = {}
+        save_engram_checkpoint_state(result, model, self, include_optim=False)
+        return result
+
+    def load_dcp_model_state_dict(self, state_dict: dict, model: torch.nn.Module, *, strict: bool) -> None:
+        """Restore dense weights and owner-local table shards without changing either optimizer."""
+        load_engram_checkpoint_state(state_dict, model, self, strict=strict, load_optim=False)
+
 
 class EngramSchedulerContainer:
     def __init__(self, schedulers):
@@ -212,20 +222,29 @@ class EngramSchedulerContainer:
             scheduler.load_state_dict(scheduler_state)
 
 
-def save_engram_checkpoint_state(result, model, optimizer) -> None:
-    """Save owner-local Host Engram state separately from canonical DCP state."""
-    from torch.distributed.checkpoint.state_dict import get_state_dict
+def save_engram_checkpoint_state(result, model, optimizer, *, include_optim=True) -> None:
+    """Save owner-local Host Engram state separately from canonical DCP state.
 
-    optimizer.prepare_checkpoint()
+    ``include_optim=False`` keeps weights and layout metadata only, leaving both optimizer states out of the payload.
+    """
+    from torch.distributed.checkpoint.state_dict import get_model_state_dict, get_state_dict
+
+    if include_optim:
+        # A stable sparse-Adam schema is only required when its moments are saved.
+        optimizer.prepare_checkpoint()
     saved_weights = [(table, table._parameters.pop("weight")) for table in optimizer.tables]
     try:
-        model_state, optimizer_state = get_state_dict(model, optimizer.dense_optimizer)
+        if include_optim:
+            model_state, optimizer_state = get_state_dict(model, optimizer.dense_optimizer)
+        else:
+            model_state = get_model_state_dict(model)
     finally:
         for table, weight in saved_weights:
             table.register_parameter("weight", weight)
 
     result["model"] = model_state
-    result["optim"] = optimizer_state
+    if include_optim:
+        result["optim"] = optimizer_state
     result["engram_tables"] = {
         f"layer_{table.layer_id}{table._checkpoint_suffix()}": table.weight.detach() for table in optimizer.tables
     }
@@ -238,26 +257,38 @@ def save_engram_checkpoint_state(result, model, optimizer) -> None:
         }
         for table in optimizer.tables
     }
-    suffix = optimizer.tables[0]._checkpoint_suffix()
-    result["engram_optimizer"] = {f"sparse_adam{suffix}": optimizer.sparse_optimizer.state_dict()}
+    if include_optim:
+        suffix = optimizer.tables[0]._checkpoint_suffix()
+        result["engram_optimizer"] = {f"sparse_adam{suffix}": optimizer.sparse_optimizer.state_dict()}
 
 
-def load_engram_checkpoint_state(state_dict, model, optimizer, *, strict) -> None:
-    """Restore canonical DCP state and owner-local Host Engram shards."""
+def load_engram_checkpoint_state(state_dict, model, optimizer, *, strict, load_optim=True) -> None:
+    """Restore canonical DCP state and owner-local Host Engram shards.
+
+    ``load_optim=False`` restores weights only and leaves both optimizers untouched.
+    """
     from torch.distributed.checkpoint.state_dict import (
         StateDictOptions,
+        set_model_state_dict,
         set_state_dict,
     )
 
     saved_weights = [(table, table._parameters.pop("weight")) for table in optimizer.tables]
     try:
-        set_state_dict(
-            model,
-            optimizer.dense_optimizer,
-            model_state_dict=state_dict.get("model", {}),
-            optim_state_dict=state_dict.get("optim", {}),
-            options=StateDictOptions(strict=strict),
-        )
+        if load_optim:
+            set_state_dict(
+                model,
+                optimizer.dense_optimizer,
+                model_state_dict=state_dict.get("model", {}),
+                optim_state_dict=state_dict.get("optim", {}),
+                options=StateDictOptions(strict=strict),
+            )
+        else:
+            set_model_state_dict(
+                model,
+                model_state_dict=state_dict.get("model", {}),
+                options=StateDictOptions(strict=strict),
+            )
     finally:
         for table, weight in saved_weights:
             table.register_parameter("weight", weight)
@@ -278,12 +309,13 @@ def load_engram_checkpoint_state(state_dict, model, optimizer, *, strict) -> Non
                     f"Engram checkpoint metadata does not match {key}: {table_metadata.get(key)} != {expected}."
                 )
             table.weight.copy_(table_state[key])
-            if table._buffer is not None:
-                table._register_storage()
+            for buffer in table._elastic_buffers.values():
+                buffer.engram_write(table.weight.detach())
 
-    suffix = optimizer.tables[0]._checkpoint_suffix()
-    sparse_state = state_dict.get("engram_optimizer", {})
-    optimizer.sparse_optimizer.load_state_dict(sparse_state[f"sparse_adam{suffix}"])
+    if load_optim:
+        suffix = optimizer.tables[0]._checkpoint_suffix()
+        sparse_state = state_dict.get("engram_optimizer", {})
+        optimizer.sparse_optimizer.load_state_dict(sparse_state[f"sparse_adam{suffix}"])
 
 
 def register_engram_optimizers(optimizer_factory) -> None:

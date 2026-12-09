@@ -393,8 +393,8 @@ def _load_engram_tables(
                 table.weight[start - table.row_start : end - table.row_start].copy_(
                     source[start:end].to(dtype=table.weight.dtype)
                 )
-        if table._buffer is not None:
-            table._register_storage()
+        for buffer in table._elastic_buffers.values():
+            buffer.engram_write(table.weight.detach())
 
 
 def load_deepseek_v41_from_pretrained(
