@@ -32,7 +32,16 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
 
+from fsdp_turbo.distributed.context_parallel.batch import cal_split_sizes
+from fsdp_turbo.distributed.context_parallel.communication import (
+    gather_forward_split_backward,
+    split_forward_gather_backward,
+)
+from fsdp_turbo.distributed.context_parallel.ulysses.ulysses_attention import (
+    ulysses_context_parallel_attention,
+)
 from fsdp_turbo.ops.flash_attn import flash_attention_forward
+from fsdp_turbo.ops.quantize import swiglu as fused_swiglu
 
 from .constants import (
     IMGVID_COND_NOISE_AUG,
@@ -67,7 +76,13 @@ class MiniMaxH3ImageSwiGLU(nn.Module):
         self.proj = nn.Linear(dim_in, dim_out * 2, bias=bias)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        hidden_states, gate = self.proj(hidden_states).chunk(2, dim=-1)
+        projected = self.proj(hidden_states)
+        if projected.device.type == "npu":
+            # Fused npu_swiglu computes silu(first) * second along dim. H3 needs
+            # first * silu(second), so feed [gate, hidden] instead of [hidden, gate].
+            hidden_part, gate_part = projected.chunk(2, dim=-1)
+            return fused_swiglu(torch.cat((gate_part, hidden_part), dim=-1), dim=-1)
+        hidden_states, gate = projected.chunk(2, dim=-1)
         return hidden_states * F.silu(gate)
 
 
@@ -179,6 +194,7 @@ class MiniMaxH3ImageAttention(nn.Module):
         self.norm_k = nn.RMSNorm(dim_head, eps=qk_norm_eps)
         self.to_out = nn.ModuleList([nn.Linear(self.inner_dim, hidden_size, bias=False), nn.Dropout(0.0)])
         self.config = type("AttentionConfig", (), {"_attn_implementation": "eager"})()
+        self.ulysses_group = None  # bound by configure_context_parallel when CP>1
 
     def forward(
         self,
@@ -194,20 +210,39 @@ class MiniMaxH3ImageAttention(nn.Module):
             query = _apply_rotary_emb(query, *rotary_emb)
             key = _apply_rotary_emb(key, *rotary_emb)
 
-        if self.config._attn_implementation in ("eager", "sdpa"):
-            query, key, value = [tensor.transpose(1, 2) for tensor in (query, key, value)]
-            output = F.scaled_dot_product_attention(query, key, value, is_causal=False)  # pylint: disable=not-callable
-            output = output.transpose(1, 2)
-        else:
-            # The fused op returns BSND, unlike eager SDPA which returns BNSD.
-            output, _ = flash_attention_forward(
+        # q/k/v are BSND [B, S_local, H_local, D]; attention_fn consumes BNSD
+        # [B, H_local_or_full, S_local_or_full, D] and returns BSND.
+        def attention_fn(q_bnsd, k_bnsd, v_bnsd, **_):
+            if self.config._attn_implementation in ("eager", "sdpa"):
+                out = F.scaled_dot_product_attention(q_bnsd, k_bnsd, v_bnsd, is_causal=False)
+                return out.transpose(1, 2)  # BNSD -> BSND
+            out, _ = flash_attention_forward(
                 self,
-                query.transpose(1, 2),
-                key.transpose(1, 2),
-                value.transpose(1, 2),
+                q_bnsd,
+                k_bnsd,
+                v_bnsd,
                 scaling=self.head_dim**-0.5,
                 is_causal=False,
             )
+            return out  # fused op returns BSND
+
+        q_bnsd = query.transpose(1, 2)
+        k_bnsd = key.transpose(1, 2)
+        v_bnsd = value.transpose(1, 2)
+        if self.ulysses_group is not None:
+            cp_size = dist.get_world_size(self.ulysses_group)
+            output = ulysses_context_parallel_attention(
+                attention_fn,
+                q_bnsd,
+                k_bnsd,
+                v_bnsd,
+                ulysses_group=self.ulysses_group,
+                is_causal=False,
+                flash_attention=self.config._attn_implementation not in ("eager", "sdpa"),
+                total_seq_len=hidden_states.shape[1] * cp_size,
+            )
+        else:
+            output = attention_fn(q_bnsd, k_bnsd, v_bnsd)
         output = output.flatten(2, 3).type_as(query)
         return self.to_out[1](self.to_out[0](output))
 
@@ -349,6 +384,7 @@ class MiniMaxH3ImageTransformer2DModel(nn.Module):
                 "Expected one of 'eager', 'sdpa', 'flash_attention_2'."
             )
         self.attn_implementation = attn_implementation
+        self.num_attention_heads = num_attention_heads
         patch_dim = in_channels * patch_size[0] * patch_size[1] * patch_size[2]
 
         self.proj_in = nn.Linear(patch_dim, hidden_size, bias=True)
@@ -391,17 +427,30 @@ class MiniMaxH3ImageTransformer2DModel(nn.Module):
                 module.config._attn_implementation = attn_implementation
 
     def configure_context_parallel(self, *, cp_group: dist.ProcessGroup, ulysses_group: dist.ProcessGroup) -> None:
-        """Validate that context parallelism stays disabled for this adaptation.
+        """Bind context-parallel groups for Ulysses sequence sharding.
 
-        The packed full-attention forward does not shard its sequence, so CP>1
-        would silently produce incorrect results. Fail fast instead of storing
-        process groups that are never consumed.
+        CP=1 leaves the forward path untouched. For CP>1, both cp_group and
+        ulysses_group must be present and of the same size, attention heads
+        must be divisible by that size, and flash_attention_2 is required.
+        The packed sequence (and its per-row RoPE / AdaLN / timestep indices)
+        is sharded over the Ulysses group in forward, then gathered before the
+        output projection.
         """
-        for name, group in (("cp_group", cp_group), ("ulysses_group", ulysses_group)):
-            if group is not None and dist.get_world_size(group) > 1:
-                raise NotImplementedError(
-                    f"MiniMaxH3Image does not support context parallelism yet; {name} has more than one rank."
-                )
+        if cp_group is None or ulysses_group is None:
+            raise ValueError("H3-Image CP requires explicit CP and Ulysses process groups.")
+        cp_size = dist.get_world_size(cp_group)
+        if dist.get_world_size(ulysses_group) != cp_size:
+            raise ValueError("H3-Image supports Ulysses only: CP and Ulysses group sizes must match.")
+        if cp_size > 1:
+            if self.attn_implementation != "flash_attention_2":
+                raise NotImplementedError("H3-Image CP requires flash_attention_2.")
+            if self.num_attention_heads % cp_size:
+                raise ValueError("H3-Image attention heads must be divisible by the Ulysses group size.")
+        self.cp_group = cp_group
+        self.ulysses_group = ulysses_group
+        for module in self.modules():
+            if isinstance(module, MiniMaxH3ImageAttention):
+                module.ulysses_group = ulysses_group if cp_size > 1 else None
 
     def forward(
         self,
@@ -435,6 +484,19 @@ class MiniMaxH3ImageTransformer2DModel(nn.Module):
         temb = self.time_embedder(self.time_proj(timestep).to(_parameter_dtype(self.time_embedder)))
         adaln_indices = timestep_indices * MINIMAX_H3_MODALITY_NUM + token_tags
 
+        use_ulysses = getattr(self, "ulysses_group", None) is not None
+        if use_ulysses:
+            cp_size = dist.get_world_size(self.ulysses_group)
+            split_sizes = cal_split_sizes(sequence_length, cp_size)
+            # packed is [B, S, C]; rotary/adaln are per-row [S, ...] / [S].
+            packed = split_forward_gather_backward(packed, self.ulysses_group, dim=1, split_sizes=split_sizes)
+            rotary_emb = tuple(
+                split_forward_gather_backward(r, self.ulysses_group, dim=0, split_sizes=split_sizes) for r in rotary_emb
+            )
+            adaln_indices = split_forward_gather_backward(
+                adaln_indices, self.ulysses_group, dim=0, split_sizes=split_sizes
+            )
+
         for block in self.transformer_blocks:
             if torch.is_grad_enabled() and self.gradient_checkpointing:
                 packed = torch.utils.checkpoint.checkpoint(
@@ -442,6 +504,14 @@ class MiniMaxH3ImageTransformer2DModel(nn.Module):
                 )
             else:
                 packed = block(packed, temb, adaln_indices, rotary_emb)
+
+        if use_ulysses:
+            packed = gather_forward_split_backward(
+                packed,
+                self.ulysses_group,
+                dim=1,
+                gather_sizes=cal_split_sizes(sequence_length, cp_size),
+            )
 
         proj_out = self.pdd_proj_out[pdd_step_index]
         packed = self.norm_out(packed, temb, timestep_indices).to(_parameter_dtype(proj_out))
