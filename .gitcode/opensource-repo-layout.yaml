@@ -117,6 +117,8 @@ files:
     type: upstream
   - path: "./fsdp_turbo/models/qwen/qwen3_5_moe/qwen3_5_moe_cp.py"
     type: upstream
+  - path: "./fsdp_turbo/models/qwen/qwen4_moe/modeling_qwen4_moe.py"
+    type: upstream
   - path: "./fsdp_turbo/modules/gated_delta_net.py"
     type: upstream
   - path: "./fsdp_turbo/modules/hyper_connection.py"

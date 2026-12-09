@@ -1,3 +1,4 @@
+# Copyright 2026 Huawei Technologies Co., Ltd.
 # Adapted from Hugging Face Transformers v5.26.0, models/qwen4_moe/modeling_qwen4_moe.py.
 # Copyright 2026 The Qwen Team and The HuggingFace Inc. team. All rights reserved.
 #
