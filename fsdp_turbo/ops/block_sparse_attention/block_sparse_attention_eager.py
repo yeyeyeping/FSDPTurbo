@@ -14,9 +14,120 @@
 
 """PyTorch fallback for block-sparse attention."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 import torch
 
 from fsdp_turbo.ops.registry import register_op
+
+if TYPE_CHECKING:
+    from .block_sparse_attention import _TndArguments
+
+
+def _reference_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    indices: torch.Tensor,
+    counts: torch.Tensor,
+    scale: float,
+    block_size: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if query.shape[0] == 0:
+        empty_output = query + (key[:0].sum() + value[:0].sum()).to(query.dtype)
+        return empty_output, query.new_empty(query.shape[:2], dtype=torch.float32)
+    query_start = key.shape[0] - query.shape[0]
+    heads_per_group = query.shape[1] // key.shape[1]
+    outputs = []
+    logsumexp = []
+    for local_position in range(query.shape[0]):
+        absolute_position = query_start + local_position
+        group_outputs = []
+        group_lse = []
+        for group in range(key.shape[1]):
+            selected_tokens = [
+                token
+                for region in indices[group, local_position, : int(counts[group, local_position])].tolist()
+                for token in range(region * block_size, min((region + 1) * block_size, absolute_position + 1))
+                if region >= 0
+            ]
+            if (absolute_position + 1) % block_size:
+                selected_tokens.extend(range(absolute_position // block_size * block_size, absolute_position + 1))
+            selected_tokens = sorted(set(selected_tokens))
+            selected_key = key[selected_tokens, group].float()
+            selected_value = value[selected_tokens, group].float()
+            head_start = group * heads_per_group
+            head_end = head_start + heads_per_group
+            scores = query[local_position, head_start:head_end].float() @ selected_key.T * scale
+            probabilities = scores.softmax(dim=-1)
+            group_outputs.append((probabilities @ selected_value).to(query.dtype))
+            group_lse.append(scores.logsumexp(dim=-1))
+        outputs.append(torch.cat(group_outputs, dim=0))
+        logsumexp.append(torch.cat(group_lse, dim=0))
+    return torch.stack(outputs), torch.stack(logsumexp)
+
+
+def _packed_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    indices: torch.Tensor,
+    counts: torch.Tensor,
+    cu_q: torch.Tensor,
+    cu_kv: torch.Tensor,
+    scale: float,
+    block_size: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    query_offsets, key_offsets = cu_q.tolist(), cu_kv.tolist()
+    outputs, logsumexp = [], []
+    for batch_index, (q_start, q_stop, kv_start, kv_stop) in enumerate(
+        zip(query_offsets, query_offsets[1:], key_offsets, key_offsets[1:])
+    ):
+        if indices.ndim == 4:
+            sample_indices = indices[batch_index, :, : q_stop - q_start]
+            sample_counts = counts[batch_index, :, : q_stop - q_start]
+        else:
+            sample_indices = indices[:, q_start:q_stop]
+            sample_counts = counts[:, q_start:q_stop]
+        if q_stop - q_start > kv_stop - kv_start:
+            raise ValueError("GBSA query length cannot exceed KV length within a sample")
+        output, lse = _reference_attention(
+            query[q_start:q_stop],
+            key[kv_start:kv_stop],
+            value[kv_start:kv_stop],
+            sample_indices,
+            sample_counts,
+            scale,
+            block_size,
+        )
+        outputs.append(output)
+        logsumexp.append(lse)
+    return torch.cat(outputs), torch.cat(logsumexp)
+
+
+@register_op("block_sparse_attention_tnd", "eager")
+def block_sparse_attention_tnd_eager(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    indices: torch.Tensor,
+    scale: float,
+    block_size: int,
+    tnd: _TndArguments,
+) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute packed selected-region attention or its gradients with PyTorch."""
+    counts, cu_q, cu_kv, _, _, backward = tnd
+    if backward is None:
+        return _packed_attention(query, key, value, indices, counts, cu_q, cu_kv, scale, block_size)
+    grad_output, _, _ = backward
+    with torch.enable_grad():
+        q = query.detach().requires_grad_()
+        k = key.detach().requires_grad_()
+        v = value.detach().requires_grad_()
+        result, _ = _packed_attention(q, k, v, indices, counts, cu_q, cu_kv, scale, block_size)
+        return torch.autograd.grad(result, (q, k, v), grad_output)
 
 
 @register_op("block_sparse_attention", "eager")

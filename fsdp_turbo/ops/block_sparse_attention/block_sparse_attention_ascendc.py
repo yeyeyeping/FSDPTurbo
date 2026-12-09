@@ -14,22 +14,53 @@
 
 """Ascend implementation of block-sparse attention."""
 
+from __future__ import annotations
+
 import importlib
+from collections.abc import Callable
+from functools import lru_cache
+from types import ModuleType
+from typing import TYPE_CHECKING
 
 import torch
 
 from fsdp_turbo.ops.registry import register_op
 
+if TYPE_CHECKING:
+    from .block_sparse_attention import _TndArguments
+
+
+@lru_cache(maxsize=1)
+def _load_cann_ops_transformer() -> ModuleType:
+    """Load the optional CANN Python extension."""
+    try:
+        return importlib.import_module("cann_ops_transformer")
+    except ImportError as error:
+        raise ModuleNotFoundError("The CANN block-sparse attention bindings could not be loaded") from error
+
+
+@lru_cache(maxsize=1)
+def _load_block_sparse_attention_grad_module() -> ModuleType:
+    """Load the standard CANN gradient binding shared by BNSD and TND."""
+    try:
+        module = importlib.import_module(
+            "cann_ops_transformer.ops.attention.generic_block_sparse_attention_grad.generic_block_sparse_attention_grad"
+        )
+    except ImportError as error:
+        raise ModuleNotFoundError("The CANN GBSA gradient module could not be loaded") from error
+    if not callable(getattr(module, "generic_block_sparse_attention_grad", None)):
+        raise ModuleNotFoundError("The CANN GenericBlockSparseAttentionGrad binding is unavailable")
+    return module
+
 
 def _get_cann_ops_transformer():
     try:
-        import cann_ops_transformer
+        return _load_cann_ops_transformer()
     except ImportError as error:
         raise RuntimeError(
             "Block-sparse attention requires cann_ops_transformer with "
             "build_k2q_csr and minimax_sparse_attention_split_kv."
         ) from error
-    return cann_ops_transformer
 
 
 def _get_split_kv_ops():
@@ -367,12 +398,9 @@ class _BlockSparseAttention(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
-        from cann_ops_transformer.ops.attention.generic_block_sparse_attention_grad.generic_block_sparse_attention_grad import (
-            MaskMode,
-            ResidualBlockMode,
-            generic_block_sparse_attention_grad,
-            generic_block_sparse_attention_grad_metadata,
-        )
+        grad_module = _load_block_sparse_attention_grad_module()
+        mask_mode = grad_module.MaskMode.CAUSAL
+        residual_mode = grad_module.ResidualBlockMode.MARKED_BY_SPARSE_BLK_IDX
 
         if ctx.fast_opt:
             (
@@ -413,7 +441,7 @@ class _BlockSparseAttention(torch.autograd.Function):
                 ctx.num_kv_blocks,
             )
 
-        metadata = generic_block_sparse_attention_grad_metadata(
+        metadata = grad_module.generic_block_sparse_attention_grad_metadata(
             grad_indices,
             grad_count,
             query.shape[1],
@@ -425,12 +453,12 @@ class _BlockSparseAttention(torch.autograd.Function):
             layout_q="BNSD",
             layout_kv="BNSD",
             layout_sparse_pattern=1,
-            mask_mode=MaskMode.CAUSAL,
+            mask_mode=mask_mode,
             softmax_precision=0,
-            residual_block_mode=ResidualBlockMode.MARKED_BY_SPARSE_BLK_IDX,
+            residual_block_mode=residual_mode,
             is_consistent_topk=False,
         )
-        dq, dk, dv = generic_block_sparse_attention_grad(
+        dq, dk, dv = grad_module.generic_block_sparse_attention_grad(
             query,
             key,
             value,
@@ -446,14 +474,127 @@ class _BlockSparseAttention(torch.autograd.Function):
             layout_kv="BNSD",
             layout_sparse_pattern=1,
             softmax_scale=ctx.softmax_scale,
-            mask_mode=MaskMode.CAUSAL,
+            mask_mode=mask_mode,
             softmax_precision=0,
             win_left=-1,
             win_right=-1,
-            residual_block_mode=ResidualBlockMode.MARKED_BY_SPARSE_BLK_IDX,
+            residual_block_mode=residual_mode,
             is_consistent_topk=False,
         )
         return dq, dk, dv, None, None, None, None, None
+
+
+@lru_cache(maxsize=1)
+def _load_tnd_bindings() -> tuple[ModuleType, Callable]:
+    package = _load_cann_ops_transformer()
+    for name in ("generic_block_sparse_attention_metadata", "generic_block_sparse_attention"):
+        if not callable(getattr(package, name, None)):
+            raise ModuleNotFoundError(f"cann_ops_transformer.{name} is unavailable")
+    return package, _load_block_sparse_attention_grad_module().generic_block_sparse_attention_grad
+
+
+@register_op("block_sparse_attention_tnd", "ascendc", devices=("npu",))
+def block_sparse_attention_tnd_ascendc(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    indices: torch.Tensor,
+    scale: float,
+    block_size: int,
+    tnd: _TndArguments,
+) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Run AscendC forward or backward through the same backend selection.
+
+    Metadata is deliberately rebuilt for every distinct sparse pattern.  The
+    Indexer changes ``indices``/``counts`` every training iteration, and the
+    vendor contract requires metadata to match those tensors.  The optional
+    max-length hints avoid a synchronization when the caller already knows
+    the packed-sequence bounds.
+    """
+    counts, cu_q, cu_kv, max_seqlen_q, max_seqlen_kv, backward = tnd
+    package, grad = _load_tnd_bindings()
+    query, key, value = (tensor.contiguous() for tensor in (query, key, value))
+    indices, counts, cu_q, cu_kv = (tensor.contiguous() for tensor in (indices, counts, cu_q, cu_kv))
+    if backward is not None:
+        return _block_sparse_attention_tnd_backward(
+            grad, query, key, value, *backward, indices, counts, cu_q, cu_kv, scale, block_size
+        )
+    common = dict(
+        cu_seqlens_q=cu_q,
+        cu_seqlens_kv=cu_kv,
+        layout_q="TND",
+        layout_kv="TND",
+        layout_sparse_pattern=4,
+        mask_mode=1,
+        quant_mode=0,
+        softmax_precision=0,
+        residual_block_mode=1,
+        is_consistent_topk=False,
+    )
+    metadata = package.generic_block_sparse_attention_metadata(
+        indices,
+        counts,
+        query.shape[1],
+        key.shape[1],
+        query.shape[-1],
+        [1, block_size],
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_kv=max_seqlen_kv,
+        **common,
+    )
+    return package.generic_block_sparse_attention(
+        query,
+        key,
+        value,
+        indices,
+        counts,
+        [1, block_size],
+        metadata=metadata,
+        softmax_scale=scale,
+        return_softmax_lse=True,
+        **common,
+    )
+
+
+def _block_sparse_attention_tnd_backward(
+    grad: Callable,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    grad_output: torch.Tensor,
+    output: torch.Tensor,
+    lse: torch.Tensor,
+    indices: torch.Tensor,
+    counts: torch.Tensor,
+    cu_q: torch.Tensor,
+    cu_kv: torch.Tensor,
+    scale: float,
+    block_size: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Run installed AscendC GBSA gradient without metadata."""
+    return grad(
+        query,
+        key,
+        value,
+        grad_output.contiguous(),
+        output,
+        lse,
+        indices,
+        counts,
+        [1, block_size],
+        metadata=None,
+        attn_mask=None,
+        layout_sparse_pattern=0,
+        softmax_precision=0,
+        residual_block_mode=1,
+        is_consistent_topk=False,
+        cu_seqlens_q=cu_q,
+        cu_seqlens_kv=cu_kv,
+        layout_q="TND",
+        layout_kv="TND",
+        softmax_scale=scale,
+        mask_mode=1,
+    )
 
 
 @register_op("block_sparse_attention", "ascendc", devices=("npu",))

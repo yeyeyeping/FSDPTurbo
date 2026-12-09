@@ -31,8 +31,10 @@ class OpsConfig:
     """Per-operator backend selections and fallback policy."""
 
     block_sparse_attention: Backend | None = None
+    block_sparse_attention_tnd: Backend | None = None
     clipped_swiglu: Backend | None = None
     compressor: Backend | None = None
+    csa_compress_regions: Backend | None = None
     einsum: Backend | None = None
     engram_gate: Backend | None = None
     hf32_linear: Backend | None = None
@@ -47,9 +49,11 @@ class OpsConfig:
     partial_rope: Backend | None = None
     quant_lightning_indexer_v2: Backend | None = None
     quant_sparse_lightning_indexer: Backend | None = None
+    region_attention_logsumexp: Backend | None = None
     rms_norm: Backend | None = None
     rope: Backend | None = None
     rotary_mul: Backend | None = None
+    select_indexer_regions: Backend | None = None
     sparse_flash_attention: Backend | None = None
     sparse_flash_mla: Backend | None = None
     sparse_lightning_indexer: Backend | None = None

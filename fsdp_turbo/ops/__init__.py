@@ -22,6 +22,9 @@ from fsdp_turbo.ops.registry import (
 import fsdp_turbo.ops.cpu
 from fsdp_turbo.ops import (
     block_sparse_attention,
+    csa_compress_regions,
+    region_attention_logsumexp,
+    select_indexer_regions,
     rms_norm_gated,
     text_gated_residual,
     qsa_id2mask,
@@ -78,6 +81,9 @@ __all__ = [
     'text_gated_residual',
     'qsa_id2mask',
     'block_sparse_attention',
+    'csa_compress_regions',
+    'region_attention_logsumexp',
+    'select_indexer_regions',
     'clipped_swiglu',
     'rms_norm',
     'compressor',
