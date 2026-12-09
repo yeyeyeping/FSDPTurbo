@@ -19,10 +19,14 @@ adapted to accept in-memory PIL images from FSDPTurbo's multimodal collator.
 """
 
 import base64
+import http.client
 import io
+import ipaddress
 import math
+import socket
+import sys
 from dataclasses import dataclass
-from urllib.request import urlopen
+from urllib.parse import urljoin, urlsplit
 
 import numpy as np
 import torch
@@ -30,6 +34,89 @@ import torch
 TEXT = -1
 IMAGE_START, IMAGE, IMAGE_NEW_LINE, IMAGE_END = range(4)
 IMAGE_PLACEHOLDER = "<｜deepseek_image｜>"
+_MAX_REMOTE_IMAGE_BYTES = 64 * 1024 * 1024
+
+
+def _validate_remote_image_url(image_url: str):
+    if any(char in image_url for char in "\r\n\t"):
+        raise ValueError("image URL contains control characters")
+    parsed = urlsplit(image_url)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password:
+        raise ValueError("image URL must use http or https")
+    host = parsed.hostname
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        addresses = (ipaddress.ip_address(host),)
+    except ValueError:
+        addresses = tuple(
+            ipaddress.ip_address(info[4][0]) for info in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        )
+    if not addresses or any(not address.is_global or address.is_multicast for address in addresses):
+        raise ValueError(f"refusing image URL resolved to a non-public address: {host}")
+    return parsed, tuple(dict.fromkeys(map(str, addresses))), port
+
+
+class _PinnedConnection:
+    def __init__(self, host, port, addresses):
+        super().__init__(host, port, timeout=30)
+        self._addresses = addresses
+        self._port = port
+
+    def connect(self):
+        for index, address in enumerate(self._addresses):
+            try:
+                self.sock = socket.create_connection((address, self._port), 30)
+                break
+            except OSError:
+                if index == len(self._addresses) - 1:
+                    raise
+        if isinstance(self, http.client.HTTPSConnection):
+            self.sock = self._context.wrap_socket(self.sock, server_hostname=self.host)
+
+
+class _PinnedHTTPConnection(_PinnedConnection, http.client.HTTPConnection):
+    pass
+
+
+class _PinnedHTTPSConnection(_PinnedConnection, http.client.HTTPSConnection):
+    pass
+
+
+def _load_remote_image(image_url: str) -> bytes:
+    max_redirects = 10
+    # The extra attempt is the initial request before any redirects.
+    for _ in range(max_redirects + 1):
+        parsed, addresses, port = _validate_remote_image_url(image_url)
+        connection_type = _PinnedHTTPSConnection if parsed.scheme == "https" else _PinnedHTTPConnection
+        connection = connection_type(parsed.hostname, port, addresses)
+        path = parsed.path or "/"
+        if parsed.query:
+            path += f"?{parsed.query}"
+        try:
+            connection.request(
+                "GET",
+                path,
+                headers={
+                    "Accept": "image/*",
+                    "User-Agent": f"Python-urllib/{sys.version_info.major}.{sys.version_info.minor}",
+                },
+            )
+            response = connection.getresponse()
+            if response.status in {301, 302, 303, 307, 308}:
+                location = response.getheader("Location")
+                if not location or any(char in location for char in "\r\n\t"):
+                    raise ValueError("remote image redirect has an invalid Location")
+                image_url = urljoin(image_url, location)
+                continue
+            if not 200 <= response.status < 300:
+                raise ValueError(f"remote image request returned HTTP {response.status}")
+            image = response.read(_MAX_REMOTE_IMAGE_BYTES + 1)
+            if len(image) > _MAX_REMOTE_IMAGE_BYTES:
+                raise ValueError("remote image exceeds the 64 MiB size limit")
+            return image
+        finally:
+            connection.close()
+    raise ValueError("remote image exceeded the redirect limit")
 
 
 @dataclass
@@ -141,8 +228,7 @@ def load_image_bytes(image_record) -> bytes:
                 raise ValueError(f"Unsupported data URL encoding: {header}")
             return base64.b64decode(payload)
         if image_url.startswith(("http://", "https://")):
-            with urlopen(image_url, timeout=30) as response:
-                return response.read()
+            return _load_remote_image(image_url)
         with open(image_url, "rb") as image_file:
             return image_file.read()
 
