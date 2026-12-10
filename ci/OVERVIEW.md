@@ -32,15 +32,15 @@ Examples:
 
 ## Build Options
 
-| Option | Description | Default |
-| ------ | ------ | ------ |
-| `-t, --npu-type` | NPU type: `a3` or `910b` | `910b` |
+| Option | Description | Default          |
+| ------ | ------ |------------------|
+| `-t, --npu-type` | NPU type: `a3` or `910b` | `910b`           |
 | `-o, --os` | Operating system: `openeuler24.03` or `ubuntu22.04` | `openeuler24.03` |
-| `--base-image-version` | CANN base image version | `9.0.0` |
-| `--base-image` | Full CANN base image name, higher priority than `--base-image-version`; passed through unchanged | empty |
-| `--python-version` | Python tag in the CANN base image | `3.11` |
-| `--torch-version` | PyTorch version | `2.10` |
-| `--torch-npu-version` | TorchNPU version | `2.10` |
+| `--base-image-version` | CANN base image version | `9.2.0`          |
+| `--base-image` | Full CANN base image name, higher priority than `--base-image-version`; passed through unchanged | empty            |
+| `--python-version` | Python tag in the CANN base image | `3.12`           |
+| `--torch-version` | PyTorch version | `2.10`           |
+| `--torch-npu-version` | TorchNPU version | `2.10`           |
 
 ## Quick Start
 
@@ -115,6 +115,6 @@ python -c "import fsdp_turbo; print('FSDPTurbo OK')"
 
 ## License
 
-FSDPTurbo is released under the Apache License 2.0. See the [LICENSE](https://gitcode.com/Ascend/FSDPTurbo/blob/master/LICENSE) file for details.
+FSDPTurbo is released under the Apache License 2.0. See the [LICENSE](https://gitcode.com/Ascend/FSDPTurbo/blob/main/LICENSE) file for details.
 
 Like all Docker images, these images may also contain other software under other licenses, such as Bash from the base distribution and any direct or indirect dependencies of the included main software.

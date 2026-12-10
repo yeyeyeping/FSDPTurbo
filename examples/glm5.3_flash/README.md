@@ -84,7 +84,7 @@ pip install triton==3.6.0
 安装 triton_ascend：
 下载版本转测里面的 triton_ascend 3.6.0 版本进行安装。
 
-KDA 算子实现依赖 `triton-ascend-kernels` 算子库（`modeling_glm5_next.py` 中的 `chunk_kda` 来自该包），安装步骤如下：
+KDA算子实现依赖`fsdp_turbo.ops.kda`模块（`modeling_glm5_next.py`中的`chunk_kda`来自该模块）。如需Ascend C/Triton Ascend加速实现，可额外安装`triton-ascend-kernels`包，安装步骤如下：
 
 <term>Atlas A3训练系列产品</term>安装步骤：
 
@@ -102,7 +102,7 @@ cd ..
 安装 fla-core、fla-linear-attention：
 
 ```bash
-pip install fla-linear-attention==0.6.0
+pip install fla-linear-attention==0.5.2
 ```
 
 GLM-5.3-Flash 适配包含 AscendC KDA wrapper，需安装 fla-npu 以保证相关模块可正常导入。
@@ -211,7 +211,7 @@ data:
 
 ```yaml
 checkpoint:
-  output_dir: "./output/GLM-5.3-Flash-BF6"
+  output_dir: "./output/GLM-5.3-Flash"
   save_steps: 10000
   save_optim: true
   load_optim: true

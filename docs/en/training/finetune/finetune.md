@@ -91,7 +91,7 @@ model:
 
 optimizer:
   optimizer_type: "AdamW"
-  lr: 1.0e-5
+  lr: 1.0e-4
   weight_decay: 0.01
   adam_beta1: 0.9
   adam_beta2: 0.95
@@ -120,7 +120,7 @@ data:
   num_workers: 8
 
 distributed:
-  fully_shard_parallel_size: 8
+  fully_shard_parallel_size: 1
   tensor_parallel_size: 1
   ulysses_parallel_size: 2
   fsdp_plan:

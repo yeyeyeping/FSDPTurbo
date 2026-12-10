@@ -87,7 +87,7 @@ model:
 
 TND 示例配置使用 `data.dataset_path` 指向 packed JSONL 数据集；每条记录的
 `documents` 包含一个或多个已预处理文档。准备好 `messages + images` 格式的
-JSONL后，用本目录的`data_process/pack_deepseek_v41_tnd.py`打包。图像路径应为绝对路径，或相对于
+JSONL后，用本目录的`examples/deepseek_v41/data_process/pack_deepseek_v41_tnd.py`打包。图像路径应为绝对路径，或相对于
 运行时工作目录可解析。
 
 ```json
@@ -103,7 +103,7 @@ JSONL后，用本目录的`data_process/pack_deepseek_v41_tnd.py`打包。图像
 在仓库根目录执行（先安装 FSDPTurbo 依赖）：
 
 ```bash
-python examples/deepseek_v41/generate_mock_data_for_vlmodel.py \
+python examples/deepseek_v41/data_process/pack_deepseek_v41_tnd.py \
   --tokenizer_path /path/to/DeepSeek-V4.1-Flash \
   --model_name_or_path /path/to/DeepSeek-V4.1-Flash \
   --pic_width 512 --pic_height 512 --num_pics 2 \
@@ -155,7 +155,7 @@ python examples/deepseek_v41/generate_mock_data_for_vlmodel.py \
 可以使用下面的脚本进行转换
 
 ```bash
-bash convert_llava_for_fsdp_turbo.sh
+bash data_process/convert_llava_for_fsdp_turbo.sh
 ```
 
 ## TND与BSND训练

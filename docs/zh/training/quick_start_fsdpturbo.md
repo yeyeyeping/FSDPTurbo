@@ -34,7 +34,7 @@ FSDPTurbo直接加载HuggingFace格式权重，**无需进行任何权重格式�
 
 1. 创建一个目录存储权重文件。
 
-    ```output
+    ```shell
     mkdir -p ./model_from_hf/qwen3_5_hf
     cd ./model_from_hf/qwen3_5_hf
     ```
@@ -49,7 +49,7 @@ FSDPTurbo直接加载HuggingFace格式权重，**无需进行任何权重格式�
     wget https://huggingface.co/Qwen/Qwen3.5-27B/resolve/main/merges.txt
     wget https://huggingface.co/Qwen/Qwen3.5-27B/resolve/main/model.safetensors.index.json
     # 根据model.safetensors.index.json中的权重分片列表下载全部safetensors文件
-    wget https://huggingface.co/Qwen/Qwen3.5-27B/resolve/main/model-00001-of-0000X.safetensors
+    wget https://huggingface.co/Qwen/Qwen3.5-27B/resolve/main/model-00001-of-0000.safetensors
     wget https://huggingface.co/Qwen/Qwen3.5-27B/resolve/main/tokenizer.json
     wget https://huggingface.co/Qwen/Qwen3.5-27B/resolve/main/tokenizer_config.json
     wget https://huggingface.co/Qwen/Qwen3.5-27B/resolve/main/vocab.json
@@ -144,24 +144,24 @@ cd ..
     # --- 运行配置 ---
     run:
       seed: 42
-      max_steps: 2000
+      max_steps: -1
       gradient_accumulation_steps: 1
       logging_steps: 1
 
     # --- 数据配置 ---
     data:
-      dataset_path: "./dataset/train.json"
+      dataset_path: "./data/multimodal_data.json"
       text_column: "text"
       split: "train"
       batch_size: 1
-      max_seq_length: 4096
+      max_seq_length: 2048
       num_workers: 8
 
     # --- 分布式配置 ---
     distributed:
-      fully_shard_parallel_size: 8       # FSDP2 并行度（需与tensor_parallel_size、ulysses_parallel_size相乘等于总卡数16）
+      fully_shard_parallel_size: 16      # FSDP2 并行度（需与tensor_parallel_size、ulysses_parallel_size相乘等于总卡数16）
       tensor_parallel_size: 1            # 张量并行度
-      ulysses_parallel_size: 2           # Ulysses 上下文并行度
+      ulysses_parallel_size: 1           # Ulysses 上下文并行度
       fsdp_plan:
         param_dtype: "bf16"              # 计算精度
         reduce_dtype: "fp32"             # 梯度归约精度
@@ -228,13 +228,13 @@ cd ..
       lr: 1.0e-5
       weight_decay: 0.01
       warmup_ratio: 0.0
-      lr_scheduler_type: "cosine"
+      lr_scheduler_type: "CosineAnnealingLR"
       min_lr: 1.0e-6
       clip_grad: 1.0
 
     # --- 数据配置（使用对话格式数据）---
     data:
-      dataset_path: "./dataset/finetune.json"
+      dataset_path: "./data/multimodal_data.json"
       conversation_column: "messages"
       split: "train"
       batch_size: 1
@@ -269,20 +269,20 @@ cd ..
 
 **表1** 训练配置参数说明
 
-| 参数名 | 说明 | 配置示例 |
-|---|---|---|
+| 参数名 | 说明 | 配置示例                          |
+|---|---|-------------------------------|
 | `model_name_or_path` | HuggingFace权重目录路径，替换为实际模型路径 | `./model_from_hf/qwen3_5_hf/` |
-| `dataset_path` | 训练数据集路径，支持本地文件或HuggingFace数据集名 | `./dataset/train.json` |
-| `text_column` / `conversation_column` | 文本列名 / 对话列名 | `text` / `messages` |
-| `max_seq_length` | 训练序列最大长度 | `4096` |
-| `fully_shard_parallel_size` | FSDP2全分片数据并行大小 | `8` |
-| `tensor_parallel_size` | 张量并行大小 | `1` |
-| `ulysses_parallel_size` | Ulysses上下文并行大小 | `2` |
-| `expert_parallel_size` | 专家并行大小（Dense模型配置为`1`） | `1` |
-| `recompute` | 是否启用激活重计算，以计算开销换取显存空间 | `true` |
-| `batch_size` | 单卡训练batch size | `1` |
-| `gradient_accumulation_steps` | 梯度累积步数 | `1` |
-| `max_steps` | 最大训练步数 | `2000` |
+| `dataset_path` | 训练数据集路径，支持本地文件或HuggingFace数据集名 | `./data/multimodal_data.json` |
+| `text_column` / `conversation_column` | 文本列名 / 对话列名 | `text` / `messages`           |
+| `max_seq_length` | 训练序列最大长度 | `4096`                        |
+| `fully_shard_parallel_size` | FSDP2全分片数据并行大小 | `16`                          |
+| `tensor_parallel_size` | 张量并行大小 | `1`                           |
+| `ulysses_parallel_size` | Ulysses上下文并行大小 | `1`                           |
+| `expert_parallel_size` | 专家并行大小（Dense模型配置为`1`） | `1`                           |
+| `recompute` | 是否启用激活重计算，以计算开销换取显存空间 | `true`                        |
+| `batch_size` | 单卡训练batch size | `1`                           |
+| `gradient_accumulation_steps` | 梯度累积步数 | `1`                           |
+| `max_steps` | 最大训练步数 | `2000`                        |
 
 ## MoE模型训练
 
@@ -290,8 +290,8 @@ cd ..
 
 ```yaml
 distributed:
-  fully_shard_parallel_size: 8
-  expert_parallel_size: 8             # 专家并行度
+  fully_shard_parallel_size: 16
+  expert_parallel_size: 16             # 专家并行度
   expert_fully_shard_parallel_size: 1 # 专家 FSDP2 并行度（EFSDP）
   ep_plan:
     apply_modules:                    # 应用 EP 的模块（通配符）

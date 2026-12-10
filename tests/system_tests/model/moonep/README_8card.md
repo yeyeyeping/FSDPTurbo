@@ -51,6 +51,7 @@ Kimi 整网不适合做这组对比：它的 SiTU 要对完整的 gate/up 投影
 ## 前置条件与注意
 
 - 先 `source` CANN：`source /usr/local/Ascend/ascend-toolkit/set_env.sh`。
+- Qwen3 测试需要 Python 依赖 `datasets`（HuggingFace），其依赖 `pyarrow >= 2.0`（要求 `NumPy >= 2.0`）。请确保环境满足此约束。
 - `npu_patch` 需本地构建或打进镜像，安装方式见
   [`fsdp_turbo/distributed/expert_parallel/moonep/README.md`](../../../../fsdp_turbo/distributed/expert_parallel/moonep/README.md)。
 - MoonEP 要求 BF16 专家权重，A/B 两臂的量化都保持关闭。

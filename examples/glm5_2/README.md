@@ -63,7 +63,7 @@ GLM-5.2的建模代码位于`fsdp_turbo/models/glm/glm52/`。训练入口从模�
 NNODES=1 NODE_RANK=0 GPUS_PER_NODE=8 MASTER_ADDR=127.0.0.1 bash run.sh
 
 # 多机：每个节点执行同一条命令，只有NODE_RANK不同
-NODE_RANK=0 MASTER_ADDR=192.168.1.10 bash run.sh
+NNODES=2 NODE_RANK=0 GPUS_PER_NODE=8 MASTER_ADDR=192.168.1.10 bash run.sh
 NODE_RANK=1 MASTER_ADDR=192.168.1.10 bash run.sh
 ```
 

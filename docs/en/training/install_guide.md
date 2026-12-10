@@ -150,7 +150,7 @@ Follow the steps below to obtain the source code and install the related depende
    Python 3.12 is recommended; for details, see the [Release Notes](../release_notes_fsdpturbo.md). To avoid affecting the global Python environment, use a common virtual environment management tool such as venv, conda, or uv to create an isolated virtual environment. Using conda as an example:
 
    ```bash
-   conda create -n fsdpturbo python=3.11
+   conda create -n fsdpturbo python=3.12
    conda activate fsdpturbo
    ```
 

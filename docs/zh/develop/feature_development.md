@@ -79,19 +79,32 @@ class MemoryConfig:
 ```python
 # fsdp_turbo/fsdp_turbo_config.py
 def validate_chunk_batch_config(self):
-    if not self.memory.chunk_batch:
-        return
-    self.memory.chunk_batch_plan = (
-        ChunkBatchPlanConfig() if self.memory.chunk_batch_plan is None else self.memory.chunk_batch_plan
-    )
-    if self.memory.chunk_batch_plan.chunk_mbs <= 0:
-        raise ValueError("chunk_mbs must be positive.")
-    if not self.memory.chunk_batch_plan.apply_modules:
-        raise ValueError("chunk_batch_plan.apply_modules must not be empty when chunk_batch is enabled.")
-    if not self.memory.chunk_batch_plan.chunk_arg_indexes and not self.memory.chunk_batch_plan.chunk_kwarg_names:
-        raise ValueError(
-            "chunk_batch_plan must specify chunk_arg_indexes or chunk_kwarg_names when chunk_batch is enabled."
-        )
+  if not self.memory.chunk_batch:
+      return
+  self.memory.chunk_batch_plan = (
+      ChunkBatchPlanConfig() if self.memory.chunk_batch_plan is None else self.memory.chunk_batch_plan
+  )
+  if self.memory.chunk_batch_plan.chunk_mbs <= 0:
+      raise ValueError("chunk_mbs must be positive.")
+  self.memory.chunk_batch_plan.apply_modules = (
+      [] if self.memory.chunk_batch_plan.apply_modules is None else self.memory.chunk_batch_plan.apply_modules
+  )
+  self.memory.chunk_batch_plan.chunk_arg_indexes = (
+      []
+      if self.memory.chunk_batch_plan.chunk_arg_indexes is None
+      else self.memory.chunk_batch_plan.chunk_arg_indexes
+  )
+  self.memory.chunk_batch_plan.chunk_kwarg_names = (
+      []
+      if self.memory.chunk_batch_plan.chunk_kwarg_names is None
+      else self.memory.chunk_batch_plan.chunk_kwarg_names
+  )
+  if not self.memory.chunk_batch_plan.apply_modules:
+      raise ValueError("chunk_batch_plan.apply_modules must not be empty when chunk_batch is enabled.")
+  if not self.memory.chunk_batch_plan.chunk_arg_indexes and not self.memory.chunk_batch_plan.chunk_kwarg_names:
+      raise ValueError(
+          "chunk_batch_plan must specify chunk_arg_indexes or chunk_kwarg_names when chunk_batch is enabled."
+      )
 
 
 # 在 __post_init__ 中注册
@@ -170,7 +183,7 @@ class FSDPTurbo(torch.nn.Module):
 memory:
   chunk_batch: true
   chunk_batch_plan:
-    apply_modules: ["model.layers.{*}"]
+    apply_modules: ['model.layers.{*}']
     chunk_mbs: 1
     batch_dim: 0
     chunk_kwarg_names: ["hidden_states"]

@@ -123,7 +123,10 @@ model = create_your_model()
 
 # 配置并行策略与内存优化
 config = FSDPTurboConfig(
-    fully_shard_parallel_size=8,
+    distributed=DistributedConfig(
+        fully_shard_parallel_size=8,
+        tensor_parallel_size=4,
+    ),
     fsdp_plan=FSDPPlanConfig(
         param_dtype=torch.bfloat16,
         reduce_dtype=torch.bfloat16,

@@ -228,7 +228,7 @@ In this stage, you will fine-tune the model using instruction data based on the 
      lr: 1.0e-5
      weight_decay: 0.01
      warmup_ratio: 0.0
-     lr_scheduler_type: "cosine"
+     lr_scheduler_type: "CosineAnealingLR"
      min_lr: 1.0e-6
      clip_grad: 1.0
 
@@ -296,7 +296,7 @@ distributed:
   ep_plan:
     apply_modules:                    # Modules to which EP is applied (wildcard)
       - model.language_model.layers.{*}.mlp.experts
-    dispatcher: "fused"               # Dispatcher: eager / fused / mc2 / domino
+    dispatcher: "all2all"               # Dispatcher: eager / fused / mc2 / domino
     apply_efsdp_modules:              # Modules to which EFSDP is applied
       - model.language_model.layers.{*}.mlp.experts
 ```

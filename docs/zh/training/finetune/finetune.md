@@ -91,7 +91,7 @@ model:
 
 optimizer:
   optimizer_type: "AdamW"
-  lr: 1.0e-5
+  lr: 1.0e-4
   weight_decay: 0.01
   adam_beta1: 0.9
   adam_beta2: 0.95
@@ -116,11 +116,11 @@ data:
   conversation_column: "messages"
   split: "train"
   batch_size: 1
-  max_seq_length: 4096
+  max_seq_length: 2048
   num_workers: 8
 
 distributed:
-  fully_shard_parallel_size: 8
+  fully_shard_parallel_size: 1
   tensor_parallel_size: 1
   ulysses_parallel_size: 2
   fsdp_plan:
@@ -139,17 +139,17 @@ memory:
 
 YAML中的主要参数说明如下：
 
-| 参数 | 说明 | 默认值 |
-|---|---|---|
-| `model_name_or_path` | HuggingFace模型权重目录路径。 | — |
-| `dataset_path` | 训练数据集路径，支持本地文件或HuggingFace数据集名。 | — |
+| 参数 | 说明 | 默认值        |
+|---|---|------------|
+| `model_name_or_path` | HuggingFace模型权重目录路径。 | —          |
+| `dataset_path` | 训练数据集路径，支持本地文件或HuggingFace数据集名。 | —          |
 | `conversation_column` | 对话格式数据的列名。 | `messages` |
-| `max_seq_length` | 分词后训练序列的最大长度，超过该长度的内容将被截断。 | `4096` |
-| `fully_shard_parallel_size` | FSDP2全分片数据并行大小，应与单节点卡数匹配。 | `1` |
-| `recompute` | 是否启用激活重计算，以计算开销换取显存空间。 | `false` |
-| `lr` | 初始学习率。 | `1e-4` |
-| `max_steps` | 最大训练步数；大于0时覆盖`num_train_epochs`。 | `-1` |
-| `save_steps` | 保存训练检查点的步数间隔。 | `500` |
+| `max_seq_length` | 分词后训练序列的最大长度，超过该长度的内容将被截断。 | `4096`     |
+| `fully_shard_parallel_size` | FSDP2全分片数据并行大小，应与单节点卡数匹配。 | `1`        |
+| `recompute` | 是否启用激活重计算，以计算开销换取显存空间。 | `false`    |
+| `lr` | 初始学习率。 | `3.0e-4`   |
+| `max_steps` | 最大训练步数；大于0时覆盖`num_train_epochs`。 | `-1`       |
+| `save_steps` | 保存训练检查点的步数间隔。 | `500`      |
 
 ## 配置启动脚本
 
@@ -159,7 +159,7 @@ YAML中的主要参数说明如下：
 
 ```bash
 NNODES=1                              # 节点总数，单机配置为 1
-GPUS_PER_NODE=16                      # 单节点卡数
+NPUS_PER_NODE=16                      # 单节点卡数
 MASTER_ADDR=127.0.0.1                 # 主节点 IP，单机可配置为 127.0.0.1
 MASTER_PORT=29500                     # 主节点通信端口
 ```

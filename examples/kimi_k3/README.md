@@ -1,7 +1,7 @@
 # Kimi K3 训练示例
 
 本目录提供 Kimi K3 多模态 MoE 模型的训练示例。默认的
-[`config.yaml`](./config.yaml) 已开启 Ulysses Context Parallel（CP），CP
+`config.yaml` 已开启 Ulysses Context Parallel（CP），CP
 并行度为 2。
 同时支持Hybrid P2P，配置见本文末尾。
 
@@ -164,8 +164,7 @@ pip install torch_extension/dist/*.whl --force-reinstall --no-deps
 export LD_LIBRARY_PATH=${ASCEND_OPP_PATH}/vendors/custom_transformer/op_api/lib/:${LD_LIBRARY_PATH}
 ```
 
-`${soc_series}` 根据设备选择，例如<term>Atlas A2训练系列产品</term>使用`ascend910b`，<term>Atlas A3训练系列产品</term>使用
-`ascend910_93`，<term>Ascend 950PR&950DT系列产品</term>使用`Ascend950`。缺少扩展时自动回退到eager实现。
+`${soc_series}` 根据设备选择，例如<term>Atlas A2训练系列产品</term>使用`ascend910b`，<term>Atlas A3训练系列产品</term>使用 
 
 安装完成后，在训练使用的 Python 环境中验证扩展可以导入：
 
@@ -270,7 +269,7 @@ Kimi K3基础模型与Hybrid CP工厂统一位于`fsdp_turbo/models/kimi/kimi_k3
 
 ## 开启 KCP
 
-默认的 [`config.yaml`](./config.yaml) 已包含 KCP patch 配置，但未开启 KCP。从默认的
+默认的`config.yaml`已包含 KCP patch 配置，但未开启 KCP。从默认的
 Ulysses 模式切换到 KCP 时，只需修改 Context Parallel 并行度：
 
 ```yaml

@@ -43,7 +43,7 @@ FSDPTurbo直接加载HuggingFace格式权重，无需转换为Megatron等格式�
 
 ```shell
 mkdir -p ./model_from_hf/qwen3_5_hf
-huggingface-cli download Qwen/Qwen3.5-27B --local-dir ./model_from_hf/qwen3_5_hf
+hf download Qwen/Qwen3.5-27B --local-dir ./model_from_hf/qwen3_5_hf
 ```
 
 ### 预训练数据准备
@@ -103,22 +103,23 @@ optimizer:
 
 run:
   seed: 42
-  max_steps: 2000
+  max_steps: -1
   gradient_accumulation_steps: 1
   logging_steps: 1
+  num_train_epochs: 1
 
 data:
   dataset_path: "./dataset/train.json"
   text_column: "text"
   split: "train"
   batch_size: 1
-  max_seq_length: 4096
+  max_seq_length: 2048
   num_workers: 8
 
 distributed:
-  fully_shard_parallel_size: 8
+  fully_shard_parallel_size: 16
   tensor_parallel_size: 1
-  ulysses_parallel_size: 2
+  ulysses_parallel_size: 1
   fsdp_plan:
     param_dtype: "bf16"
     reduce_dtype: "fp32"
@@ -126,6 +127,7 @@ distributed:
     num_to_backward_prefetch: 1
     hook_modules:
       - model.language_model.layers.{*}
+      - model.visual.blocks.{*}
 
 memory:
   recompute: true
@@ -146,7 +148,7 @@ bash run.sh
 
 ```bash
 NNODES=1                 # 节点数，单机为 1
-GPUS_PER_NODE=16         # 单节点卡数
+NPUS_PER_NODE=16         # 单节点卡数
 MASTER_ADDR=127.0.0.1    # 主节点 IP
 MASTER_PORT=29500        # 主节点端口
 ```

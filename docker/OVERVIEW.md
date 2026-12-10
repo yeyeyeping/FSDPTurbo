@@ -8,15 +8,15 @@ FSDPTurbo is a distributed training acceleration library built on PyTorch FSDP2.
 
 ## Quick Reference
 
-| Name | Description |
-| ------ | ------ |
-| Image name | `fsdpturbo` |
-| Source repository | [Ascend/FSDPTurbo](https://gitcode.com/Ascend/FSDPTurbo) |
-| Dockerfile path | [docker/Dockerfile](https://gitcode.com/Ascend/FSDPTurbo/blob/main/docker/Dockerfile) |
-| Default scenario | FSDPTurbo training and development |
+| Name | Description                                                                        |
+| ------ |------------------------------------------------------------------------------------|
+| Image name | `fsdpturbo`                                                                        |
+| Source repository | [Ascend/FSDPTurbo](https://gitcode.com/Ascend/FSDPTurbo)                           |
+| Dockerfile path | [docker/Dockerfile](https://gitcode.com/Ascend/FSDPTurbo/blob/main/docker/Dockerfile)  |
+| Default scenario | FSDPTurbo training and development                                                 |
 | Base image | `swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.2.0-910b-openeuler24.03-py3.12` |
-| Default working directory | `/FSDPTurbo` |
-| Default source | `v26.2.0`, verified against commit `89ac6ef663e05e325d49f5bdc126fd6602269c1f` |
+| Default working directory | `/FSDPTurbo`                                                                       |
+| Default source | `v26.2.0`, verified against commit `89ac6ef663e05e325d49f5bdc126fd6602269c1f`      |
 
 This image installs FSDPTurbo from the selected source revision and retains its source and examples. Model weights, datasets, and training outputs are supplied through host mounts. MindSpeed Core, Megatron-LM, MegatronAdaptor, and TransformerEngineNPU are not required by the default FSDPTurbo image.
 
@@ -59,26 +59,26 @@ fsdpturbo:v26.2.0-cann9.2.0-torch_npu2.10.0.post7-910b-openeuler24.03-py3.12-aar
 
 Run `bash docker/build.sh --help` from the repository root to view the build interface.
 
-| Parameter | Description | Default |
-| ------ | ------ | ------ |
-| `-t, --npu-type` | NPU image token: `a3`, `910b`, or `950` | `910b` |
-| `-o, --os` | `openeuler24.03` or `ubuntu22.04` | `openeuler24.03` |
-| `-a, --arch` | Target CPU architecture: `aarch64` or `x86_64` | Host architecture |
+| Parameter | Description | Default                                           |
+| ------ | ------ |---------------------------------------------------|
+| `-t, --npu-type` | NPU image token: `a3`, `910b`, or `950` | `910b`                                            |
+| `-o, --os` | `openeuler24.03` or `ubuntu22.04` | `openeuler24.03`                                  |
+| `-a, --arch` | Target CPU architecture: `aarch64` or `x86_64` | Host architecture                                 |
 | `-i, --image-name` | Complete output image name and tag | Generated from the selected versions and platform |
-| `-n, --no-cache` | Disable the Docker build cache | Disabled |
-| `--base-image-version` | CANN base image version | `9.2.0` |
-| `--base-image` | Complete base image reference, taking precedence over the generated reference | Empty |
-| `--python-version` | Python version in the base image tag | `3.12` |
-| `--torch-version` | PyTorch version | `2.10.0+cpu` |
-| `--torch-npu-version` | TorchNPU wheel version | `2.10.0.post7` |
-| `--torchvision-version` | torchvision version | `0.25.0+cpu` |
-| `--triton-version` | Triton version | `3.6.0` |
-| `--triton-ascend-version` | Triton-Ascend version | `3.6.0` |
-| `--transformers-version` | Transformers version | `5.15.0` |
-| `--fsdpturbo-branch` | Source branch or tag to fetch | `v26.2.0` |
-| `--fsdpturbo-commit` | Expected full source commit | `89ac6ef663e05e325d49f5bdc126fd6602269c1f` |
-| `--image-version` | Product version field in the generated image tag | Source ref, initially `v26.2.0` |
-| `--install-npu-extras` | Install the optional FSDPTurbo `[npu]` extra | Disabled |
+| `-n, --no-cache` | Disable the Docker build cache | Disabled                                          |
+| `--base-image-version` | CANN base image version | `9.2.0`                                           |
+| `--base-image` | Complete base image reference, taking precedence over the generated reference | Empty                                             |
+| `--python-version` | Python version in the base image tag | `3.12`                                            |
+| `--torch-version` | PyTorch version | `2.10.0+cpu`                                      |
+| `--torch-npu-version` | TorchNPU wheel version | `2.10.0.post7`                                    |
+| `--torchvision-version` | torchvision version | `0.25.0+cpu`                                      |
+| `--triton-version` | Triton version | `3.6.0`                                           |
+| `--triton-ascend-version` | Triton-Ascend version | `3.6.0`                                           |
+| `--transformers-version` | Transformers version | `5.15.0`                                          |
+| `--fsdpturbo-branch` | Source branch or tag to fetch | `v26.2.0`                                         |
+| `--fsdpturbo-commit` | Expected full source commit | `89ac6ef663e05e325d49f5bdc126fd6602269c1f`        |
+| `--image-version` | Product version field in the generated image tag | Source ref, initially `v26.2.0`                   |
+| `--install-npu-extras` | Install the optional FSDPTurbo `[npu]` extra | Disabled                                          |
 
 A recognized CANN base image tag supplies the chip, OS, Python, and CANN defaults; explicitly supplied values must agree with that tag. For a custom base image, supply matching platform and version arguments. Host proxy variables are forwarded to Docker by name.
 
@@ -99,21 +99,20 @@ bash docker/build.sh
 Build an A3 image for openEuler and aarch64:
 
 ```bash
-bash docker/build.sh -t a3 -o openeuler24.03 -a aarch64
+bash docker/build.sh -t a3 -o openeuler24.03
 ```
 
 Select a complete base image reference:
 
 ```bash
 bash docker/build.sh \
-  --arch aarch64 \
   --base-image swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.2.0-910b-openeuler24.03-py3.12
 ```
 
 Build with the optional linear attention dependencies:
 
 ```bash
-bash docker/build.sh --install-npu-extras --image-version v26.2.0-npu-extras
+bash docker/build.sh v26.2.0-npu-extras
 ```
 
 ### Run the Local Image

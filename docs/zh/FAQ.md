@@ -50,7 +50,7 @@ NNODES=2 GPUS_PER_NODE=16 MASTER_ADDR=10.0.0.1 MASTER_PORT=29500 NODE_RANK=1 bas
 - 节点间网络连通性与防火墙端口放通情况。
 - 大集群HCCL连接超时，可将`HCCL_CONNECT_TIMEOUT`增大（推荐`1800`）。
 
-集群变量与NPU性能调优环境变量详见[环境变量说明](./features/environment_variable.md)。
+集群变量与NPU性能调优环境变量详见[环境变量说明](../zh/features/environment_variable.md)。
 
 ### 报OOM（显存不足）怎么办？
 
@@ -65,7 +65,7 @@ NNODES=2 GPUS_PER_NODE=16 MASTER_ADDR=10.0.0.1 MASTER_PORT=29500 NODE_RANK=1 bas
 
 ### 训练权重保存到哪里？
 
-保存在`checkpoint.output_dir`目录，按`save_steps`间隔保存。保存内容包括模型参数、优化器状态、学习率调度器状态与训练步数，详见[断点续训](./features/checkpoint_resume.md)。
+保存在`checkpoint.output_dir`目录，按`save_steps`间隔保存。保存内容包括模型参数、优化器状态、学习率调度器状态与训练步数，详见[断点续训](../zh/features/checkpoint_resume.md)。
 
 ## 并行策略
 
@@ -90,7 +90,7 @@ NNODES=2 GPUS_PER_NODE=16 MASTER_ADDR=10.0.0.1 MASTER_PORT=29500 NODE_RANK=1 bas
 - **整除约束**：`expert_parallel_size`需能整除每层专家总数。
 - **dispatcher选型**：可使用`all2all`（`use_fused_ops: true`）或`mc2`；专家计算语义非标准时需实现自定义EP forward。
 
-详见[专家并行](./features/expert_parallel.md)。
+详见[专家并行](../zh/features/expert_parallel.md)。
 
 ### `fixed_router`有什么用？
 
@@ -106,7 +106,7 @@ NNODES=2 GPUS_PER_NODE=16 MASTER_ADDR=10.0.0.1 MASTER_PORT=29500 NODE_RANK=1 bas
 
 ### 断点续训如何使用？
 
-将`checkpoint.resume_from_checkpoint`指向`checkpoint.output_dir`下对应checkpoint目录，启动训练后各rank自动加载各自的分片，从保存的step继续训练，学习率与优化器状态同步恢复。详见[断点续训](./features/checkpoint_resume.md)。
+将`checkpoint.resume_from_checkpoint`指向`checkpoint.output_dir`下对应checkpoint目录，启动训练后各rank自动加载各自的分片，从保存的step继续训练，学习率与优化器状态同步恢复。详见[断点续训](../zh/features/checkpoint_resume.md)。
 
 ### 恢复训练后step从0开始了？
 

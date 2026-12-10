@@ -12,7 +12,7 @@ This repository enforces a development guide as a skill:
 ```
 
 Before you create, modify, review, or answer questions about any code under
-`fsdp_turbo/` or any material under `docs/`/`README.md`, read that file in full.
+`fsdp_turbo/` or any material under `docs/README.md`, read that file in full.
 Skill name for harnesses that address skills by name: `fsdp-turbo-dev-guide`. If
 your harness has already loaded it into context, treat the loaded content as
 authoritative; if you cannot confirm that, read the file from disk. Do not rely on

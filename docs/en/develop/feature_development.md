@@ -79,6 +79,12 @@ Implement the `validate_xxx_config` validation method and register it for invoca
 ```python
 # fsdp_turbo/fsdp_turbo_config.py
 def validate_chunk_batch_config(self):
+    """Normalize and validate chunk-batch configuration.
+
+    The selected modules and at least one sliced input are required. Without
+    ``apply_modules`` no module would be patched; without arg/kwarg selectors
+    the wrapper cannot infer batch size or know which tensors must be sliced.
+    """
     if not self.memory.chunk_batch:
         return
     self.memory.chunk_batch_plan = (
@@ -86,13 +92,25 @@ def validate_chunk_batch_config(self):
     )
     if self.memory.chunk_batch_plan.chunk_mbs <= 0:
         raise ValueError("chunk_mbs must be positive.")
+    self.memory.chunk_batch_plan.apply_modules = (
+        [] if self.memory.chunk_batch_plan.apply_modules is None else self.memory.chunk_batch_plan.apply_modules
+    )
+    self.memory.chunk_batch_plan.chunk_arg_indexes = (
+        []
+        if self.memory.chunk_batch_plan.chunk_arg_indexes is None
+        else self.memory.chunk_batch_plan.chunk_arg_indexes
+    )
+    self.memory.chunk_batch_plan.chunk_kwarg_names = (
+        []
+        if self.memory.chunk_batch_plan.chunk_kwarg_names is None
+        else self.memory.chunk_batch_plan.chunk_kwarg_names
+    )
     if not self.memory.chunk_batch_plan.apply_modules:
         raise ValueError("chunk_batch_plan.apply_modules must not be empty when chunk_batch is enabled.")
     if not self.memory.chunk_batch_plan.chunk_arg_indexes and not self.memory.chunk_batch_plan.chunk_kwarg_names:
         raise ValueError(
             "chunk_batch_plan must specify chunk_arg_indexes or chunk_kwarg_names when chunk_batch is enabled."
         )
-
 
 # Register it in __post_init__
 def __post_init__(self):
@@ -170,7 +188,7 @@ Enable the feature in the YAML configuration, for example:
 memory:
   chunk_batch: true
   chunk_batch_plan:
-    apply_modules: ["model.layers.{*}"]
+    apply_modules: ['model.layers.{*}']
     chunk_mbs: 1
     batch_dim: 0
     chunk_kwarg_names: ["hidden_states"]
