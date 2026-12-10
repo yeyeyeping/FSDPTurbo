@@ -20,11 +20,13 @@ from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor
 from torch.distributed.fsdp import CPUOffloadPolicy, FSDPModule, MixedPrecisionPolicy, OffloadPolicy
 from torch.distributed._composable_state import _get_module_state
-from torch.distributed.fsdp._fully_shard._fsdp_common import TrainingState
 from fsdp_turbo.fsdp_turbo_config import EPPlanConfig, FSDPPlanConfig
 from fsdp_turbo.distributed.fine_grained_fully_shard import get_fsdp_strategy
-from fsdp_turbo.distributed.expert_parallel.utils import wait_last_expert_a2a_before_prefetch
-from fsdp_turbo.distributed.fully_shard_parallel.prefetch import disable_default_backward_prefetch
+from fsdp_turbo.distributed.fully_shard_parallel.prefetch import (
+    PrefetchGroupSpec,
+    configure_prefetch_and_a2a,
+    register_backward_prefetch_on_moe_input,
+)
 from fsdp_turbo.utils.log import print_rank
 from fsdp_turbo.utils.str_match import module_name_match
 from fsdp_turbo.utils.dtype import get_dtype
@@ -78,20 +80,6 @@ def fully_shard_parallel_modules(
         layer_expert_units, layer_moe_blocks = get_layer_expert_units(model, ep_plan, fsdp_modules)
 
     set_modules_to_prefetch(model, fsdp_modules, fsdp_plan, layer_expert_units, layer_moe_blocks)
-    if fsdp_plan.num_to_backward_prefetch == 0:
-        # FSDP2's default backward prefetch is enabled when no explicit list
-        # is set, so a configured depth of zero needs an explicit override.
-        disable_default_backward_prefetch(model.modules())
-
-    # Order each layer's forward-prefetch AG after the previous layer's
-    # trailing a2a. Anchored on prefetch-holding layers, registered from the
-    # first experts layer's next layer on: earlier entries have no in-flight
-    # a2a to wait on.
-    if fsdp_plan.prefetch_wait_a2a and fsdp_plan.num_to_forward_prefetch > 0 and layer_expert_units:
-        order = get_prefetch_order(model, fsdp_modules, fsdp_plan)
-        first_expert_idx = next(i for i, layer in enumerate(order) if layer in layer_expert_units)
-        for layer in order[first_expert_idx + 1 :]:
-            layer.register_forward_pre_hook(_wait_expert_a2a_hook, prepend=True)
     return model
 
 
@@ -127,8 +115,7 @@ def _move_unmanaged_ignored_modules(model, ignored_modules, device):
             moved_tensors.add(tensor)
 
 
-def _wait_expert_a2a_hook(module, args):
-    wait_last_expert_a2a_before_prefetch(module)
+_register_backward_prefetch_on_moe_input = register_backward_prefetch_on_moe_input
 
 
 def get_layer_expert_units(
@@ -181,66 +168,6 @@ def get_layer_expert_units(
     return layer_expert_units, layer_moe_blocks
 
 
-def _register_backward_prefetch_on_moe_input(
-    moe_module: torch.nn.Module,
-    targets: List[torch.nn.Module],
-    wait_a2a: bool = False,
-) -> None:
-    """Attach MoE backward param prefetch to the MoE block's forward input
-    grad hook: that grad is ready right after the reverse dispatch a2a, so
-    the prefetch AG overlaps the layer's pure-compute backward. With
-    wait_a2a, the AG streams first wait for the reverse-a2a event.
-    """
-    # Fail fast: a state exposing neither param-group attribute means a torch
-    # version incompatible with this feature; raising beats a silent no-op.
-    for target in targets:
-        state = _get_module_state(target)
-        if state is None or (
-            getattr(state, "_fsdp_param_groups", None) is None and getattr(state, "_fsdp_param_group", None) is None
-        ):
-            raise RuntimeError(
-                "backward_prefetch_on_moe_input requires a torch version whose FSDP state "
-                "exposes _fsdp_param_group(s); none found on a prefetch target."
-            )
-
-    def _prefetch_on_grad(grad: torch.Tensor) -> torch.Tensor:
-        # Record the event covering the reverse a2a for the AG streams.
-        # No deadlock: the reverse a2a depends on no target AG.
-        a2a_event = torch.accelerator.current_stream().record_event() if wait_a2a else None
-        waited_streams: set = set()
-        for target in targets:
-            state = _get_module_state(target)
-            if state is None:
-                continue
-            if a2a_event is not None:
-                # Units may share one all_gather_stream; dedup by identity.
-                ag_stream = getattr(getattr(state, "_comm_ctx", None), "all_gather_stream", None)
-                if ag_stream is not None and id(ag_stream) not in waited_streams:
-                    waited_streams.add(id(ag_stream))
-                    ag_stream.wait_event(a2a_event)
-            # Cover both single (_fsdp_param_group) and list (_fsdp_param_groups)
-            # FSDP states across torch versions; unshard is idempotent.
-            param_groups = getattr(state, "_fsdp_param_groups", None)
-            if param_groups is None:
-                param_group = getattr(state, "_fsdp_param_group", None)
-                param_groups = () if param_group is None else (param_group,)
-            for target_param_group in reversed(param_groups):
-                with target_param_group.use_training_state(TrainingState.PRE_BACKWARD):
-                    target_param_group.unshard()
-        return grad
-
-    def _record_moe_input(module, args, kwargs):
-        # Fresh tensor hooks per forward; freed with the tensor.
-        if not torch.is_grad_enabled():
-            return None
-        for t in (*args, *kwargs.values()):
-            if isinstance(t, torch.Tensor) and t.requires_grad:
-                t.register_hook(_prefetch_on_grad)
-        return None
-
-    moe_module.register_forward_pre_hook(_record_moe_input, with_kwargs=True)
-
-
 def get_prefetch_order(
     model: torch.nn.Module,
     fsdp_modules: dict[torch.nn.Module, Any],
@@ -270,58 +197,33 @@ def set_modules_to_prefetch(
     layer_expert_units: Optional[dict[torch.nn.Module, list[torch.nn.Module]]] = None,
     layer_moe_blocks: Optional[dict[torch.nn.Module, torch.nn.Module]] = None,
 ):
-    """Configure forward and backward prefetch lists.
+    """Configure forward/backward prefetch lists and MoE all-to-all wait hooks.
 
     A layer prefetches its own efsdp units plus those of the next
     ``num_to_forward_prefetch`` layers, issuing expert all-gathers at the
     layer's forward entry.
     """
     wrapped_modules_in_order = get_prefetch_order(model, fsdp_modules, fsdp_plan)
-
-    if fsdp_plan.num_to_forward_prefetch > 0:
-        for i, layer in enumerate(wrapped_modules_in_order):
-            modules_to_prefetch = list(layer_expert_units.get(layer, []))
-            next_layers = wrapped_modules_in_order[i + 1 : i + 1 + fsdp_plan.num_to_forward_prefetch]
-            for next_layer in next_layers:
-                modules_to_prefetch.append(next_layer)
-                modules_to_prefetch.extend(layer_expert_units.get(next_layer, []))
-            layer.set_modules_to_forward_prefetch(modules_to_prefetch)
-
-    if fsdp_plan.num_to_backward_prefetch > 0:
-        num_prefetch = fsdp_plan.num_to_backward_prefetch
-        # MoE layers prefetch via the MoE input grad hook (see
-        # _register_backward_prefetch_on_moe_input) and get [self] placeholders
-        # to block the native default prefetch; expert units are handled the
-        # same way in expert_fully_shard_parallel.
-        backward_on_moe_input = fsdp_plan.backward_prefetch_on_moe_input and bool(layer_expert_units)
-        layer_moe_blocks = layer_moe_blocks or {}
-        rev_wrapped_modules_in_order = list(reversed(wrapped_modules_in_order))
-        for i, layer in enumerate(rev_wrapped_modules_in_order):
-            if backward_on_moe_input and layer in layer_expert_units:
-                layer.set_modules_to_backward_prefetch([layer])
-                continue
-            layers_to_prefetch = rev_wrapped_modules_in_order[i + 1 : i + 1 + num_prefetch]
-            if layers_to_prefetch:
-                layer.set_modules_to_backward_prefetch(layers_to_prefetch)
-        if backward_on_moe_input:
-            # Expert units are not in wrapped_modules_in_order; targets =
-            # flattened [experts, dense] of the k layers below.
-            for i, layer in enumerate(wrapped_modules_in_order):
-                if layer not in layer_expert_units:
-                    continue
-                moe_block = layer_moe_blocks.get(layer)
-                if moe_block is None:
-                    continue
-                targets: list[torch.nn.Module] = []
-                for prev_layer in reversed(wrapped_modules_in_order[max(0, i - num_prefetch) : i]):
-                    targets.extend(layer_expert_units.get(prev_layer, []))
-                    targets.append(prev_layer)
-                if targets:
-                    _register_backward_prefetch_on_moe_input(
-                        moe_block,
-                        targets,
-                        wait_a2a=fsdp_plan.prefetch_wait_a2a,
-                    )
+    expert_units = layer_expert_units or {}
+    moe_backward_units = {
+        layer: [*expert_units.get(layer, []), layer] for layer in wrapped_modules_in_order
+    }
+    group = PrefetchGroupSpec(
+        blocks=wrapped_modules_in_order,
+        forward_inner_units=expert_units,
+        moe_backward_units=moe_backward_units,
+        expert_units=expert_units,
+        moe_blocks=layer_moe_blocks or {},
+    )
+    configure_prefetch_and_a2a(
+        model,
+        [group],
+        forward_prefetch_depth=fsdp_plan.num_to_forward_prefetch,
+        backward_prefetch_depth=fsdp_plan.num_to_backward_prefetch,
+        prefetch_wait_a2a=fsdp_plan.prefetch_wait_a2a,
+        backward_prefetch_on_moe_input=fsdp_plan.backward_prefetch_on_moe_input,
+        record_expert_forward_a2a=False,
+    )
 
 
 def get_mixprecision_policy(fsdp_plan: FSDPPlanConfig):

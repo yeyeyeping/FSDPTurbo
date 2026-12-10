@@ -1,23 +1,29 @@
 # Copyright (c) 2026, Huawei Technologies Co., Ltd. All rights reserved.
 
+import sys
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-import sys
 from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
-from torch import nn
 import torch.distributed._composable_state as composable_state
+from torch import nn
 from torch.distributed.fsdp._fully_shard._fsdp_common import TrainingState
+from torch.utils.checkpoint import checkpoint, set_checkpoint_early_stop
 
-from fsdp_turbo.distributed.expert_parallel.utils import get_last_expert_a2a_event
-import fsdp_turbo.distributed.fully_shard_parallel.fully_shard_parallel as fsp_mod
-from fsdp_turbo.distributed.fully_shard_parallel.fully_shard_parallel import (
-    _register_backward_prefetch_on_moe_input,
-)
-from fsdp_turbo.distributed.fully_shard_parallel.prefetch import disable_default_backward_prefetch
+import fsdp_turbo.distributed.fully_shard_parallel.prefetch as prefetch_mod
 import fsdp_turbo.integration.veomni.adapter as veomni_adapter_mod
+import fsdp_turbo.integration.veomni.topology as veomni_topology_mod
+from fsdp_turbo.distributed.expert_parallel.utils import (
+    get_last_expert_a2a_event,
+    record_last_expert_a2a_event,
+)
+from fsdp_turbo.distributed.fully_shard_parallel.prefetch import (
+    disable_default_backward_prefetch,
+    register_backward_prefetch_on_moe_input,
+    register_expert_forward_a2a_hook,
+)
 from fsdp_turbo.integration.veomni import (
     VeOmniFSDPTurboAdapter,
     apply_fsdp_turbo_patch,
@@ -131,22 +137,13 @@ def _install_fake_veomni(monkeypatch, *, parallel_state: object, parallelize_imp
         del kwargs
         return module
 
-    def sort_fqn_by_submodule_first(fqns: list[str]) -> list[str]:
-        return sorted(
-            fqns,
-            key=lambda name: (
-                -name.count("."),
-                int(name.rsplit(".", 1)[-1]) if name.rsplit(".", 1)[-1].isdigit() else 0,
-                name,
-            ),
-        )
-
     def default_parallelize(
         model: nn.Module,
         weights_path: str | None = None,
         enable_reshard_after_forward: bool = True,
         extra_parallel_only: bool = False,
         expert_weight_fp8_all_gather: bool = False,
+        compile_config: object = None,
         **kwargs: object,
     ) -> nn.Module:
         del weights_path, enable_reshard_after_forward, extra_parallel_only, expert_weight_fp8_all_gather, kwargs
@@ -157,7 +154,6 @@ def _install_fake_veomni(monkeypatch, *, parallel_state: object, parallelize_imp
         return tensor
 
     tp_mod.fully_shard = orig_fully_shard
-    tp_mod.sort_fqn_by_submodule_first = sort_fqn_by_submodule_first
     tp_mod.parallelize_model_fsdp2 = parallelize_impl or default_parallelize
     ps_mod.get_parallel_state = lambda: parallel_state
     comm_mod.all_to_all = all_to_all_impl or default_all_to_all
@@ -184,7 +180,7 @@ def test_adapter_rebinds_and_restores_veomni_modules_reversibly(monkeypatch):
     '''
     Author: FSDPTurbo Team
     Date: 2026-11-26
-    Description: Verify native mode leaves fully_shard untouched and reversibly rebinds parallelize_model_fsdp2 and optional all_to_all.
+    Description: Verify native mode leaves fully_shard untouched and reversibly rebinds parallelize_model_fsdp2 while preserving all_to_all.
     Remarks: Pure CPU test using synthetic VeOmni modules.
     '''
     ps = SimpleNamespace(any_extra_parallel_enabled=False)
@@ -224,7 +220,7 @@ def test_adapter_rebinds_and_restores_veomni_modules_reversibly(monkeypatch):
     with VeOmniFSDPTurboAdapter(fsdp=True, fsdp_config=a2a_cfg.accelerator.fsdp_config) as scoped:
         assert scoped.is_patched
         assert tp_mod.fully_shard is orig_shard
-        assert moe_layer_mod.all_to_all is not orig_a2a
+        assert moe_layer_mod.all_to_all is orig_a2a
         assert comm_mod.all_to_all is moe_layer_mod.all_to_all
     assert moe_layer_mod.all_to_all is orig_a2a
     assert comm_mod.all_to_all is orig_a2a
@@ -310,8 +306,6 @@ def test_parallelize_wrapper_configures_prefix_grouped_prefetch_and_zero_depth(m
 
     composite = _CompositeModel()
     monkeypatch.setattr(composable_state, "_get_module_state", lambda mod: getattr(mod, "_state", None))
-    monkeypatch.setattr(veomni_adapter_mod, "_get_module_state", lambda mod: getattr(mod, "_state", None))
-    monkeypatch.setattr(fsp_mod, "_get_module_state", lambda mod: getattr(mod, "_state", None))
 
     captured_kwargs: dict[str, object] = {}
 
@@ -375,6 +369,28 @@ def test_parallelize_wrapper_configures_prefix_grouped_prefetch_and_zero_depth(m
     assert l0._param_group.pre_backward_calls == [False]
 
 
+def test_prefetch_preserves_sibling_registration_order_without_expert_lookup(monkeypatch):
+    tp_mod, _, _, _ = _install_fake_veomni(monkeypatch, parallel_state=None)
+    monkeypatch.setattr(veomni_topology_mod, "resolve_ep_fsdp_mesh", lambda _: pytest.fail("unexpected EP lookup"))
+    root = _FakeFSDPUnit(None, None)
+    first, second = _FakeFSDPUnit(None, None), _FakeFSDPUnit(None, None)
+    root.layers = nn.ModuleDict({"1": first, "10": second})
+    first._fsdp_modules = [first]
+    second._fsdp_modules = [second]
+
+    apply_fsdp_turbo_patch(_ModelCfg())
+    tp_mod.parallelize_model_fsdp2(root)
+    assert first.forward_prefetch_targets == [second]
+    assert second.backward_prefetch_targets == [first]
+
+
+def test_parallelize_rejects_explicit_compile_config(monkeypatch):
+    tp_mod, _, _, _ = _install_fake_veomni(monkeypatch, parallel_state=None)
+    apply_fsdp_turbo_patch(_ModelCfg())
+    with pytest.raises(ValueError, match="torch_compile"):
+        tp_mod.parallelize_model_fsdp2(nn.Linear(2, 2), compile_config=SimpleNamespace(enable=True))
+
+
 def test_moe_input_backward_prefetch_and_a2a_gating(monkeypatch):
     '''
     Author: FSDPTurbo Team
@@ -400,11 +416,9 @@ def test_moe_input_backward_prefetch_and_a2a_gating(monkeypatch):
 
     monkeypatch.setattr(torch.accelerator, "current_stream", lambda: _FakeStream())
     monkeypatch.setattr(composable_state, "_get_module_state", lambda mod: getattr(mod, "_state", None))
-    monkeypatch.setattr(veomni_adapter_mod, "_get_module_state", lambda mod: getattr(mod, "_state", None))
     import fsdp_turbo.distributed.expert_parallel.utils as ep_utils
 
     monkeypatch.setattr(ep_utils, "_get_module_state", lambda mod: getattr(mod, "_state", None))
-    monkeypatch.setattr(fsp_mod, "_get_module_state", lambda mod: getattr(mod, "_state", None))
 
     ps = SimpleNamespace(
         any_extra_parallel_enabled=True,
@@ -412,16 +426,6 @@ def test_moe_input_backward_prefetch_and_a2a_gating(monkeypatch):
         extra_parallel_fsdp_device_mesh={"ep": ep_mesh},
     )
     tp_mod, _, _, moe_layer_mod = _install_fake_veomni(monkeypatch, parallel_state=ps)
-
-    class _MoEBlock(nn.Module):
-        def __init__(self, experts: _FakeFSDPUnit) -> None:
-            super().__init__()
-            self.experts = experts
-
-        def forward(self, x: torch.Tensor) -> torch.Tensor:
-            dispatched = moe_layer_mod.all_to_all(None, x)
-            computed = self.experts(dispatched)
-            return moe_layer_mod.all_to_all(None, computed)
 
     class _MoEDecoder(_FakeFSDPUnit):
         def __init__(self) -> None:
@@ -467,16 +471,53 @@ def test_moe_input_backward_prefetch_and_a2a_gating(monkeypatch):
 
     x = torch.randn(2, 2, requires_grad=True)
     out = root(x)
-    # Layer 0 ran 2 all_to_all calls inside experts (ev_1, ev_2); layer 1 waited on ev_2 (combine A2A) at pre-forward,
-    # then layer 1 ran 2 all_to_all calls (ev_3, ev_4).
-    assert get_last_expert_a2a_event() == (root.layers[1].mlp.experts, "ev_4")
-    assert waited_events == ["ev_2"]
+    # Each expert records one event after its dispatch, compute and combine.
+    assert get_last_expert_a2a_event() == (root.layers[1].mlp.experts, "ev_2")
+    assert waited_events == ["ev_1"]
 
     out.sum().backward()
-    # Layer 1's MoE input grad hook prefetched layer 0 and layer 0's experts under PRE_BACKWARD after waiting on ev_5.
-    assert waited_events == ["ev_2", "ev_5"]
+    # The MoE input gradient records its own reverse-dispatch event.
+    assert waited_events == ["ev_1", "ev_3"]
     assert root.layers[0]._param_group.unshard_states == [TrainingState.PRE_BACKWARD]
     assert root.layers[0].mlp.experts._param_group.unshard_states == [TrainingState.PRE_BACKWARD]
+
+    remove_fsdp_turbo_patch()
+    root(torch.randn(2, 2, requires_grad=True)).sum().backward()
+    assert waited_events == ["ev_1", "ev_3"]
+    assert root.layers[0]._param_group.unshard_states == [TrainingState.PRE_BACKWARD]
+    assert root.layers[0].mlp.experts._param_group.unshard_states == [TrainingState.PRE_BACKWARD]
+
+
+@pytest.mark.parametrize("early_stop", [True, False])
+def test_expert_forward_event_survives_checkpoint_replay(monkeypatch, early_stop):
+    '''
+    Author: FSDPTurbo Team
+    Date: 2026-12-10
+    Description: Verify expert forward a2a event hook ignores activation checkpoint replay and cleans up reversibly.
+    Remarks: Pure CPU test.
+    '''
+    expert = nn.Linear(2, 2)
+    recorded = []
+
+    def record_event(module):
+        event = object()
+        recorded.append((module, event))
+        return event
+
+    monkeypatch.setattr(prefetch_mod, "record_stream_event_for_module", record_event)
+    handle = register_expert_forward_a2a_hook(expert)
+    try:
+        with set_checkpoint_early_stop(early_stop):
+            output = checkpoint(expert, torch.ones(2, 2, requires_grad=True), use_reentrant=False)
+        output.sum().backward()
+        assert len(recorded) == 1
+        assert get_last_expert_a2a_event() == recorded[0]
+    finally:
+        handle.remove()
+        record_last_expert_a2a_event(None, None)
+    expert(torch.ones(2, 2))
+    assert len(recorded) == 1
+    assert get_last_expert_a2a_event() == (None, None)
 
 
 @pytest.mark.parametrize(
@@ -551,7 +592,7 @@ def test_adapter_rejects_inference_and_direct_helpers():
     plain = nn.Linear(2, 2)
     disable_default_backward_prefetch([plain])
     with pytest.raises(RuntimeError, match="_fsdp_param_group"):
-        _register_backward_prefetch_on_moe_input(plain, [plain])
+        register_backward_prefetch_on_moe_input(plain, [plain])
 
 
 def test_resolve_ep_fsdp_mesh_slices_2d_veomni_extra_parallel_mesh(monkeypatch):
@@ -582,8 +623,6 @@ def test_resolve_ep_fsdp_mesh_slices_2d_veomni_extra_parallel_mesh(monkeypatch):
     dev_handle = SimpleNamespace(current_stream=lambda: ag_stream)
 
     monkeypatch.setattr(composable_state, "_get_module_state", lambda mod: getattr(mod, "_state", None))
-    monkeypatch.setattr(veomni_adapter_mod, "_get_module_state", lambda mod: getattr(mod, "_state", None))
-    monkeypatch.setattr(fsp_mod, "_get_module_state", lambda mod: getattr(mod, "_state", None))
 
     ps = SimpleNamespace(
         any_extra_parallel_enabled=True,

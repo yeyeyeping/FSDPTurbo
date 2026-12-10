@@ -6,8 +6,9 @@
 
 - **单元切分完全继承VeOmni**：不额外引入`apply_modules`或`hook_modules`通配符规则，直接复用VeOmni按`_no_split_modules`、`ExtraParallel`（如`ep`、`emb`）及混合精度忽略列表构建的FSDP单元层级。
 - **双模式按需重绑，保留原生`FSDPModule`/`DTensor`语义**：
-  - `fsdp_implementation: native`（默认）：不替换`veomni.distributed.torch_parallelize.fully_shard`，沿用PyTorch原生FSDP2，仅可逆重绑`veomni.distributed.torch_parallelize.parallelize_model_fsdp2`以及（当开启`prefetch_wait_a2a`时）`veomni.distributed.moe.moe_layer.all_to_all`；支持`backward_prefetch_on_moe_input`。
+  - `fsdp_implementation: native`（默认）：不替换`veomni.distributed.torch_parallelize.fully_shard`，沿用PyTorch原生FSDP2，仅可逆重绑`veomni.distributed.torch_parallelize.parallelize_model_fsdp2`；支持`backward_prefetch_on_moe_input`。
   - `fsdp_implementation: custom`：额外将`veomni.distributed.torch_parallelize.fully_shard`可逆重绑为`fsdp_turbo.distributed.fine_grained_fully_shard.fully_shard`（保持根模块`reshard_after_forward=False`），自动启用固定上限为2的`InflightQueue`通信限流、HSDP单槽AllReduce缓冲复用与单分片显存原地复用；遵循FSDPTurbo原约束，不支持`backward_prefetch_on_moe_input`。
+- 预取按同一父容器内的模块注册顺序进行。启用MoE调度时才识别专家单元，移除补丁时一并注销MoE输入预取的前向钩子。
 - **生命周期管理**：由VeOmni的`TextTrainer`或`VLMTrainer`在构建模型运行态前调用`apply_fsdp_turbo_patch`激活，并在`destroy_distributed`等待异步Checkpoint落盘完成后调用`remove_fsdp_turbo_patch`恢复。
 
 ## 配置说明
@@ -36,7 +37,7 @@ model:
 | `fsdp_implementation` | `str` | `"native"` | FSDP实现策略，可选`"native"`（保留PyTorch原生`fully_shard`）或`"custom"`（切换至`fine_grained_fully_shard.fully_shard`） |
 | `forward_prefetch_depth` | `int` | `1` | 前向预取后续层数（`>= 0`）；设为`0`或外层`forward_prefetch: false`时关闭前向预取 |
 | `backward_prefetch_depth` | `int` | `1` | 反向预取层数（`>= 0`）；设为`0`时彻底关闭反向预取（含PyTorch原生默认1层预取） |
-| `prefetch_wait_a2a` | `bool` | `false` | 令前向/反向预取AllGather流等待最近一次MoE专家All-to-All完成事件，需`ep_size > 1` |
+| `prefetch_wait_a2a` | `bool` | `false` | 前向预取AllGather流等待最近一次专家前向返回后记录的事件。启用MoE输入梯度预取时，反向使用输入梯度就绪时记录的事件。需`ep_size > 1` |
 | `backward_prefetch_on_moe_input` | `bool` | `false` | 将MoE层的反向预取触发点移至MoE模块前向输入张量的梯度钩子（反向dispatch All-to-All完成后触发），需`fsdp_implementation="native"`、`ep_size > 1`且`backward_prefetch_depth >= 1` |
 
 ## 约束与互斥项
