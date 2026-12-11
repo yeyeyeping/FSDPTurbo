@@ -584,6 +584,15 @@ class QuantizeConfig:
     gemm_gradient_accumulation_fusion: bool = False
     extra_args: Dict[str, Any] = field(default_factory=dict)  # for future extensibility
 
+    def validate(self) -> None:
+        """Validate self-contained quantization plan constraints."""
+        converters = self.converters or []
+        if any(name.endswith(".w4a16") for name in converters):
+            if self.block_size != 32:
+                raise ValueError("W4A16 QAT requires block_size=32.")
+            if (self.extra_args or {}).get("weight_layout", "auto") not in ("auto", "in_first", "out_first"):
+                raise ValueError("W4A16 weight_layout must be auto, in_first, or out_first.")
+
 
 @dataclass
 class DistributedConfig:
@@ -1778,11 +1787,7 @@ class FSDPTurboConfig:
         )
         if not uses_mx:
             plan.enable_fsdp_low_precision_all_gather = False
-        if any(name.endswith(".w4a16") for name in converters):
-            if plan.block_size != 32:
-                raise ValueError("W4A16 QAT requires block_size=32.")
-            if (plan.extra_args or {}).get("weight_layout", "auto") not in ("auto", "in_first", "out_first"):
-                raise ValueError("W4A16 weight_layout must be auto, in_first, or out_first.")
+        plan.validate()
         plan._recompute_aware = (
             self.memory.recompute
             and uses_mx

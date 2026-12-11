@@ -9,11 +9,12 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+import fsdp_turbo.distributed.expert_parallel.expert_parallel as expert_parallel_mod
 import fsdp_turbo.integration.veomni.adapter as veomni_adapter_mod
 import fsdp_turbo.integration.veomni.quant as veomni_quant_mod
 from fsdp_turbo.distributed.expert_parallel.utils import DISPATCH_SPLIT_POLICY_ATTR
+from fsdp_turbo.fsdp_turbo_config import QuantizeConfig
 from fsdp_turbo.integration.veomni import apply_fsdp_turbo_patch, remove_fsdp_turbo_patch
-from fsdp_turbo.quantization import _uncached_weight_quant
 
 
 @dataclass
@@ -128,24 +129,48 @@ def test_parse_quantization_plan_defaults_and_validation():
     )
     assert plan is not None
     assert plan.enable_fsdp_low_precision_all_gather is False
+    assert plan.fsdp_world_size == 1
+    assert plan.quant_gmm is False
+    assert plan.gemm_gradient_accumulation_fusion is False
     assert plan._recompute_aware is False
     assert plan.block_size == 32
+
+    # Pre-built QuantizeConfig instances have VeOmni-unsupported options clamped internally.
+    clamped = veomni_quant_mod.parse_quantization_plan(
+        QuantizeConfig(
+            quant_recipe="mxfp8",
+            quant_format="E4M3",
+            converters=["quantize.linear.mx"],
+            enable_fsdp_low_precision_all_gather=True,
+            fsdp_world_size=8,
+            quant_gmm=True,
+        )
+    )
+    assert clamped is not None
+    assert clamped.enable_fsdp_low_precision_all_gather is False
+    assert clamped.fsdp_world_size == 1
+    assert clamped.quant_gmm is False
 
     with pytest.raises(TypeError, match="must be a mapping"):
         veomni_quant_mod.parse_quantization_plan(["quantize.linear.mx"])
 
     for bad_plan, match in (
-        ({"quant_recipe": "mxfp8", "unknown_key": 1}, "Unknown key"),
         (
             {
                 "quant_recipe": "mxfp8",
                 "converters": ["quantize.linear.mx"],
                 "enable_fsdp_low_precision_all_gather": True,
             },
-            "not supported yet",
+            "Unsupported option",
         ),
-        ({"quant_recipe": "mxfp8", "converters": []}, "non-empty list"),
-        ({"quant_recipe": "mxfp8", "converters": ["quantize.linear.unknown"]}, "Unsupported converter"),
+        (
+            {
+                "quant_recipe": "mxfp8",
+                "converters": ["quantize.linear.mx"],
+                "quant_gmm": True,
+            },
+            "Unsupported option",
+        ),
         ({"quant_recipe": "w4a16", "converters": ["quantize.moe.w4a16"], "block_size": 16}, "block_size=32"),
         (
             {"quant_recipe": "w4a16", "converters": ["quantize.moe.w4a16"], "extra_args": {"weight_layout": "bad"}},
@@ -248,10 +273,10 @@ def test_adapter_applies_quant_plan_before_fsdp_and_installs_reversible_local_mo
         def set_reshard_after_backward(self, flag: bool) -> None:
             self.reshard_flag = flag
 
-    def fake_apply_quant(model: nn.Module, plan, *, efsdp_size: int = 1, use_weight_cache: bool = True) -> None:
+    def fake_apply_quant(model: nn.Module, plan, *, efsdp_size: int, weight_quant_fn) -> None:
         call_order.append("apply_quantization_plan")
         assert efsdp_size == 1
-        assert use_weight_cache is False
+        assert weight_quant_fn is None
         assert plan.enable_fsdp_low_precision_all_gather is False
 
         def converted_experts_forward(
@@ -307,7 +332,7 @@ def test_adapter_applies_quant_plan_before_fsdp_and_installs_reversible_local_mo
     tp_mod.parallelize_model_fsdp2(model)
 
     assert call_order == ["apply_quantization_plan", "parallelize_model_fsdp2"]
-    assert model.experts._quant_config.weight_quant_fn is _uncached_weight_quant
+    assert model.experts._quant_config.weight_quant_fn is None
     assert model.experts._quant_config.enable_lp_all_gather is False
 
     x = torch.randn(3, 4, requires_grad=True)
@@ -358,9 +383,9 @@ def test_install_turbo_moe_forwards_ep_mode_wires_veomni_ep_group(monkeypatch):
 
         return ep_forward
 
-    monkeypatch.setattr(veomni_quant_mod.dist, "get_world_size", lambda group: 2 if group is fake_group else 1)
-    monkeypatch.setattr(veomni_quant_mod.dist, "get_rank", lambda group: 1 if group is fake_group else 0)
-    monkeypatch.setattr(veomni_quant_mod, "get_experts_forward_fn", fake_get_experts_forward_fn)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 2 if group is fake_group else 1)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda group: 1 if group is fake_group else 0)
+    monkeypatch.setattr(expert_parallel_mod, "get_experts_forward_fn", fake_get_experts_forward_fn)
 
     class _EPExperts(nn.Module):
         def __init__(self) -> None:

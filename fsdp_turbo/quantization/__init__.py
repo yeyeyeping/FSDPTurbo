@@ -272,22 +272,11 @@ __all__ = [
 ]
 
 
-def _uncached_weight_quant(
-    weight: torch.Tensor,
-    quantizer: Callable[..., object],
-    *args,
-    cache_source: torch.Tensor | None = None,
-    **kwargs,
-):
-    """Run ``quantizer`` directly without data-pointer caching (safe for transient FSDP unshards)."""
-    del cache_source
-    return quantizer(weight, *args, **kwargs)
-
-
-def get_mxfp8linear_config(plan: QuantizeConfig, *, use_weight_cache: bool = True) -> MXFP8LinearConfig:
+def get_mxfp8linear_config(
+    plan: QuantizeConfig, *, weight_quant_fn: Callable[..., object] | None = cached_weight_quant
+) -> MXFP8LinearConfig:
     """Translate the YAML ``QuantizeConfig`` into a torchao MXFP8 config."""
     quant_mode = "lp_ag" if plan.enable_fsdp_low_precision_all_gather else "jit_quant"
-    weight_quant_fn = cached_weight_quant if use_weight_cache else _uncached_weight_quant
 
     config = MXFP8LinearConfig(
         quant_format=plan.quant_format,
@@ -322,14 +311,14 @@ def apply_quantization_plan(
     plan: QuantizeConfig,
     *,
     efsdp_size: int = 1,
-    use_weight_cache: bool = True,
+    weight_quant_fn: Callable[..., object] | None = cached_weight_quant,
 ) -> None:
     """Apply the YAML quantization plan: converter name -> torchao quantize_.
 
     ``efsdp_size`` is the expert-FSDP parallel size; MoE LP-AG falls back to
     jit_quant when it is <= 1 because the LP-AG weight pair stays empty.
-    ``use_weight_cache=False`` disables data-pointer caching for transient
-    FSDP unsharded buffers when ``reshard_after_forward=True`` without LP-AG.
+    MX and W4A16 use the supplied weight quantization callback. Pass ``None``
+    to use the backend's built-in quantization without the framework cache.
     """
     # A present-but-null recipe means training stays bf16; honor the legacy
     # contract where converters are ignored in that case.
@@ -342,13 +331,12 @@ def apply_quantization_plan(
             "repository), or remove `quantization.quantization_plan` from the "
             "config for bf16 training."
         )
-    weight_quant_fn = cached_weight_quant if use_weight_cache else _uncached_weight_quant
     for name in plan.converters or []:
         if name == "quantize.linear.mx":
-            config = get_mxfp8linear_config(plan, use_weight_cache=use_weight_cache)
+            config = get_mxfp8linear_config(plan, weight_quant_fn=weight_quant_fn)
             quantize_(model, config, filter_fn=mxfp8_module_filter_fn(config))
         elif name == "quantize.moe.mx":
-            config = MXFP8GMMConfig.from_linear(get_mxfp8linear_config(plan, use_weight_cache=use_weight_cache))
+            config = MXFP8GMMConfig.from_linear(get_mxfp8linear_config(plan, weight_quant_fn=weight_quant_fn))
             # GMM LP-AG needs the weight pair from expert FSDP hooks; with
             # EFSDP=1 it stays empty, so fall back to jit_quant. The nightly
             # also drives GMM weight wrapping from the flag — clear it too.

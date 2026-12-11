@@ -27,6 +27,7 @@ from fsdp_turbo.distributed.expert_parallel.dispatcher import (
     alltoall_combine,
     alltoall_dispatch,
     dispatch_preprocess,
+    experts_computation,
 )
 from fsdp_turbo.distributed.expert_parallel.ep_balance import initialize_ep_balance
 from fsdp_turbo.distributed.expert_parallel.dispatcher_mc2 import mc2_experts_forward_fn
@@ -37,10 +38,12 @@ from fsdp_turbo.distributed.expert_parallel.utils import (
     DISPATCH_SPLIT_POLICY_ATTR,
     DispatchSplitPolicy,
     fixed_router_for_debug,
+    get_num_global_tokens_per_local_expert,
     normalize_expert_args,
     record_last_expert_a2a_event,
 )
 from fsdp_turbo.fsdp_turbo_config import EPPlanConfig
+from fsdp_turbo.ops.moe import permute, unpermute
 from fsdp_turbo.utils.log import print_rank
 from fsdp_turbo.utils.str_match import module_name_match
 from fsdp_turbo.utils.env import SKIP_MOE_PAD_TOKENS
@@ -70,35 +73,16 @@ def expert_parallelize_modules(
     ep_rank = torch.distributed.get_rank(ep_group)
     ep_size = torch.distributed.get_world_size(ep_group)
 
-    for module in ep_modules:
-        quant_config = getattr(module, "_quant_config", None)
-        if quant_config is not None:
-            inject_quant_ep_callbacks(
-                quant_config,
-                quantization_options,
-                dispatch_preprocess,
-                alltoall_dispatch,
-                alltoall_combine,
-                fixed_router_for_debug,
-            )
-        # calculate local experts id
-        module.num_global_experts = len(module) if not hasattr(module, 'num_experts') else module.num_experts
-        if module.num_global_experts % ep_size != 0:
-            raise AssertionError(
-                f'Number of experts({module.num_global_experts}) is not divisible by ep size({ep_size}).'
-            )
-        module.num_local_experts = module.num_global_experts // ep_size
-        local_expert_indices_offset = ep_rank * module.num_local_experts
-        module.local_expert_indices = [local_expert_indices_offset + i for i in range(module.num_local_experts)]
-        module.expert_ids_per_ep_rank = torch.arange(
-            module.num_global_experts,
-            dtype=torch.int32,
-            device=ep_mesh.device_type,
-        ).remainder(module.num_local_experts)
-
-        setattr(module, DISPATCH_SPLIT_POLICY_ATTR, dispatch_split_policy)
-
-        if plan.enable_ep_balance:
+    prepare_expert_modules(
+        ep_modules,
+        ep_size=ep_size,
+        ep_rank=ep_rank,
+        device=ep_mesh.device_type,
+        dispatch_split_policy=dispatch_split_policy,
+        quantization_options=quantization_options,
+    )
+    if plan.enable_ep_balance:
+        for module in ep_modules:
             initialize_ep_balance(module, ep_group, plan.max_dup_experts_num)
 
     if plan.dispatcher == "moonep":
@@ -124,6 +108,167 @@ def expert_parallelize_modules(
         )
         module.forward = types.MethodType(experts_forward_fn, module)
     return modules
+
+
+def prepare_expert_modules(
+    ep_modules: list[torch.nn.Module],
+    *,
+    ep_size: int,
+    ep_rank: int,
+    device: torch.device | str,
+    dispatch_split_policy: DispatchSplitPolicy,
+    quantization_options: dict[str, object] | None = None,
+) -> None:
+    """Populate EP metadata, quant callbacks, and split-reuse policy on expert containers."""
+    for module in ep_modules:
+        quant_config = getattr(module, "_quant_config", None)
+        if quant_config is not None:
+            inject_quant_ep_callbacks(
+                quant_config,
+                quantization_options,
+                dispatch_preprocess,
+                alltoall_dispatch,
+                alltoall_combine,
+                fixed_router_for_debug,
+            )
+        num_global_experts = getattr(module, "num_experts", None)
+        if num_global_experts is None:
+            num_global_experts = getattr(module, "num_global_experts", None)
+        if num_global_experts is None:
+            if hasattr(module, "__len__"):
+                num_global_experts = len(module)
+            else:
+                local_weight = (
+                    module.gate_up_proj.to_local() if isinstance(module.gate_up_proj, DTensor) else module.gate_up_proj
+                )
+                num_global_experts = int(local_weight.shape[0]) * ep_size
+        module.num_global_experts = num_global_experts
+        if module.num_global_experts % ep_size != 0:
+            raise AssertionError(
+                f"Number of experts({module.num_global_experts}) is not divisible by ep size({ep_size})."
+            )
+        module.num_local_experts = module.num_global_experts // ep_size
+        local_expert_indices_offset = ep_rank * module.num_local_experts
+        module.local_expert_indices = [local_expert_indices_offset + i for i in range(module.num_local_experts)]
+        module.expert_ids_per_ep_rank = torch.arange(
+            module.num_global_experts,
+            dtype=torch.int32,
+            device=device,
+        ).remainder(module.num_local_experts)
+        setattr(module, DISPATCH_SPLIT_POLICY_ATTR, dispatch_split_policy)
+
+
+def get_local_experts_forward_fn(*, fused: bool) -> Callable:
+    """Build a single-rank (ep_size == 1) expert forward backed by ``experts_computation``."""
+
+    def local_experts_forward(
+        self: torch.nn.Module,
+        hidden_states: torch.Tensor,
+        top_k_index: torch.Tensor,
+        top_k_weights: torch.Tensor,
+        **kwargs: object,
+    ) -> torch.Tensor:
+        del kwargs
+        top_k_index, top_k_weights = normalize_expert_args(top_k_index, top_k_weights)
+        hidden_states_shape = hidden_states.shape
+        hidden_dim = getattr(self, "hidden_dim", None)
+        hidden_dim = hidden_states.shape[-1] if hidden_dim is None else hidden_dim
+        flat_hidden = hidden_states.reshape(-1, hidden_dim)
+
+        gate_up_proj = self.gate_up_proj.to_local() if isinstance(self.gate_up_proj, DTensor) else self.gate_up_proj
+        down_proj = self.down_proj.to_local() if isinstance(self.down_proj, DTensor) else self.down_proj
+
+        if flat_hidden.shape[0] == 0:
+            return (flat_hidden + gate_up_proj[:0].sum() + down_proj[:0].sum() + top_k_weights.sum()).view(
+                *hidden_states_shape
+            )
+
+        num_experts = getattr(self, "num_global_experts", None) or getattr(self, "num_experts", gate_up_proj.shape[0])
+        use_fused = fused and flat_hidden.device.type == "npu"
+        permuted, row_ids = permute(flat_hidden, top_k_index.to(torch.int32), use_eager=not use_fused)
+        if use_fused:
+            counts = get_num_global_tokens_per_local_expert(top_k_index, num_experts)
+        else:
+            counts = torch.bincount(top_k_index.reshape(-1), minlength=num_experts)
+        projected = experts_computation(
+            permuted,
+            counts,
+            gate_up_proj,
+            down_proj,
+            fused=use_fused,
+            act_limit=getattr(self, "limit", None),
+            act_alpha=getattr(self, "alpha", None),
+            quant_config=getattr(self, "_quant_config", None),
+            weight_owner=self,
+        )
+        restored = unpermute(projected, row_ids, probs=top_k_weights, use_eager=not use_fused)
+        return restored.view(*hidden_states_shape)
+
+    return local_experts_forward
+
+
+def bind_experts_forward(
+    expert_modules: list[torch.nn.Module],
+    *,
+    ep_group: torch.distributed.ProcessGroup | None = None,
+    ep_plan: EPPlanConfig | None = None,
+    device: torch.device | str | None = None,
+    quantization_options: dict[str, object] | None = None,
+    reuse_dispatch_splits: bool = True,
+) -> list[tuple[torch.nn.Module, bool, object]]:
+    """Reversibly bind FSDPTurbo's EP or local expert forward without resharding weights."""
+    ep_size = torch.distributed.get_world_size(ep_group) if ep_group is not None else 1
+    ep_rank = torch.distributed.get_rank(ep_group) if ep_group is not None and ep_size > 1 else 0
+    dispatch_policy = DispatchSplitPolicy(enabled=reuse_dispatch_splits)
+    saved: list[tuple[torch.nn.Module, bool, object]] = []
+
+    for module in expert_modules:
+        target_device = device
+        if target_device is None:
+            local_weight = (
+                module.gate_up_proj.to_local() if isinstance(module.gate_up_proj, DTensor) else module.gate_up_proj
+            )
+            target_device = local_weight.device
+        prepare_expert_modules(
+            [module],
+            ep_size=ep_size,
+            ep_rank=ep_rank,
+            device=target_device,
+            dispatch_split_policy=dispatch_policy,
+            quantization_options=quantization_options,
+        )
+        had_instance_forward = "forward" in module.__dict__
+        saved.append((module, had_instance_forward, module.__dict__.get("forward")))
+        device_type = target_device.type if isinstance(target_device, torch.device) else str(target_device)
+        use_fused = device_type.startswith("npu")
+        if ep_group is not None and ep_size > 1:
+            effective_plan = ep_plan or EPPlanConfig(
+                dispatcher="all2all",
+                use_fused_ops=use_fused,
+                use_swiglu=True,
+                reuse_dispatch_splits=reuse_dispatch_splits,
+            )
+            forward_fn = get_experts_forward_fn(
+                ep_group=ep_group,
+                ep_plan=effective_plan,
+                dispatcher=effective_plan.dispatcher,
+                module=module,
+            )
+        else:
+            forward_fn = get_local_experts_forward_fn(fused=use_fused)
+        module.forward = types.MethodType(forward_fn, module)
+
+    return saved
+
+
+def restore_experts_forward(saved: list[tuple[torch.nn.Module, bool, object]]) -> None:
+    """Restore original ``forward`` attributes saved by :func:`bind_experts_forward`."""
+    for module, had_instance_forward, previous_forward in saved:
+        if had_instance_forward:
+            module.__dict__["forward"] = previous_forward
+        else:
+            module.__dict__.pop("forward", None)
+    saved.clear()
 
 
 def get_ep_modules(modules: torch.nn.Module, plan: EPPlanConfig):

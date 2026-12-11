@@ -43,6 +43,8 @@ model:
 
 ## 低精度量化配置（`quantization_plan`）
 
+VeOmni在转换MXFP8和W4A16模块时传入`weight_quant_fn=None`，由torchao-ascend执行内置权重量化或伪量化。Turbo原生训练默认传入`cached_weight_quant`。
+
 当通过`fsdp_turbo.quantization_plan`接管模型低精度训练时，关闭VeOmni原生低精算子（保持`linear_implementation: eager`、`gated_mlp_implementation: eager`），即可复用FSDPTurbo的`quantize.linear.*`与`quantize.moe.*`转换器（支持`mxfp8`、`hif8`、`w8a16`、`w4a16`、`w4a8`），同时完全保留VeOmni的`ParallelPlan`切分、FSDP2封装、流式权重加载与DCP断点续训：
 
 ```yaml
@@ -64,12 +66,11 @@ model:
           converters: [quantize.linear.mx, quantize.moe.mx]
           quant_apply_modules: ["model.language_model.layers.{*}.*"]
           quant_ignored_modules: ["*lm_head*", "*visual*", "*.mlp.gate", "*.mlp.shared_expert_gate"]
-          enable_fsdp_low_precision_all_gather: false
 ```
 
 ## 约束与互斥项
 
 - 仅支持`model.accelerator.init_device: meta`。
 - 不支持与`torch_compile.enable: true`、`fsdp_config.extra_parallel_only: true`、`fsdp_config.low_precision_reduce_scatter_comm: true`或`fsdp_config.expert_weight_fp8_all_gather: true`同时开启。
-- 配置`quantization_plan`时不支持与`lora_config`或VeOmni原生低精算子（`qat`/`deepgemm`/`torchao`等）同时开启，且当前仅支持`enable_fsdp_low_precision_all_gather: false`（`jit_quant` / QAT模式）。
+- 配置`quantization_plan`时不支持与`lora_config`或VeOmni原生低精算子（`qat`/`deepgemm`/`torchao`等）同时开启；VeOmni暂不支持的低精通信等Turbo内部选项由适配层内部默认关闭，无需在VeOmni配置中设置。
 - 不能与`hyper_fsdp2`适配器在同一进程内同时处于激活态。
