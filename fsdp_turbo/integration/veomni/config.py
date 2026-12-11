@@ -14,7 +14,12 @@
 """Configuration protocols, defaults, and validators for VeOmni integration."""
 
 from dataclasses import dataclass, field
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
+
+from fsdp_turbo.integration.veomni.quant import (
+    parse_quantization_plan,
+    validate_veomni_quant_compatibility,
+)
 
 
 class FSDPTurboOptionsProtocol(Protocol):
@@ -25,6 +30,7 @@ class FSDPTurboOptionsProtocol(Protocol):
     backward_prefetch_depth: int
     prefetch_wait_a2a: bool
     backward_prefetch_on_moe_input: bool
+    quantization_plan: dict[str, Any] | None
 
 
 class VeOmniFSDPConfigProtocol(Protocol):
@@ -63,6 +69,7 @@ class DefaultTurboOptions:
     backward_prefetch_depth: int = 1
     prefetch_wait_a2a: bool = False
     backward_prefetch_on_moe_input: bool = False
+    quantization_plan: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -104,6 +111,7 @@ def validate_fsdp_config(fsdp_config: VeOmniFSDPConfigProtocol) -> None:
         raise ValueError("fsdp_turbo.backward_prefetch_on_moe_input requires fsdp_implementation='native'.")
     if options.backward_prefetch_on_moe_input and options.backward_prefetch_depth < 1:
         raise ValueError("fsdp_turbo.backward_prefetch_on_moe_input requires backward_prefetch_depth >= 1.")
+    parse_quantization_plan(getattr(options, "quantization_plan", None))
 
 
 def validate_model_config(model_config: VeOmniModelConfigProtocol) -> None:
@@ -117,6 +125,8 @@ def validate_model_config(model_config: VeOmniModelConfigProtocol) -> None:
     if getattr(compile_cfg, "enable", False):
         raise ValueError("torch_compile is not supported with fsdp_mode='turbo_fsdp2'.")
     options = fsdp_config.fsdp_turbo
+    quant_plan = parse_quantization_plan(getattr(options, "quantization_plan", None))
+    validate_veomni_quant_compatibility(model_config, quant_plan)
     if options.prefetch_wait_a2a or options.backward_prefetch_on_moe_input:
         resolved = getattr(accelerator, "resolved_extra_parallel", None)
         if resolved is not None:

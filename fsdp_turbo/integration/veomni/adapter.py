@@ -40,6 +40,12 @@ from fsdp_turbo.integration.veomni.config import (
     validate_fsdp_config,
     validate_model_config,
 )
+from fsdp_turbo.integration.veomni.quant import (
+    apply_veomni_quantization_plan,
+    install_turbo_moe_forwards,
+    parse_quantization_plan,
+    restore_turbo_moe_forwards,
+)
 from fsdp_turbo.integration.veomni.topology import build_veomni_prefetch_groups
 
 
@@ -69,6 +75,7 @@ def _build_parallelize_binding(
     parallel_state_mod: ModuleType,
     fsdp_config: VeOmniFSDPConfigProtocol,
     hook_handles: list[RemovableHandle],
+    saved_moe_forwards: list[tuple[nn.Module, bool, object]],
 ) -> tuple[object, object]:
     original = parallel.parallelize_model_fsdp2
     call_signature = signature(original)
@@ -86,17 +93,33 @@ def _build_parallelize_binding(
         if getattr(compile_cfg, "enable", False):
             raise ValueError("torch_compile is not supported with fsdp_mode='turbo_fsdp2'.")
 
+        options = fsdp_config.fsdp_turbo
+        quant_plan = parse_quantization_plan(getattr(options, "quantization_plan", None))
+        quantized_experts: list[nn.Module] = []
+        if quant_plan is not None:
+            model_arg = arguments.get("model") if "model" in arguments else (bound.args[0] if bound.args else None)
+            if isinstance(model_arg, nn.Module):
+                quantized_experts = apply_veomni_quantization_plan(model_arg, quant_plan)
+
         # Skip VeOmni's 1-block prefetch so FSDPTurbo owns the full prefetch schedule.
         arguments["kwargs"]["enable_forward_prefetch"] = False
         result = original(*bound.args, **bound.kwargs)
         result.set_reshard_after_backward(fsdp_config.reshard_after_backward)
 
-        options = fsdp_config.fsdp_turbo
+        parallel_state = parallel_state_mod.get_parallel_state()
+        if quantized_experts:
+            saved_moe_forwards.extend(
+                install_turbo_moe_forwards(
+                    quantized_experts,
+                    parallel_state=parallel_state,
+                )
+            )
+
         effective_fwd = 0 if not fsdp_config.forward_prefetch else options.forward_prefetch_depth
         track_experts = options.prefetch_wait_a2a or options.backward_prefetch_on_moe_input
         groups = build_veomni_prefetch_groups(
             result,
-            parallel_state=parallel_state_mod.get_parallel_state(),
+            parallel_state=parallel_state,
             track_experts=track_experts,
             find_moe_blocks=options.backward_prefetch_on_moe_input,
         )
@@ -134,6 +157,7 @@ class VeOmniFSDPTurboAdapter:
         self._replacements: list[tuple[object, object]] = []
         self._bound_targets: tuple[str, ...] = ()
         self._hook_handles: list[RemovableHandle] = []
+        self._saved_moe_forwards: list[tuple[nn.Module, bool, object]] = []
         self.fsdp = fsdp
         self.fsdp_config = fsdp_config
 
@@ -168,7 +192,13 @@ class VeOmniFSDPTurboAdapter:
         parallel_state_mod = import_module("veomni.distributed.parallel_state")
 
         replacements: list[tuple[object, object]] = [
-            _build_parallelize_binding(parallel, parallel_state_mod, effective_config, self._hook_handles),
+            _build_parallelize_binding(
+                parallel,
+                parallel_state_mod,
+                effective_config,
+                self._hook_handles,
+                self._saved_moe_forwards,
+            ),
         ]
         if getattr(effective_config.fsdp_turbo, "fsdp_implementation", "native") == "custom":
             replacements.insert(0, _build_sharding_binding(parallel))
@@ -205,6 +235,7 @@ class VeOmniFSDPTurboAdapter:
     def unpatch(self) -> None:
         """Restore VeOmni module bindings owned by this adapter and clear hook state."""
         self._replace_module_references([(wrapper, original) for original, wrapper in self._replacements])
+        restore_turbo_moe_forwards(self._saved_moe_forwards)
         for handle in self._hook_handles:
             handle.remove()
         self._hook_handles.clear()

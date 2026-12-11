@@ -272,9 +272,22 @@ __all__ = [
 ]
 
 
-def get_mxfp8linear_config(plan: QuantizeConfig) -> MXFP8LinearConfig:
+def _uncached_weight_quant(
+    weight: torch.Tensor,
+    quantizer: Callable[..., object],
+    *args,
+    cache_source: torch.Tensor | None = None,
+    **kwargs,
+):
+    """Run ``quantizer`` directly without data-pointer caching (safe for transient FSDP unshards)."""
+    del cache_source
+    return quantizer(weight, *args, **kwargs)
+
+
+def get_mxfp8linear_config(plan: QuantizeConfig, *, use_weight_cache: bool = True) -> MXFP8LinearConfig:
     """Translate the YAML ``QuantizeConfig`` into a torchao MXFP8 config."""
     quant_mode = "lp_ag" if plan.enable_fsdp_low_precision_all_gather else "jit_quant"
+    weight_quant_fn = cached_weight_quant if use_weight_cache else _uncached_weight_quant
 
     config = MXFP8LinearConfig(
         quant_format=plan.quant_format,
@@ -285,7 +298,7 @@ def get_mxfp8linear_config(plan: QuantizeConfig) -> MXFP8LinearConfig:
         fsdp_low_precision_all_gather_mode=plan.fsdp_low_precision_all_gather_mode,
         fsdp_world_size=plan.fsdp_world_size,
         quant_mode=quant_mode,
-        weight_quant_fn=cached_weight_quant,
+        weight_quant_fn=weight_quant_fn,
     )
     config._recompute_aware = plan._recompute_aware
     # Inject the framework EP dispatch callbacks so ``MXFP8GMM.ep_forward_fused``
@@ -304,11 +317,19 @@ def get_mxfp8linear_config(plan: QuantizeConfig) -> MXFP8LinearConfig:
     return config
 
 
-def apply_quantization_plan(model: nn.Module, plan: QuantizeConfig, *, efsdp_size: int = 1) -> None:
+def apply_quantization_plan(
+    model: nn.Module,
+    plan: QuantizeConfig,
+    *,
+    efsdp_size: int = 1,
+    use_weight_cache: bool = True,
+) -> None:
     """Apply the YAML quantization plan: converter name -> torchao quantize_.
 
     ``efsdp_size`` is the expert-FSDP parallel size; MoE LP-AG falls back to
     jit_quant when it is <= 1 because the LP-AG weight pair stays empty.
+    ``use_weight_cache=False`` disables data-pointer caching for transient
+    FSDP unsharded buffers when ``reshard_after_forward=True`` without LP-AG.
     """
     # A present-but-null recipe means training stays bf16; honor the legacy
     # contract where converters are ignored in that case.
@@ -321,12 +342,13 @@ def apply_quantization_plan(model: nn.Module, plan: QuantizeConfig, *, efsdp_siz
             "repository), or remove `quantization.quantization_plan` from the "
             "config for bf16 training."
         )
+    weight_quant_fn = cached_weight_quant if use_weight_cache else _uncached_weight_quant
     for name in plan.converters or []:
         if name == "quantize.linear.mx":
-            config = get_mxfp8linear_config(plan)
+            config = get_mxfp8linear_config(plan, use_weight_cache=use_weight_cache)
             quantize_(model, config, filter_fn=mxfp8_module_filter_fn(config))
         elif name == "quantize.moe.mx":
-            config = MXFP8GMMConfig.from_linear(get_mxfp8linear_config(plan))
+            config = MXFP8GMMConfig.from_linear(get_mxfp8linear_config(plan, use_weight_cache=use_weight_cache))
             # GMM LP-AG needs the weight pair from expert FSDP hooks; with
             # EFSDP=1 it stays empty, so fall back to jit_quant. The nightly
             # also drives GMM weight wrapping from the flag — clear it too.
@@ -358,7 +380,7 @@ def apply_quantization_plan(model: nn.Module, plan: QuantizeConfig, *, efsdp_siz
                 block_size=plan.block_size,
                 w4a16_apply_modules=plan.quant_apply_modules or [],
                 w4a16_ignored_modules=plan.quant_ignored_modules or [],
-                weight_fakequant_fn=cached_weight_quant,
+                weight_fakequant_fn=weight_quant_fn,
                 **layout_args,
             )
             if is_moe:

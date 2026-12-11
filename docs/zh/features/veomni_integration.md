@@ -39,9 +39,37 @@ model:
 | `backward_prefetch_depth` | `int` | `1` | 反向预取层数（`>= 0`）；设为`0`时彻底关闭反向预取（含PyTorch原生默认1层预取） |
 | `prefetch_wait_a2a` | `bool` | `false` | 前向预取AllGather流等待最近一次专家前向返回后记录的事件。启用MoE输入梯度预取时，反向使用输入梯度就绪时记录的事件。需`ep_size > 1` |
 | `backward_prefetch_on_moe_input` | `bool` | `false` | 将MoE层的反向预取触发点移至MoE模块前向输入张量的梯度钩子（反向dispatch All-to-All完成后触发），需`fsdp_implementation="native"`、`ep_size > 1`且`backward_prefetch_depth >= 1` |
+| `quantization_plan` | `dict \| None` | `None` | 透传FSDPTurbo的`QuantizeConfig`配置字典（`quant_recipe`、`quant_format`、`block_size`、`converters`、`quant_apply_modules`、`quant_ignored_modules`、`extra_args`），在FSDP封装前运行`apply_quantization_plan`并在权重加载后将已量化MoE专家的`forward`可逆替换为FSDPTurbo的EP/本地分发器（暂不支持`enable_fsdp_low_precision_all_gather: true`） |
+
+## 低精度量化配置（`quantization_plan`）
+
+当通过`fsdp_turbo.quantization_plan`接管模型低精度训练时，关闭VeOmni原生低精算子（保持`linear_implementation: eager`、`gated_mlp_implementation: eager`），即可复用FSDPTurbo的`quantize.linear.*`与`quantize.moe.*`转换器（支持`mxfp8`、`hif8`、`w8a16`、`w4a16`、`w4a8`），同时完全保留VeOmni的`ParallelPlan`切分、FSDP2封装、流式权重加载与DCP断点续训：
+
+```yaml
+model:
+  ops_implementation:
+    linear_implementation: eager
+    gated_mlp_implementation: eager
+    moe_implementation: fused_npu
+  accelerator:
+    init_device: meta
+    ep_size: 4
+    fsdp_config:
+      fsdp_mode: turbo_fsdp2
+      fsdp_turbo:
+        quantization_plan:
+          quant_recipe: mxfp8
+          quant_format: E4M3
+          block_size: 32
+          converters: [quantize.linear.mx, quantize.moe.mx]
+          quant_apply_modules: ["model.language_model.layers.{*}.*"]
+          quant_ignored_modules: ["*lm_head*", "*visual*", "*.mlp.gate", "*.mlp.shared_expert_gate"]
+          enable_fsdp_low_precision_all_gather: false
+```
 
 ## 约束与互斥项
 
 - 仅支持`model.accelerator.init_device: meta`。
 - 不支持与`torch_compile.enable: true`、`fsdp_config.extra_parallel_only: true`、`fsdp_config.low_precision_reduce_scatter_comm: true`或`fsdp_config.expert_weight_fp8_all_gather: true`同时开启。
+- 配置`quantization_plan`时不支持与`lora_config`或VeOmni原生低精算子（`qat`/`deepgemm`/`torchao`等）同时开启，且当前仅支持`enable_fsdp_low_precision_all_gather: false`（`jit_quant` / QAT模式）。
 - 不能与`hyper_fsdp2`适配器在同一进程内同时处于激活态。
