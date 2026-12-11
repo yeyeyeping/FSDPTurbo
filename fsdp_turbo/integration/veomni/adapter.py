@@ -32,7 +32,6 @@ from typing_extensions import Self
 
 from fsdp_turbo.distributed.expert_parallel.utils import record_last_expert_a2a_event
 from fsdp_turbo.distributed.fine_grained_fully_shard import fully_shard as fine_grained_fully_shard
-from fsdp_turbo.distributed.fully_shard_parallel.prefetch import configure_prefetch_and_a2a
 from fsdp_turbo.integration.veomni.config import (
     DefaultFSDPConfig,
     VeOmniFSDPConfigProtocol,
@@ -46,7 +45,7 @@ from fsdp_turbo.integration.veomni.quant import (
     parse_quantization_plan,
     restore_turbo_moe_forwards,
 )
-from fsdp_turbo.integration.veomni.topology import build_veomni_prefetch_groups
+from fsdp_turbo.integration.veomni.topology import configure_veomni_prefetch
 
 
 def _loaded_veomni_modules() -> list[ModuleType]:
@@ -106,33 +105,24 @@ def _build_parallelize_binding(
         result = original(*bound.args, **bound.kwargs)
         result.set_reshard_after_backward(fsdp_config.reshard_after_backward)
 
-        parallel_state = parallel_state_mod.get_parallel_state()
         if quantized_experts:
             saved_moe_forwards.extend(
                 install_turbo_moe_forwards(
                     quantized_experts,
-                    parallel_state=parallel_state,
+                    parallel_state=parallel_state_mod.get_parallel_state(),
                 )
             )
 
         effective_fwd = 0 if not fsdp_config.forward_prefetch else options.forward_prefetch_depth
         track_experts = options.prefetch_wait_a2a or options.backward_prefetch_on_moe_input
-        groups = build_veomni_prefetch_groups(
+        ep_enabled = track_experts and parallel_state_mod.get_parallel_state().extra_parallel_enabled("ep")
+        configure_veomni_prefetch(
             result,
-            parallel_state=parallel_state,
-            track_experts=track_experts,
-            find_moe_blocks=options.backward_prefetch_on_moe_input,
-        )
-        hook_handles.extend(
-            configure_prefetch_and_a2a(
-                result,
-                groups,
-                forward_prefetch_depth=effective_fwd,
-                backward_prefetch_depth=options.backward_prefetch_depth,
-                prefetch_wait_a2a=options.prefetch_wait_a2a,
-                backward_prefetch_on_moe_input=options.backward_prefetch_on_moe_input,
-                record_expert_forward_a2a=True,
-            )
+            forward_depth=effective_fwd,
+            backward_depth=options.backward_prefetch_depth,
+            wait_a2a=ep_enabled and options.prefetch_wait_a2a,
+            backward_on_moe_input=ep_enabled and options.backward_prefetch_on_moe_input,
+            hook_handles=hook_handles,
         )
         return result
 

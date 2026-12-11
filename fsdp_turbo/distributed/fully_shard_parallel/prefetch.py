@@ -14,7 +14,6 @@
 """Framework-agnostic FSDP2 prefetch and MoE all-to-all scheduling helpers."""
 
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, field
 from typing import Any
 
 import torch
@@ -23,56 +22,7 @@ from torch import nn
 from torch.distributed.fsdp._fully_shard._fsdp_common import TrainingState
 from torch.utils.hooks import RemovableHandle
 
-from fsdp_turbo.distributed.expert_parallel.utils import (
-    is_backward_recompute,
-    record_last_expert_a2a_event,
-    wait_last_expert_a2a_before_prefetch,
-)
-
-
-@dataclass(frozen=True)
-class PrefetchGroupSpec:
-    """Framework-agnostic topology of one sibling FSDP block sequence.
-
-    Attributes:
-        blocks: Ordered sibling FSDP blocks within one container scope.
-        forward_inner_units: Per-block inner FSDP units prefetched after the block
-            in forward order (for example, experts or mixed-precision exclusions).
-        backward_units: Per-block FSDP units included when a preceding block is
-            targeted by standard backward prefetch. Defaults to ``[block]``.
-        moe_backward_units: Per-block FSDP units included when a preceding block is
-            targeted by ``backward_prefetch_on_moe_input``. Defaults to
-            ``backward_units`` (or ``[block]``).
-        backward_triggers: Optional per-block module that triggers standard backward
-            prefetch. Defaults to the block itself.
-        expert_units: Per-block EP-sharded expert FSDP units.
-        moe_blocks: Per-block MoE container whose forward input tensor receives the
-            reverse-dispatch backward prefetch gradient hook.
-    """
-
-    blocks: list[nn.Module]
-    forward_inner_units: dict[nn.Module, list[nn.Module]] = field(default_factory=dict)
-    backward_units: dict[nn.Module, list[nn.Module]] = field(default_factory=dict)
-    moe_backward_units: dict[nn.Module, list[nn.Module]] = field(default_factory=dict)
-    backward_triggers: dict[nn.Module, nn.Module] = field(default_factory=dict)
-    expert_units: dict[nn.Module, list[nn.Module]] = field(default_factory=dict)
-    moe_blocks: dict[nn.Module, nn.Module] = field(default_factory=dict)
-
-
-def _dedup_modules(
-    modules: Iterable[nn.Module],
-    *,
-    exclude: nn.Module | None = None,
-) -> list[nn.Module]:
-    """Deduplicate modules by identity while preserving order."""
-    seen: set[int] = set()
-    result: list[nn.Module] = []
-    for module in modules:
-        if module is exclude or id(module) in seen:
-            continue
-        seen.add(id(module))
-        result.append(module)
-    return result
+from fsdp_turbo.distributed.expert_parallel.utils import wait_last_expert_a2a_before_prefetch
 
 
 def clear_forward_prefetch(modules: Iterable[Any]) -> None:
@@ -117,24 +67,6 @@ def disable_default_backward_prefetch(modules: Iterable[Any]) -> None:
         # method without touching the shared FSDPParamGroup class.
         param_group.pre_backward = pre_backward
         param_group._fsdp_turbo_default_backward_prefetch_disabled = True
-
-
-def record_stream_event_for_module(module: nn.Module) -> object:
-    """Record a stream completion event on the device stream owning ``module``."""
-    state = composable_state._get_module_state(module)
-    device_handle = getattr(state, "_device_handle", None)
-    stream_provider = device_handle if device_handle is not None else torch.accelerator
-    return stream_provider.current_stream().record_event()
-
-
-def register_expert_forward_a2a_hook(expert_module: nn.Module) -> RemovableHandle:
-    """Record the latest expert all-to-all completion event after normal forward."""
-
-    def _record_after_forward(mod: nn.Module, _args: tuple[object, ...], _output: object) -> None:
-        if not is_backward_recompute():
-            record_last_expert_a2a_event(mod, record_stream_event_for_module(mod))
-
-    return expert_module.register_forward_hook(_record_after_forward)
 
 
 def _wait_expert_a2a_hook(module: nn.Module, _args: tuple[object, ...]) -> None:
@@ -207,146 +139,9 @@ def register_backward_prefetch_on_moe_input(
     return moe_module.register_forward_pre_hook(_record_moe_input, with_kwargs=True)
 
 
-def _configure_group_forward_prefetch(group: PrefetchGroupSpec, depth: int) -> None:
-    for idx, block in enumerate(group.blocks):
-        set_fwd = getattr(block, "set_modules_to_forward_prefetch", None)
-        if not callable(set_fwd):
-            continue
-        own_inner = list(group.forward_inner_units.get(block, ()))
-        following = [
-            unit
-            for next_block in group.blocks[idx + 1 : idx + 1 + depth]
-            for unit in (next_block, *group.forward_inner_units.get(next_block, ()))
-        ]
-        set_fwd(_dedup_modules(own_inner + following, exclude=block))
-
-
-def _configure_group_backward_prefetch(
-    group: PrefetchGroupSpec,
-    depth: int,
-    *,
-    prefetch_wait_a2a: bool,
-    backward_prefetch_on_moe_input: bool,
-) -> list[RemovableHandle]:
-    handles: list[RemovableHandle] = []
-    for idx, block in enumerate(group.blocks):
-        prev_blocks = list(reversed(group.blocks[max(0, idx - depth) : idx]))
-        ep_units = group.expert_units.get(block)
-        if backward_prefetch_on_moe_input and ep_units:
-            # Block implicit default backward prefetch across the MoE layer and its inner units.
-            units_to_block = _dedup_modules(
-                [block, *group.forward_inner_units.get(block, ()), *ep_units],
-            )
-            for unit in units_to_block:
-                set_bwd = getattr(unit, "set_modules_to_backward_prefetch", None)
-                if callable(set_bwd):
-                    set_bwd([unit])
-
-            moe_targets = _dedup_modules(
-                unit
-                for prev_block in prev_blocks
-                for unit in group.moe_backward_units.get(
-                    prev_block,
-                    group.backward_units.get(prev_block, [prev_block]),
-                )
-            )
-            moe_block = group.moe_blocks.get(block)
-            if moe_block is not None and moe_targets:
-                handles.append(
-                    register_backward_prefetch_on_moe_input(
-                        moe_block,
-                        moe_targets,
-                        wait_a2a=prefetch_wait_a2a,
-                    )
-                )
-            continue
-
-        targets = _dedup_modules(
-            unit for prev_block in prev_blocks for unit in group.backward_units.get(prev_block, [prev_block])
-        )
-        if not targets:
-            continue
-        trigger_mod = group.backward_triggers.get(block, block)
-        set_bwd = getattr(trigger_mod, "set_modules_to_backward_prefetch", None)
-        if callable(set_bwd):
-            set_bwd(_dedup_modules(targets, exclude=trigger_mod))
-    return handles
-
-
-def configure_prefetch_and_a2a(
-    model: nn.Module,
-    groups: Sequence[PrefetchGroupSpec],
-    *,
-    forward_prefetch_depth: int,
-    backward_prefetch_depth: int,
-    prefetch_wait_a2a: bool = False,
-    backward_prefetch_on_moe_input: bool = False,
-    record_expert_forward_a2a: bool = False,
-) -> list[RemovableHandle]:
-    """Configure multi-depth FSDP2 prefetch and MoE all-to-all coordination hooks.
-
-    Args:
-        model: Root model owning the FSDP-wrapped block groups.
-        groups: Sibling block groups in execution order.
-        forward_prefetch_depth: Number of following blocks to prefetch during forward.
-        backward_prefetch_depth: Number of preceding blocks to prefetch during backward.
-        prefetch_wait_a2a: Whether to gate prefetch all-gather streams on expert a2a events.
-        backward_prefetch_on_moe_input: Whether MoE layers trigger backward prefetch from
-            the MoE input gradient hook.
-        record_expert_forward_a2a: Whether to attach forward hooks on expert units to
-            record all-to-all completion events (used when the host framework owns EP a2a).
-
-    Returns:
-        List of ``RemovableHandle`` objects for every hook registered by this call.
-    """
-    handles: list[RemovableHandle] = []
-
-    if forward_prefetch_depth == 0:
-        clear_forward_prefetch(model.modules())
-    if backward_prefetch_depth == 0:
-        disable_default_backward_prefetch(model.modules())
-
-    registered_experts: set[int] = set()
-    for group in groups:
-        if forward_prefetch_depth > 0:
-            _configure_group_forward_prefetch(group, forward_prefetch_depth)
-
-        if backward_prefetch_depth > 0:
-            handles.extend(
-                _configure_group_backward_prefetch(
-                    group,
-                    backward_prefetch_depth,
-                    prefetch_wait_a2a=prefetch_wait_a2a,
-                    backward_prefetch_on_moe_input=backward_prefetch_on_moe_input,
-                )
-            )
-
-        if prefetch_wait_a2a and group.expert_units:
-            if record_expert_forward_a2a:
-                for ep_units in group.expert_units.values():
-                    for ep_unit in ep_units:
-                        if id(ep_unit) not in registered_experts:
-                            registered_experts.add(id(ep_unit))
-                            handles.append(register_expert_forward_a2a_hook(ep_unit))
-            if forward_prefetch_depth > 0:
-                first_ep_idx = next(
-                    (i for i, block in enumerate(group.blocks) if block in group.expert_units),
-                    None,
-                )
-                if first_ep_idx is not None:
-                    for block in group.blocks[first_ep_idx + 1 :]:
-                        handles.append(register_layer_wait_a2a_hook(block))
-
-    return handles
-
-
 __all__ = [
-    "PrefetchGroupSpec",
     "clear_forward_prefetch",
-    "configure_prefetch_and_a2a",
     "disable_default_backward_prefetch",
-    "record_stream_event_for_module",
     "register_backward_prefetch_on_moe_input",
-    "register_expert_forward_a2a_hook",
     "register_layer_wait_a2a_hook",
 ]

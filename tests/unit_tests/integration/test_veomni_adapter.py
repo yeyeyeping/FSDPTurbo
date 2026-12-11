@@ -9,10 +9,10 @@ import pytest
 import torch
 import torch.distributed._composable_state as composable_state
 from torch import nn
+from torch.distributed.tensor import Replicate, Shard
 from torch.distributed.fsdp._fully_shard._fsdp_common import TrainingState
 from torch.utils.checkpoint import checkpoint, set_checkpoint_early_stop
 
-import fsdp_turbo.distributed.fully_shard_parallel.prefetch as prefetch_mod
 import fsdp_turbo.integration.veomni.adapter as veomni_adapter_mod
 import fsdp_turbo.integration.veomni.topology as veomni_topology_mod
 from fsdp_turbo.distributed.expert_parallel.utils import (
@@ -22,7 +22,6 @@ from fsdp_turbo.distributed.expert_parallel.utils import (
 from fsdp_turbo.distributed.fully_shard_parallel.prefetch import (
     disable_default_backward_prefetch,
     register_backward_prefetch_on_moe_input,
-    register_expert_forward_a2a_hook,
 )
 from fsdp_turbo.integration.veomni import (
     VeOmniFSDPTurboAdapter,
@@ -371,7 +370,7 @@ def test_parallelize_wrapper_configures_prefix_grouped_prefetch_and_zero_depth(m
 
 def test_prefetch_preserves_sibling_registration_order_without_expert_lookup(monkeypatch):
     tp_mod, _, _, _ = _install_fake_veomni(monkeypatch, parallel_state=None)
-    monkeypatch.setattr(veomni_topology_mod, "resolve_ep_fsdp_mesh", lambda _: pytest.fail("unexpected EP lookup"))
+    monkeypatch.setattr(veomni_topology_mod, "_ep_parameter_owners", lambda _: pytest.fail("unexpected EP lookup"))
     root = _FakeFSDPUnit(None, None)
     first, second = _FakeFSDPUnit(None, None), _FakeFSDPUnit(None, None)
     root.layers = nn.ModuleDict({"1": first, "10": second})
@@ -446,6 +445,11 @@ def test_moe_input_backward_prefetch_and_a2a_gating(monkeypatch):
 
     root = _FakeFSDPUnit(mesh=dense_mesh, stream=ag_stream, device_handle=dev_handle)
     root.layers = nn.ModuleList([_MoEDecoder(), _MoEDecoder()])
+    root._fqn2spec_info = {
+        name: SimpleNamespace(para_name="ep", placement=Shard(0), fqn=name)
+        for name, _ in root.named_parameters()
+        if name.endswith("experts.weight")
+    }
     root.forward = lambda x: root.layers[1](root.layers[0](x))
 
     cfg = _ModelCfg(
@@ -499,19 +503,20 @@ def test_expert_forward_event_survives_checkpoint_replay(monkeypatch, early_stop
     expert = nn.Linear(2, 2)
     recorded = []
 
-    def record_event(module):
+    def record_event():
         event = object()
-        recorded.append((module, event))
+        recorded.append(event)
         return event
 
-    monkeypatch.setattr(prefetch_mod, "record_stream_event_for_module", record_event)
-    handle = register_expert_forward_a2a_hook(expert)
+    stream = SimpleNamespace(record_event=record_event)
+    monkeypatch.setattr(torch.accelerator, "current_stream", lambda: stream)
+    handle = expert.register_forward_hook(veomni_topology_mod._record_expert_forward_a2a)
     try:
         with set_checkpoint_early_stop(early_stop):
             output = checkpoint(expert, torch.ones(2, 2, requires_grad=True), use_reentrant=False)
         output.sum().backward()
         assert len(recorded) == 1
-        assert get_last_expert_a2a_event() == recorded[0]
+        assert get_last_expert_a2a_event() == (expert, recorded[0])
     finally:
         handle.remove()
         record_last_expert_a2a_event(None, None)
@@ -595,69 +600,43 @@ def test_adapter_rejects_inference_and_direct_helpers():
         register_backward_prefetch_on_moe_input(plain, [plain])
 
 
-def test_resolve_ep_fsdp_mesh_slices_2d_veomni_extra_parallel_mesh(monkeypatch):
-    '''
-    Author: FSDPTurbo Team
-    Date: 2026-11-26
-    Description: Verify _resolve_ep_fsdp_mesh matches VeOmni's sliced ('ep_fsdp',) sub-mesh from ('ep_fsdp', 'ep').
-    Remarks: Pure CPU regression test for real VeOmni ParallelState 2D extra_parallel_fsdp_device_mesh layout.
-    '''
+def test_prefetch_discovers_only_wrapped_ep_parameter_owners():
+    root = nn.Module()
+    block = root.block = nn.Module()
+    block.mlp = nn.Module()
+    first = block.mlp.first = nn.Linear(2, 2)
+    second = block.mlp.second = nn.Linear(2, 2)
+    alias = block.alias = nn.Linear(2, 2)
+    alias.weight = first.weight
+    mixed = block.mixed = nn.Linear(2, 2)
+    mixed.child = nn.Linear(2, 2)
+    emb = block.emb = nn.Linear(2, 2)
+    dense = block.dense = nn.Linear(2, 2)
+    block.unwrapped = nn.Linear(2, 2)
+    block._fsdp_modules = [second, alias, mixed, emb, dense, first, block]
 
-    class _FakeSubMesh:
-        def __init__(self, names: tuple[str, ...]) -> None:
-            self.mesh_dim_names = names
+    def spec(name, para="ep", placement=Shard(0), persistent_dim=None):
+        return SimpleNamespace(fqn=name, para_name=para, placement=placement, persistent_fsdp_shard_dim=persistent_dim)
 
-        def __eq__(self, other: object) -> bool:
-            return isinstance(other, _FakeSubMesh) and self.mesh_dim_names == other.mesh_dim_names
+    first_weight = spec("block.mlp.first.weight")
+    root._fqn2spec_info = {
+        "block.mlp.first.weight": first_weight,
+        "block.alias.weight": first_weight,
+        "block.mlp.first.bias": spec("block.mlp.first.bias"),
+        "block.mlp.second.weight": spec("block.mlp.second.weight"),
+        "block.mixed.weight": spec("block.mixed.weight"),
+        "block.mixed.child.weight": spec("block.mixed.child.weight", persistent_dim=1),
+        "block.unwrapped.weight": spec("block.unwrapped.weight"),
+        "block.emb.weight": spec("block.emb.weight", para="emb"),
+        "block.dense.weight": spec("block.dense.weight", placement=Replicate()),
+    }
 
-    class _Fake2DMesh:
-        mesh_dim_names = ("ep_fsdp", "ep")
-
-        def __getitem__(self, names: tuple[str, ...]) -> _FakeSubMesh:
-            # Return a fresh instance on every slice just like torch.distributed.DeviceMesh.__getitem__.
-            return _FakeSubMesh(tuple(names))
-
-    raw_2d_mesh = _Fake2DMesh()
-    dense_mesh = object()
-    ag_stream = SimpleNamespace(wait_event=lambda ev: None, record_event=lambda: "ev_slice")
-    dev_handle = SimpleNamespace(current_stream=lambda: ag_stream)
-
-    monkeypatch.setattr(composable_state, "_get_module_state", lambda mod: getattr(mod, "_state", None))
-
-    ps = SimpleNamespace(
-        any_extra_parallel_enabled=True,
-        extra_parallel_enabled=lambda name: name == "ep",
-        extra_parallel_fsdp_device_mesh={"ep": raw_2d_mesh},
+    handles = []
+    veomni_topology_mod.configure_veomni_prefetch(
+        root, forward_depth=0, backward_depth=0, wait_a2a=True, backward_on_moe_input=False,
+        hook_handles=handles,
     )
-    tp_mod, _, _, _ = _install_fake_veomni(monkeypatch, parallel_state=ps)
-
-    root = _FakeFSDPUnit(mesh=dense_mesh, stream=ag_stream, device_handle=dev_handle)
-    root.layers = nn.ModuleList()
-    for _ in range(2):
-        layer = _FakeFSDPUnit(mesh=dense_mesh, stream=ag_stream, device_handle=dev_handle)
-        # Separate _FakeSubMesh instance matching VeOmni's para_mesh[para_mesh_dim_names[:-1]]
-        experts = _FakeFSDPUnit(mesh=raw_2d_mesh[("ep_fsdp",)], stream=ag_stream, device_handle=dev_handle)
-        layer.mlp = nn.Module()
-        layer.mlp.experts = experts
-        layer._fsdp_modules = [experts, layer]
-        root.layers.append(layer)
-
-    cfg = _ModelCfg(
-        accelerator=_AccelCfg(
-            ep_size=4,
-            fsdp_config=_FSDPCfg(
-                fsdp_turbo=_TurboOpts(
-                    forward_prefetch_depth=1,
-                    backward_prefetch_depth=1,
-                    prefetch_wait_a2a=True,
-                    backward_prefetch_on_moe_input=True,
-                ),
-            ),
-        )
-    )
-    apply_fsdp_turbo_patch(cfg)
-    tp_mod.parallelize_model_fsdp2(root)
-
-    for layer in root.layers:
-        assert layer.backward_prefetch_targets == [layer]
-        assert layer.mlp.experts.backward_prefetch_targets == [layer.mlp.experts]
+    assert [unit for unit in block._fsdp_modules if unit._forward_hooks] == [second, first]
+    assert not block.unwrapped._forward_hooks
+    for handle in handles:
+        handle.remove()

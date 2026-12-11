@@ -9,15 +9,7 @@ from torch import nn
 from torch.distributed.fsdp._fully_shard._fsdp_common import TrainingState
 
 import fsdp_turbo.distributed.expert_parallel.utils as ep_utils
-from fsdp_turbo.distributed.fully_shard_parallel.fully_shard_parallel import (
-    _register_backward_prefetch_on_moe_input,
-    set_modules_to_prefetch,
-)
-from fsdp_turbo.distributed.fully_shard_parallel.prefetch import (
-    PrefetchGroupSpec,
-    configure_prefetch_and_a2a,
-    register_backward_prefetch_on_moe_input,
-)
+from fsdp_turbo.distributed.fully_shard_parallel.fully_shard_parallel import set_modules_to_prefetch
 
 
 class _DummyParamGroup:
@@ -68,11 +60,11 @@ class _DummyFSDPUnit(nn.Module):
         return x * self.weight.sum()
 
 
-def test_native_set_modules_to_prefetch_delegates_to_shared_scheduler(monkeypatch):
+def test_native_expert_prefetch_order_and_wait_hooks(monkeypatch):
     '''
     Author: FSDPTurbo Team
     Date: 2026-12-10
-    Description: Verify native fully_shard_parallel.set_modules_to_prefetch matches shared prefetch and MoE scheduling.
+    Description: Verify native fully_shard_parallel.set_modules_to_prefetch applies native prefetch and MoE scheduling.
     Remarks: Pure CPU test covering forward expert ordering, experts-first MoE backward targets, and a2a wait hooks.
     '''
     waited_events: list[str] = []
@@ -117,7 +109,6 @@ def test_native_set_modules_to_prefetch_delegates_to_shared_scheduler(monkeypatc
         backward_prefetch_on_moe_input=True,
     )
 
-    assert _register_backward_prefetch_on_moe_input is register_backward_prefetch_on_moe_input
     set_modules_to_prefetch(model, fsdp_modules, fsdp_plan, layer_expert_units, layer_moe_blocks)
 
     l0, l1, l2 = layers
@@ -154,25 +145,24 @@ def test_native_set_modules_to_prefetch_delegates_to_shared_scheduler(monkeypatc
     ep_utils.record_last_expert_a2a_event(None, None)
 
 
-def test_configure_prefetch_and_a2a_zero_depths_and_reversible_handles():
+def test_native_zero_depths_clear_forward_and_disable_default_backward():
     '''
     Author: FSDPTurbo Team
     Date: 2026-12-10
-    Description: Verify zero-depth clearing/disabling and reversible handle cleanup in configure_prefetch_and_a2a.
+    Description: Verify zero-depth forward and backward prefetch through the native entry point.
     Remarks: Pure CPU test.
     '''
     model = nn.Sequential(_DummyFSDPUnit(), _DummyFSDPUnit())
     b0, b1 = model[0], model[1]
     b0.set_modules_to_forward_prefetch([b1])
-    group = PrefetchGroupSpec(blocks=[b0, b1])
-
-    handles = configure_prefetch_and_a2a(
-        model,
-        [group],
-        forward_prefetch_depth=0,
-        backward_prefetch_depth=0,
+    plan = SimpleNamespace(
+        prefetch_modules=None,
+        num_to_forward_prefetch=0,
+        num_to_backward_prefetch=0,
+        prefetch_wait_a2a=False,
+        backward_prefetch_on_moe_input=False,
     )
-    assert handles == []
+    set_modules_to_prefetch(model, {b0: {}, b1: {}}, plan)
     assert b0.forward_prefetch_targets == []
     b0._param_group.pre_backward(True)
     b1._param_group.pre_backward(True)
